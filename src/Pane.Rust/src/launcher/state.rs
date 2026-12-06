@@ -1,0 +1,415 @@
+use crate::{clipboard, settings::HotkeySpec, storage};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::Path,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconStyle {
+    #[default]
+    System,
+    Rounded,
+    Hidden,
+}
+
+impl IconStyle {
+    pub const ALL: [Self; 3] = [Self::System, Self::Rounded, Self::Hidden];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Rounded => "Rounded",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UsageRecord {
+    pub count: u32,
+    pub last_used_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppHotkey {
+    pub app_id: String,
+    pub name: String,
+    pub spec: HotkeySpec,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickLinkKind {
+    #[default]
+    Url,
+    Executable,
+    Command,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickLink {
+    pub id: String,
+    pub name: String,
+    pub keyword: String,
+    pub kind: QuickLinkKind,
+    pub target: String,
+    #[serde(default)]
+    pub args: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchEngine {
+    pub name: String,
+    pub keyword: String,
+    pub url_template: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuickLinkHit {
+    pub name: String,
+    pub detail: String,
+    pub kind: QuickLinkKind,
+    pub target: String,
+    pub args: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebSearchHit {
+    pub engine: String,
+    pub query: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherState {
+    pub usage: HashMap<String, UsageRecord>,
+    pub query_memory: HashMap<String, String>,
+    pub aliases: HashMap<String, Vec<String>>,
+    pub hidden: HashSet<String>,
+    pub pinned: Vec<String>,
+    pub app_hotkeys: Vec<AppHotkey>,
+    pub quick_links: Vec<QuickLink>,
+    pub search_engines: Vec<SearchEngine>,
+    pub web_search_history: Vec<String>,
+    pub remember_web_searches: bool,
+    pub web_suggestions: bool,
+    pub terminal_history: Vec<String>,
+    pub icon_style: IconStyle,
+    pub width: f32,
+    pub max_rows: usize,
+    pub hide_on_blur: bool,
+}
+
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self {
+            usage: HashMap::new(),
+            query_memory: HashMap::new(),
+            aliases: HashMap::new(),
+            hidden: HashSet::new(),
+            pinned: Vec::new(),
+            app_hotkeys: Vec::new(),
+            quick_links: vec![
+                QuickLink {
+                    id: "preset-gh".to_owned(),
+                    name: "GitHub Repository".to_owned(),
+                    keyword: "gh".to_owned(),
+                    kind: QuickLinkKind::Url,
+                    target: "https://github.com/search?q={query}".to_owned(),
+                    args: String::new(),
+                },
+                QuickLink {
+                    id: "preset-cmd".to_owned(),
+                    name: "Command Prompt".to_owned(),
+                    keyword: "cmd".to_owned(),
+                    kind: QuickLinkKind::Executable,
+                    target: "cmd.exe".to_owned(),
+                    args: "/k {query}".to_owned(),
+                },
+            ],
+            search_engines: vec![
+                SearchEngine {
+                    name: "Bing".to_owned(),
+                    keyword: "bing".to_owned(),
+                    url_template: "https://www.bing.com/search?q={query}".to_owned(),
+                },
+                SearchEngine {
+                    name: "Google".to_owned(),
+                    keyword: "g".to_owned(),
+                    url_template: "https://www.google.com/search?q={query}".to_owned(),
+                },
+                SearchEngine {
+                    name: "Baidu".to_owned(),
+                    keyword: "bd".to_owned(),
+                    url_template: "https://www.baidu.com/s?wd={query}".to_owned(),
+                },
+                SearchEngine {
+                    name: "GitHub".to_owned(),
+                    keyword: "github".to_owned(),
+                    url_template: "https://github.com/search?q={query}".to_owned(),
+                },
+                SearchEngine {
+                    name: "Bilibili".to_owned(),
+                    keyword: "bili".to_owned(),
+                    url_template: "https://search.bilibili.com/all?keyword={query}".to_owned(),
+                },
+            ],
+            web_search_history: Vec::new(),
+            remember_web_searches: true,
+            web_suggestions: false,
+            terminal_history: Vec::new(),
+            icon_style: IconStyle::System,
+            width: 592.0,
+            max_rows: 8,
+            hide_on_blur: true,
+        }
+    }
+}
+
+impl LauncherState {
+    pub fn read(data: &Path) -> clipboard::Result<Self> {
+        match fs::read(data.join("launcher-state.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, data: &Path) -> clipboard::Result<()> {
+        fs::create_dir_all(data)?;
+        storage::write_atomic(
+            &data.join("launcher-state.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn record_launch(&mut self, query: &str, app_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let entry = self.usage.entry(app_id.to_owned()).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.last_used_unix = now;
+        let normalized = query.trim().to_lowercase();
+        if !normalized.is_empty() {
+            self.query_memory.insert(normalized, app_id.to_owned());
+        }
+    }
+
+    pub fn toggle_pin(&mut self, app_id: &str) -> bool {
+        if let Some(pos) = self.pinned.iter().position(|id| id == app_id) {
+            self.pinned.remove(pos);
+            false
+        } else {
+            self.pinned.push(app_id.to_owned());
+            true
+        }
+    }
+
+    pub fn is_pinned(&self, app_id: &str) -> bool {
+        self.pinned.iter().any(|id| id == app_id)
+    }
+
+    pub fn add_alias(&mut self, app_id: &str, alias: &str) {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return;
+        }
+        let list = self.aliases.entry(app_id.to_owned()).or_default();
+        if !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(alias))
+        {
+            list.push(alias.to_owned());
+        }
+    }
+
+    pub fn hide(&mut self, app_id: &str) {
+        self.hidden.insert(app_id.to_owned());
+        self.pinned.retain(|id| id != app_id);
+    }
+
+    pub fn set_app_hotkey(&mut self, app_id: String, name: String, spec: Option<HotkeySpec>) {
+        self.app_hotkeys.retain(|item| item.app_id != app_id);
+        if let Some(spec) = spec {
+            self.app_hotkeys.push(AppHotkey { app_id, name, spec });
+        }
+    }
+
+    pub fn record_terminal(&mut self, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            return;
+        }
+        self.terminal_history.retain(|item| item != command);
+        self.terminal_history.insert(0, command.to_owned());
+    }
+
+    pub fn record_web_search(&mut self, query: &str) {
+        let query = query.trim();
+        if !self.remember_web_searches || query.is_empty() {
+            return;
+        }
+        self.web_search_history.retain(|item| item != query);
+        self.web_search_history.insert(0, query.to_owned());
+    }
+
+    pub fn learning_bonus(&self, query: &str, app_id: &str) -> i32 {
+        let mut bonus = 0i32;
+        if self.is_pinned(app_id) {
+            bonus += 120;
+        }
+        if !query.is_empty() && self.query_memory.get(query).is_some_and(|id| id == app_id) {
+            bonus += 350;
+        }
+        if let Some(usage) = self.usage.get(app_id) {
+            let count_boost = (usage.count.min(50) * 6) as i32;
+            let age_hours = (chrono::Utc::now().timestamp() - usage.last_used_unix).max(0) / 3600;
+            let recency = if age_hours < 24 {
+                80
+            } else if age_hours < 24 * 7 {
+                40
+            } else {
+                10
+            };
+            bonus += count_boost + recency;
+        }
+        bonus
+    }
+
+    pub fn match_quick_links(&self, raw_query: &str) -> Vec<QuickLinkHit> {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let lower = trimmed.to_lowercase();
+        let mut hits = Vec::new();
+        for link in &self.quick_links {
+            let kw = link.keyword.trim().to_lowercase();
+            let param = if !kw.is_empty() && lower == kw {
+                Some("")
+            } else if !kw.is_empty() {
+                trimmed
+                    .strip_prefix(&link.keyword)
+                    .or_else(|| {
+                        lower
+                            .starts_with(&kw)
+                            .then(|| &trimmed[link.keyword.len()..])
+                    })
+                    .and_then(|rest| rest.strip_prefix(char::is_whitespace))
+                    .map(str::trim)
+            } else {
+                None
+            };
+            let name_match = link.name.to_lowercase().contains(&lower);
+            if let Some(param) = param {
+                let encoded = encode_uri_component(param);
+                let target = if link.kind == QuickLinkKind::Url {
+                    link.target.replace("{query}", &encoded)
+                } else {
+                    link.target.replace("{query}", param)
+                };
+                let args =
+                    (!link.args.trim().is_empty()).then(|| link.args.replace("{query}", param));
+                let detail = if param.is_empty() {
+                    target.clone()
+                } else {
+                    format!("{}: {param}", link.keyword)
+                };
+                hits.push(QuickLinkHit {
+                    name: link.name.clone(),
+                    detail,
+                    kind: link.kind,
+                    target,
+                    args,
+                });
+            } else if name_match && !link.target.contains("{query}") {
+                hits.push(QuickLinkHit {
+                    name: link.name.clone(),
+                    detail: link.target.clone(),
+                    kind: link.kind,
+                    target: link.target.clone(),
+                    args: (!link.args.trim().is_empty()).then(|| link.args.clone()),
+                });
+            }
+        }
+        hits
+    }
+
+    pub fn match_web_search(&self, raw_query: &str) -> Option<WebSearchHit> {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_lowercase();
+        for engine in &self.search_engines {
+            let kw = engine.keyword.to_lowercase();
+            if lower.starts_with(&kw)
+                && let Some(rest) =
+                    trimmed[engine.keyword.len()..].strip_prefix(char::is_whitespace)
+            {
+                let q = rest.trim();
+                if !q.is_empty() {
+                    return Some(WebSearchHit {
+                        engine: engine.name.clone(),
+                        query: q.to_owned(),
+                        url: engine
+                            .url_template
+                            .replace("{query}", &encode_uri_component(q)),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub fn default_web_search(&self, query: &str) -> Option<WebSearchHit> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let engine = self.search_engines.first()?;
+        Some(WebSearchHit {
+            engine: engine.name.clone(),
+            query: q.to_owned(),
+            url: engine
+                .url_template
+                .replace("{query}", &encode_uri_component(q)),
+        })
+    }
+}
+
+pub fn encode_uri_component(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_state_persists_learning_memory_aliases_pins_and_quick_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = LauncherState::default();
+        state.record_launch("nt", "app:notepad");
+        state.add_alias("app:notepad", "editor");
+        assert!(state.toggle_pin("app:notepad"));
+        state.record_terminal("git status");
+        state.record_web_search("rust gpui");
+        state.save(dir.path()).unwrap();
+
+        let loaded = LauncherState::read(dir.path()).unwrap();
+        assert!(loaded.is_pinned("app:notepad"));
+        assert!(loaded.learning_bonus("nt", "app:notepad") > 400);
+        assert_eq!(loaded.terminal_history, ["git status"]);
+        assert_eq!(loaded.web_search_history, ["rust gpui"]);
+        let links = loaded.match_quick_links("gh pane rust");
+        assert_eq!(links.len(), 1);
+        assert!(links[0].target.contains("pane+rust"));
+        let web = loaded.match_web_search("g hello world").unwrap();
+        assert_eq!(web.engine, "Google");
+        assert!(web.url.contains("hello+world"));
+    }
+}

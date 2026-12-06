@@ -1,0 +1,44 @@
+{
+  "name": "pane-sync",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-10-22",
+  "workers_dev": true,
+  "preview_urls": false,
+  "secrets": { "required": ["PAIRING_SECRET"] },
+  "vars": {
+    "SYNC_RETENTION_DAYS": "90",
+    "ORPHAN_RETENTION_HOURS": "24"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pane-sync",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "IMAGES", "bucket_name": "pane-sync-images" }
+  ],
+  "triggers": { "crons": ["0 * * * *"] },
+  "env": {
+    "production": {
+      "name": "pane-sync-production",
+      "secrets": { "required": ["PAIRING_SECRET"] },
+      "vars": {
+        "SYNC_RETENTION_DAYS": "90",
+        "ORPHAN_RETENTION_HOURS": "24"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "pane-sync-production",
+          "database_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ],
+      "r2_buckets": [
+        { "binding": "IMAGES", "bucket_name": "pane-sync-images-production" }
+      ],
+      "triggers": { "crons": ["0 * * * *"] }
+    }
+  }
+}

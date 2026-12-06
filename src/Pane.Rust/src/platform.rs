@@ -226,6 +226,14 @@ pub fn place_near_mouse(window: &Window, x: i32, y: i32) -> io::Result<()> {
     Ok(())
 }
 
+pub fn place_near_cursor(window: &Window) -> io::Result<()> {
+    let mut cursor = windows_sys::Win32::Foundation::POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    place_near_mouse(window, cursor.x, cursor.y)
+}
+
 pub fn visible(window: &Window) -> bool {
     unsafe { IsWindowVisible(hwnd(window)) != 0 }
 }
@@ -396,11 +404,19 @@ pub fn recover_pin_bounds(
 
 pub fn resize_window(window: &Window, width_dip: f32, height_dip: f32) -> io::Result<()> {
     let scale = window.scale_factor();
-    let width = (width_dip * scale).round() as i32;
-    let height = (height_dip * scale).round() as i32;
+    let handle = hwnd(window);
+    let mut outer = windows_sys::Win32::Foundation::RECT::default();
+    let mut client = windows_sys::Win32::Foundation::RECT::default();
+    if unsafe { GetWindowRect(handle, &mut outer) == 0 || GetClientRect(handle, &mut client) == 0 }
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SetWindowPos takes the outer size, while the launcher layout uses client pixels.
+    let width = (width_dip * scale).round() as i32 + (outer.right - outer.left) - client.right;
+    let height = (height_dip * scale).round() as i32 + (outer.bottom - outer.top) - client.bottom;
     let ok = unsafe {
         SetWindowPos(
-            hwnd(window),
+            handle,
             null_mut(),
             0,
             0,

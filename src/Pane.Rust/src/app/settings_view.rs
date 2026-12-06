@@ -271,6 +271,7 @@ struct SettingsView {
     hk_notes: Entity<InputState>,
     hk_words: Entity<InputState>,
     hk_screenshots: Entity<InputState>,
+    hk_screenshot_history: Entity<InputState>,
     hk_super_panel: Entity<InputState>,
     hk_gesture_pause: Entity<InputState>,
     hk_desktop_cards: Entity<InputState>,
@@ -347,6 +348,7 @@ impl SettingsView {
         let hk_notes = mk_hk(host.hotkeys.notes, window, cx);
         let hk_words = mk_hk(host.hotkeys.words, window, cx);
         let hk_screenshots = mk_hk(host.hotkeys.screenshots, window, cx);
+        let hk_screenshot_history = mk_hk(host.hotkeys.screenshot_history, window, cx);
         let hk_super_panel = mk_hk(host.hotkeys.super_panel, window, cx);
         let hk_gesture_pause = mk_hk(host.hotkeys.gesture_pause, window, cx);
         let hk_desktop_cards = mk_hk(host.hotkeys.desktop_cards, window, cx);
@@ -391,6 +393,7 @@ impl SettingsView {
             hk_notes,
             hk_words,
             hk_screenshots,
+            hk_screenshot_history,
             hk_super_panel,
             hk_gesture_pause,
             hk_desktop_cards,
@@ -1292,12 +1295,13 @@ impl Render for SettingsView {
                                     ))
                                     .child(hk_pair(
                                         ("Screenshots", &self.hk_screenshots),
-                                        ("Super Panel", &self.hk_super_panel),
+                                        ("Screenshot History", &self.hk_screenshot_history),
                                     ))
                                     .child(hk_pair(
+                                        ("Super Panel", &self.hk_super_panel),
                                         ("Pause Gestures", &self.hk_gesture_pause),
-                                        ("Desktop Cards", &self.hk_desktop_cards),
                                     ))
+                                    .child(div().w_1_2().child(hk_cell("Desktop Cards", &self.hk_desktop_cards)))
                                     .child(
                                         Button::new("apply-hotkeys")
                                             .label("Apply Hotkeys")
@@ -1316,6 +1320,7 @@ impl Render for SettingsView {
                                                         notes: parse(&v.hk_notes, "Notes")?,
                                                         words: parse(&v.hk_words, "Words")?,
                                                         screenshots: parse(&v.hk_screenshots, "Screenshots")?,
+                                                        screenshot_history: parse(&v.hk_screenshot_history, "Screenshot History")?,
                                                         super_panel: parse(&v.hk_super_panel, "Super Panel")?,
                                                         gesture_pause: parse(&v.hk_gesture_pause, "Pause Gestures")?,
                                                         desktop_cards: parse(&v.hk_desktop_cards, "Desktop Cards")?,

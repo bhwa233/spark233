@@ -57,9 +57,9 @@ The client verifies the setup EXE against its SHA-256 before quitting. Setup wai
 
 ## Run
 
-- `Ctrl+Alt+Shift+L` toggles the launcher.
-- `Ctrl+Alt+Shift+C` opens clipboard history. Click the history panel to focus it, then press Enter to paste the selected item or Shift+Enter to paste text or file paths as plain text.
-- `Ctrl+Alt+Shift+N` opens the notes manager. Notes autosave, and the clock button opens the selected note's version history.
+- `Alt+Space` toggles the launcher.
+- `Alt+V` opens clipboard history. Click the history panel to focus it, then press Enter to paste the selected item or Shift+Enter to paste text or file paths as plain text.
+- `Ctrl+Alt+N` opens the notes manager. Notes autosave, and the clock button opens the selected note's version history.
 - `Ctrl+Alt+Shift+F` opens the words panel from selected text or the clipboard.
 - Search for `gj`, `shutdown`, or a request such as `shutdown 30 min` in the launcher to open the power timer. The notification area icon provides another entry point to the panels.
 - Type a shortcut name to filter results. Select with the arrow keys or mouse and press Enter or click to open it.
@@ -104,7 +104,7 @@ Selecting Plugins in a backup includes device-local configuration files and a sn
 
 ## Window host probe
 
-Run `.\target\release\spark233.exe --autostart --window-probe` to show a topmost desktop test card and start the launcher and clipboard panel hidden. In this mode, `Ctrl+Alt+Shift+R` toggles the launcher so the regular preview can keep using `Ctrl+Alt+Shift+L`. `Ctrl+Alt+Shift+C` opens or hides clipboard history.
+Run `.\target\release\spark233.exe --autostart --window-probe` to show a topmost desktop test card and start the launcher and clipboard panel hidden. In this mode, `Ctrl+Alt+Shift+R` toggles the launcher so the regular preview can keep using `Alt+Space`. `Alt+V` opens or hides clipboard history.
 
 The clipboard panel opens without taking focus. Clicking the text gives it focus and Escape returns focus to the prior window. The close button destroys the panel and releases its hotkey. The test card stays passive and can be closed with its close button.
 

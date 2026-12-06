@@ -4,13 +4,13 @@ use crate::{
     platform, win_v,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, IndexPath};
+use gpui_kit::component::{ActiveTheme, Icon, IndexPath, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -46,11 +46,15 @@ pub enum Command {
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 enum CollectionFilter {
     #[default]
     History,
     Favorites,
+    Text,
+    Images,
+    Files,
+    Pinned,
     Collections,
     Group(String),
 }
@@ -60,6 +64,10 @@ impl CollectionFilter {
         match self {
             Self::History => "History",
             Self::Favorites => "Favorites",
+            Self::Text => "Text",
+            Self::Images => "Images",
+            Self::Files => "Files",
+            Self::Pinned => "Pinned",
             Self::Collections => "All collections",
             Self::Group(name) => name,
         }
@@ -68,7 +76,9 @@ impl CollectionFilter {
 
 struct Entries {
     entries: Vec<Entry>,
-    matches: Vec<usize>,
+    sections: [Vec<Option<usize>>; 3],
+    pinned_expanded: bool,
+    hidden_pins: usize,
     query: String,
     collection: CollectionFilter,
     gallery_images: bool,
@@ -77,57 +87,105 @@ struct Entries {
     commands: async_channel::Sender<Command>,
     request: u64,
     pending_paste: Option<(u64, i64)>,
-    pending_plain: Option<i64>,
+    paste_on_release: Option<(i64, bool)>,
     paste_error: Option<String>,
 }
 
 impl Entries {
     fn filter(&mut self) {
         let query = self.query.to_lowercase();
-        self.matches = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let matches_collection = match &self.collection {
-                    CollectionFilter::History => !item.archived,
-                    CollectionFilter::Favorites => item.favorite,
-                    CollectionFilter::Collections => {
-                        item.favorite || !item.details.groups.is_empty()
-                    }
-                    CollectionFilter::Group(group) => item
+        self.sections.iter_mut().for_each(Vec::clear);
+        let today_threshold =
+            chrono::Utc::now().timestamp() - chrono::Duration::days(1).num_seconds();
+        for (index, item) in self.entries.iter().enumerate() {
+            let matches_collection = match &self.collection {
+                CollectionFilter::History => !item.archived,
+                CollectionFilter::Favorites => item.favorite,
+                CollectionFilter::Text => !item.archived && !item.files && item.image.is_none(),
+                CollectionFilter::Images => !item.archived && item.image.is_some(),
+                CollectionFilter::Files => !item.archived && item.files,
+                CollectionFilter::Pinned => !item.archived && item.pinned,
+                CollectionFilter::Collections => item.favorite || !item.details.groups.is_empty(),
+                CollectionFilter::Group(group) => item
+                    .details
+                    .groups
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(group)),
+            };
+            if matches_collection
+                && (!self.gallery_images || item.image.is_some())
+                && (item.text.to_lowercase().contains(&query)
+                    || item.details.note.to_lowercase().contains(&query)
+                    || item
                         .details
-                        .groups
+                        .tags
                         .iter()
-                        .any(|name| name.eq_ignore_ascii_case(group)),
+                        .any(|tag| tag.to_lowercase().contains(&query))
+                    || item
+                        .program
+                        .as_ref()
+                        .is_some_and(|program| program.to_lowercase().contains(&query)))
+            {
+                let section = if item.pinned {
+                    0
+                } else if item
+                    .copied_at
+                    .is_some_and(|copied_at| copied_at >= today_threshold)
+                {
+                    1
+                } else {
+                    2
                 };
-                (matches_collection
-                    && (!self.gallery_images || item.image.is_some())
-                    && (item.text.to_lowercase().contains(&query)
-                        || item.details.note.to_lowercase().contains(&query)
-                        || item
-                            .details
-                            .tags
-                            .iter()
-                            .any(|tag| tag.to_lowercase().contains(&query))
-                        || item
-                            .program
-                            .as_ref()
-                            .is_some_and(|program| program.to_lowercase().contains(&query))))
-                .then_some(index)
-            })
-            .collect();
+                self.sections[section].push(Some(index));
+            }
+        }
+        // Pane folds the pinned section after three entries while browsing without a query.
+        const PIN_PEEK: usize = 3;
+        let pinned = &mut self.sections[0];
+        self.hidden_pins = if query.is_empty() && self.collection != CollectionFilter::Pinned {
+            pinned.len().saturating_sub(PIN_PEEK)
+        } else {
+            0
+        };
+        if self.hidden_pins > 0 {
+            if !self.pinned_expanded {
+                pinned.truncate(PIN_PEEK);
+            }
+            pinned.push(None);
+        }
     }
 
-    fn entry(&self, index: usize) -> Option<&Entry> {
-        self.matches
-            .get(index)
-            .and_then(|&index| self.entries.get(index))
+    fn entry(&self, index: IndexPath) -> Option<&Entry> {
+        let entry_index = self.sections.get(index.section)?.get(index.row)?.as_ref()?;
+        self.entries.get(*entry_index)
+    }
+
+    fn index_paths(&self) -> impl Iterator<Item = IndexPath> + '_ {
+        self.sections
+            .iter()
+            .enumerate()
+            .flat_map(|(section, rows)| {
+                (0..rows.len()).map(move |row| IndexPath::new(row).section(section))
+            })
+    }
+
+    fn number(&self, index: IndexPath) -> Option<usize> {
+        let section_start = usize::from(self.collection != CollectionFilter::Pinned);
+        if index.section < section_start || self.entry(index).is_none() {
+            return None;
+        }
+        let number = index.row
+            + 1
+            + self.sections[section_start..index.section]
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
+        (number <= 9).then_some(number)
     }
 
     fn selected_id(&self) -> Option<i64> {
         self.selected
-            .and_then(|index| self.entry(index.row))
+            .and_then(|index| self.entry(index))
             .map(|entry| entry.id)
     }
 
@@ -151,7 +209,7 @@ impl Entries {
     }
 
     fn cancel_paste(&mut self) {
-        self.pending_plain = None;
+        self.paste_on_release = None;
         self.pending_paste = None;
     }
 }
@@ -159,8 +217,31 @@ impl Entries {
 impl ListDelegate for Entries {
     type Item = ListItem;
 
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.matches.len()
+    fn sections_count(&self, _: &App) -> usize {
+        self.sections.len()
+    }
+
+    fn items_count(&self, section: usize, _: &App) -> usize {
+        self.sections[section].len()
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let label = ["Pinned", "Today", "Earlier"][section];
+        Some(
+            div()
+                .h(px(24.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
     }
 
     fn perform_search(
@@ -181,9 +262,28 @@ impl ListDelegate for Entries {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
-        let entry = self.entry(index.row)?;
+        let Some(entry) = self.entry(index) else {
+            let label = if self.pinned_expanded {
+                "Show fewer pinned entries".to_owned()
+            } else {
+                format!("Show {} more pinned entries", self.hidden_pins)
+            };
+            return Some(
+                ListItem::new(index)
+                    .accessibility_label(label.clone())
+                    .child(label),
+            );
+        };
         let id = entry.id;
-        let item = ListItem::new(index.row)
+        let item = ListItem::new(index)
+            .on_mouse_enter(
+                cx.listener(move |list, event: &MouseMoveEvent, window, cx| {
+                    if event.pressed_button.is_none() && list.selected_index() != Some(index) {
+                        list.set_selected_index(Some(index), window, cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .role(Role::Group)
             .accessibility_label(entry.text.clone());
         Some(
@@ -194,6 +294,15 @@ impl ListDelegate for Entries {
                     .gap_2()
                     .truncate()
                     .text_sm()
+                    .when_some(self.number(index), |row, number| {
+                        row.child(
+                            div()
+                                .w(px(16.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(number.to_string()),
+                        )
+                    })
                     .when_some(self.merge_selection.as_ref(), |row, selected| {
                         row.child(
                             Checkbox::new(("merge-item", id as usize))
@@ -279,7 +388,26 @@ impl ListDelegate for Entries {
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         if !secondary {
-            self.request_paste(false, window);
+            if let Some(index) = self.selected
+                && self.sections[index.section]
+                    .get(index.row)
+                    .is_some_and(Option::is_none)
+            {
+                self.pinned_expanded = !self.pinned_expanded;
+                self.filter();
+                let fold = self.sections[0].len() - 1;
+                window.on_next_frame({
+                    let list = cx.entity();
+                    move |window, cx| {
+                        list.update(cx, |list, cx| {
+                            list.set_selected_index(Some(IndexPath::new(fold)), window, cx);
+                            list.scroll_to_selected_item(window, cx);
+                        })
+                    }
+                });
+            } else {
+                self.request_paste(false, window);
+            }
         }
         cx.notify();
     }
@@ -292,6 +420,10 @@ impl ListDelegate for Entries {
 
 pub struct HistoryPanel {
     entries: Entity<ListState<Entries>>,
+    search: Entity<InputState>,
+    actions_open: bool,
+    _search_changes: Subscription,
+    _history_keys: Subscription,
     commands: async_channel::Sender<Command>,
     error: Option<String>,
     exclusions: Vec<String>,
@@ -333,7 +465,9 @@ impl HistoryPanel {
             ListState::new(
                 Entries {
                     entries: Vec::new(),
-                    matches: Vec::new(),
+                    sections: Default::default(),
+                    pinned_expanded: false,
+                    hidden_pins: 0,
                     query: String::new(),
                     collection: CollectionFilter::History,
                     gallery_images: false,
@@ -342,13 +476,37 @@ impl HistoryPanel {
                     commands: commands.clone(),
                     request: 0,
                     pending_paste: None,
-                    pending_plain: None,
+                    paste_on_release: None,
                     paste_error: None,
                 },
                 window,
                 cx,
             )
-            .searchable(true)
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard"));
+        let search_changes = cx.subscribe_in(&search, window, |view, search, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = search.read(cx).value().trim().to_owned();
+                view.change_query(query, window, cx);
+            }
+        });
+        let window_id = window.window_handle().window_id();
+        let panel = cx.weak_entity();
+        let history_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == window_id
+                && !event
+                    .context_stack
+                    .iter()
+                    .any(|context| context.contains("PopupMenu"))
+                && panel
+                    .update(cx, |view, cx| {
+                        view.handle_history_key(&event.keystroke, window, cx)
+                    })
+                    .unwrap_or(false)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
         });
         let changes = cx.observe(&entries, |_, _, cx| cx.notify());
         let exclusion_editor =
@@ -369,6 +527,10 @@ impl HistoryPanel {
         });
         Self {
             entries,
+            search,
+            actions_open: false,
+            _search_changes: search_changes,
+            _history_keys: history_keys,
             commands,
             error: None,
             exclusions: Vec::new(),
@@ -563,10 +725,9 @@ impl HistoryPanel {
             Ok((report, entries)) => {
                 self.set_entries(Ok(entries), None, window, cx);
                 if report.added + report.existing > 0 {
-                    self.entries.update(cx, |list, cx| {
-                        list.delegate_mut().query.clear();
-                        list.set_query("", window, cx);
-                    });
+                    self.search
+                        .update(cx, |search, cx| search.set_value("", window, cx));
+                    self.change_query(String::new(), window, cx);
                     self.change_collection(CollectionFilter::Group(group), true, window, cx);
                 }
                 self.gallery_status = Some(format!(
@@ -595,6 +756,180 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    pub(crate) fn reset_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.entries
+            .update(cx, |list, _| list.delegate_mut().query.clear());
+        self.actions_open = false;
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
+        self.change_collection(CollectionFilter::History, false, window, cx);
+    }
+
+    fn change_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.entries.update(cx, |list, cx| {
+            let entries = list.delegate_mut();
+            if entries.query == query {
+                return;
+            }
+            entries.cancel_paste();
+            entries.query = query;
+            entries.filter();
+            let selection = entries.index_paths().next();
+            list.set_selected_index(selection, window, cx);
+            list.scroll_handle()
+                .base_handle()
+                .set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+    }
+
+    fn handle_history_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editing_text.is_some() || self.editing_details.is_some() || self.editing_exclusions
+        {
+            return false;
+        }
+        let modifiers = keystroke.modifiers;
+        let plain_key =
+            !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
+        match keystroke.key.as_str() {
+            "escape" if plain_key => {
+                if !self.search.read(cx).value().is_empty() {
+                    self.search
+                        .update(cx, |search, cx| search.set_value("", window, cx));
+                    self.change_query(String::new(), window, cx);
+                } else if let CollectionFilter::Collections | CollectionFilter::Group(_) =
+                    self.entries.read(cx).delegate().collection
+                {
+                    self.change_collection(CollectionFilter::History, false, window, cx);
+                } else {
+                    self.cancel_paste(cx);
+                    if self.probe {
+                        app::close_probe(window, cx);
+                    } else {
+                        app::dismiss(window, cx, true);
+                    }
+                }
+                true
+            }
+            "p" if modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && !modifiers.shift =>
+            {
+                let list = self.entries.read(cx);
+                if let Some(entry) = list
+                    .selected_index()
+                    .and_then(|index| list.delegate().entry(index))
+                {
+                    let _ = self
+                        .commands
+                        .try_send(Command::Pin(entry.id, !entry.pinned));
+                }
+                true
+            }
+            "up" | "down" if plain_key => {
+                self.entries.update(cx, |list, cx| {
+                    let entries = list.delegate();
+                    let current = list.selected_index();
+                    let selection = if keystroke.key == "down" {
+                        entries.index_paths().find(|index| {
+                            current.is_none_or(|current| {
+                                (index.section, index.row) > (current.section, current.row)
+                            })
+                        })
+                    } else {
+                        entries
+                            .index_paths()
+                            .take_while(|index| {
+                                current.is_some_and(|current| {
+                                    (index.section, index.row) < (current.section, current.row)
+                                })
+                            })
+                            .last()
+                    };
+                    if let Some(selection) = selection {
+                        list.set_selected_index(Some(selection), window, cx);
+                        list.scroll_to_item(selection, ScrollStrategy::Nearest, window, cx);
+                        cx.notify();
+                    }
+                });
+                true
+            }
+            "tab"
+                if plain_key
+                    && app::host_settings(cx)
+                        .module_enabled(crate::settings::ModuleId::Launcher) =>
+            {
+                let list = self.entries.read(cx);
+                let selected = list
+                    .selected_index()
+                    .and_then(|index| list.delegate().entry(index));
+                if let Some(entry) = selected.filter(|entry| entry.image.is_none()) {
+                    let mut paths = Vec::new();
+                    let mut text = None;
+                    if entry.files {
+                        paths.extend(
+                            entry
+                                .text
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(PathBuf::from),
+                        );
+                    } else {
+                        text = Some(entry.text.clone());
+                    }
+                    self.cancel_paste(cx);
+                    app::dismiss(window, cx, false);
+                    if let Some(text) = text {
+                        app::launcher_text(text, cx);
+                    } else if !paths.is_empty() {
+                        app::launcher_files(paths, cx);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            "enter" if plain_key => {
+                self.entries.update(cx, |list, cx| {
+                    list.delegate_mut().confirm(false, window, cx);
+                });
+                true
+            }
+            key if modifiers.alt
+                && !modifiers.control
+                && !modifiers.platform
+                && !modifiers.shift =>
+            {
+                let Ok(number @ 1..=9) = key.parse::<usize>() else {
+                    return false;
+                };
+                self.entries.update(cx, |list, cx| {
+                    let entries = list.delegate();
+                    let selection = entries
+                        .index_paths()
+                        .find(|&index| entries.number(index) == Some(number));
+                    if let Some(selection) = selection {
+                        list.set_selected_index(Some(selection), window, cx);
+                        let entries = list.delegate_mut();
+                        entries.cancel_paste();
+                        entries.paste_on_release = entries.selected_id().map(|id| (id, false));
+                        cx.notify();
+                    }
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn change_collection(
         &mut self,
         collection: CollectionFilter,
@@ -607,9 +942,13 @@ impl HistoryPanel {
             entries.cancel_paste();
             entries.collection = collection;
             entries.gallery_images = gallery_images;
+            entries.pinned_expanded = false;
             entries.filter();
-            let selection = (!entries.matches.is_empty()).then_some(IndexPath::new(0));
+            let selection = entries.index_paths().next();
             list.set_selected_index(selection, window, cx);
+            list.scroll_handle()
+                .base_handle()
+                .set_offset(point(px(0.), px(0.)));
             cx.notify();
         });
     }
@@ -734,18 +1073,20 @@ impl HistoryPanel {
                 self.entries.update(cx, |list, cx| {
                     let selected = preferred.or_else(|| {
                         list.selected_index()
-                            .and_then(|index| list.delegate().entry(index.row))
+                            .and_then(|index| list.delegate().entry(index))
                             .map(|item| item.id)
                     });
                     let delegate = list.delegate_mut();
                     delegate.entries = entries;
                     delegate.filter();
                     let selected = delegate
-                        .matches
-                        .iter()
-                        .position(|&index| Some(delegate.entries[index].id) == selected)
-                        .or_else(|| (!delegate.matches.is_empty()).then_some(0))
-                        .map(IndexPath::new);
+                        .index_paths()
+                        .find(|&index| {
+                            delegate
+                                .entry(index)
+                                .is_some_and(|entry| Some(entry.id) == selected)
+                        })
+                        .or_else(|| delegate.index_paths().next());
                     list.set_selected_index(selected, window, cx);
                     cx.notify();
                 });
@@ -988,7 +1329,7 @@ impl Render for HistoryPanel {
         let merging_selection = list.delegate().merge_selection.clone();
         let selected = list
             .selected_index()
-            .and_then(|index| list.delegate().entry(index.row));
+            .and_then(|index| list.delegate().entry(index));
         let entry = selected.map(|entry| (entry.id, entry.pinned));
         let metadata = selected.map(|entry| (entry.id, entry.details.clone()));
         let image_for_ocr = selected.and_then(|entry| entry.image.clone());
@@ -1050,14 +1391,21 @@ impl Render for HistoryPanel {
         let favorite_commands = self.commands.clone();
         let probe = self.probe;
         let panel = cx.weak_entity();
-        let collection = list.delegate().collection.name().to_owned();
+        let collection = list.delegate().collection.clone();
+        let show_actions = self.actions_open || merging_selection.is_some();
+        let filters = [
+            (CollectionFilter::History, IconName::Clipboard, "All"),
+            (CollectionFilter::Favorites, IconName::Bookmark, "Favorites"),
+            (CollectionFilter::Text, IconName::Type, "Text"),
+            (CollectionFilter::Images, IconName::Image, "Images"),
+            (CollectionFilter::Files, IconName::Folder, "Files"),
+            (CollectionFilter::Pinned, IconName::Pin, "Pinned"),
+        ];
         div()
             .id("clipboard-panel")
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 let modifiers = key.modifiers;
@@ -1067,10 +1415,18 @@ impl Render for HistoryPanel {
                     && !modifiers.alt
                     && !modifiers.platform
                 {
-                    this.entries.update(cx, |list, _| {
+                    this.entries.update(cx, |list, cx| {
                         let entries = list.delegate_mut();
                         entries.cancel_paste();
-                        entries.pending_plain = entries.selected_id();
+                        if let Some(index) = entries.selected
+                            && entries.sections[index.section]
+                                .get(index.row)
+                                .is_some_and(Option::is_none)
+                        {
+                            entries.confirm(false, window, cx);
+                        } else {
+                            entries.paste_on_release = entries.selected_id().map(|id| (id, true));
+                        }
                     });
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1078,13 +1434,13 @@ impl Render for HistoryPanel {
             }))
             .on_modifiers_changed(
                 cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
-                    if !event.modifiers.shift {
+                    if event.modifiers == Modifiers::default() {
                         this.entries.update(cx, |list, cx| {
                             let entries = list.delegate_mut();
-                            if let Some(id) = entries.pending_plain.take()
+                            if let Some((id, plain_only)) = entries.paste_on_release.take()
                                 && entries.selected_id() == Some(id)
                             {
-                                entries.request_paste(true, window);
+                                entries.request_paste(plain_only, window);
                                 cx.notify();
                             }
                         });
@@ -1093,13 +1449,76 @@ impl Render for HistoryPanel {
             )
             .child(
                 div()
+                    .pt(px(16.))
+                    .pb(px(8.))
+                    .px(px(16.))
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .cursor_move()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div().occlude().child(
+                            Input::new(&self.search)
+                                .accessibility_id("clipboard-search")
+                                .h(px(32.))
+                                .prefix(Icon::new(IconName::Search).size(px(15.)))
+                                .cleanable(true),
+                        ),
+                    ),
+            )
+            .child(
+                div()
                     .flex()
-                    .items_start()
-                    .gap_1()
+                    .items_center()
+                    .justify_between()
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .children(filters.into_iter().map(|(filter, icon, label)| {
+                                let selected = filter == collection;
+                                Button::new(ElementId::Name(
+                                    format!("clipboard-kind-{label}").into(),
+                                ))
+                                .icon(icon)
+                                .ghost()
+                                .w(px(32.))
+                                .h(px(28.))
+                                .selected(selected)
+                                .toggled(selected)
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.change_collection(filter.clone(), false, window, cx);
+                                    },
+                                ))
+                            })),
+                    )
                     .child(
                         Button::new("collection-filter")
-                            .label(collection)
+                            .icon(IconName::FolderOpen)
+                            .w(px(28.))
+                            .h(px(28.))
                             .ghost()
+                            .selected(matches!(
+                                &collection,
+                                CollectionFilter::Collections | CollectionFilter::Group(_)
+                            ))
+                            .tooltip(
+                                if matches!(&collection, CollectionFilter::Group(_)) {
+                                    collection.name()
+                                } else {
+                                    "Collections"
+                                }
+                                .to_owned(),
+                            )
                             .accessibility_label("Filter clipboard history")
                             .dropdown_menu(move |menu, _, cx| {
                                 let Some(view) = panel.upgrade() else {
@@ -1116,131 +1535,139 @@ impl Render for HistoryPanel {
                                     .collect();
                                 groups.sort_by_key(|name| name.to_lowercase());
                                 groups.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-                                [
-                                    CollectionFilter::History,
-                                    CollectionFilter::Favorites,
-                                    CollectionFilter::Collections,
-                                ]
-                                .into_iter()
-                                .chain(groups.into_iter().map(CollectionFilter::Group))
-                                .fold(menu, |menu, choice| {
-                                    let panel = panel.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(choice.name().to_owned()).on_click(
-                                            move |_, window, cx| {
-                                                let _ = panel.update(cx, |panel, cx| {
-                                                    panel.change_collection(
-                                                        choice.clone(),
-                                                        false,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ),
-                                    )
-                                })
+                                [CollectionFilter::History, CollectionFilter::Collections]
+                                    .into_iter()
+                                    .chain(groups.into_iter().map(CollectionFilter::Group))
+                                    .fold(menu, |menu, choice| {
+                                        let panel = panel.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(choice.name().to_owned()).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = panel.update(cx, |panel, cx| {
+                                                        panel.change_collection(
+                                                            choice.clone(),
+                                                            false,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                    })
                             }),
-                    )
-                    .when_some(merging_selection.clone(), |header, selection| {
-                        header.child(
-                            Button::new("merge-entries")
-                                .label("Merge")
-                                .disabled(selection.len() < 2 || self.merging)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    match this.commands.try_send(Command::Merge(selection.clone()))
-                                    {
-                                        Ok(()) => this.merging = true,
-                                        Err(error) => this.error = Some(error.to_string()),
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap_1()
-                            .when(
-                                self.win_v.is_some()
-                                    && (self.win_v_state.restoring
-                                        || app::host_settings(cx)
-                                            .module_enabled(crate::settings::ModuleId::Clipboard)),
-                                |buttons| {
-                                    let panel = cx.weak_entity();
-                                    let state = self.win_v_state;
-                                    let status = if state.restoring {
-                                        "Win+V restoration pending"
-                                    } else if self.win_v_registered {
-                                        "Win+V opens spark233"
-                                    } else if state.enabled {
-                                        "Win+V registration pending"
-                                    } else {
-                                        "Windows Win+V"
-                                    };
-                                    buttons.child(
-                                        Button::new("win-v-settings")
-                                            .icon(IconName::Keyboard)
-                                            .ghost()
-                                            .tooltip(status)
-                                            .accessibility_label(status)
-                                            .disabled(self.changing_win_v)
-                                            .dropdown_menu(move |menu, _, _| {
-                                                let actions = if state.restoring {
-                                                    vec![
-                                                        (
-                                                            "Restart Explorer to restore Win+V",
-                                                            win_v::Action::Restart,
-                                                        ),
-                                                        (
-                                                            "Refresh Win+V status",
-                                                            win_v::Action::Refresh,
-                                                        ),
-                                                    ]
-                                                } else if state.enabled {
-                                                    let history = if state.system_history_disabled {
-                                                        "Restore Windows clipboard history"
-                                                    } else {
-                                                        "Disable Windows clipboard history"
-                                                    };
-                                                    vec![
-                                                        (
-                                                            "Restore Windows Win+V",
-                                                            win_v::Action::Disable,
-                                                        ),
-                                                        (
-                                                            history,
-                                                            win_v::Action::SystemHistory(
-                                                                !state.system_history_disabled,
+                    ),
+            )
+            .when(show_actions, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .px(px(8.))
+                        .gap_1()
+                        .when_some(merging_selection.clone(), |header, selection| {
+                            header.child(
+                                Button::new("merge-entries")
+                                    .label("Merge")
+                                    .disabled(selection.len() < 2 || self.merging)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match this
+                                            .commands
+                                            .try_send(Command::Merge(selection.clone()))
+                                        {
+                                            Ok(()) => this.merging = true,
+                                            Err(error) => this.error = Some(error.to_string()),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap_1()
+                                .when(
+                                    self.win_v.is_some()
+                                        && (self.win_v_state.restoring
+                                            || app::host_settings(cx).module_enabled(
+                                                crate::settings::ModuleId::Clipboard,
+                                            )),
+                                    |buttons| {
+                                        let panel = cx.weak_entity();
+                                        let state = self.win_v_state;
+                                        let status = if state.restoring {
+                                            "Win+V restoration pending"
+                                        } else if self.win_v_registered {
+                                            "Win+V opens spark233"
+                                        } else if state.enabled {
+                                            "Win+V registration pending"
+                                        } else {
+                                            "Windows Win+V"
+                                        };
+                                        buttons.child(
+                                            Button::new("win-v-settings")
+                                                .icon(IconName::Keyboard)
+                                                .ghost()
+                                                .tooltip(status)
+                                                .accessibility_label(status)
+                                                .disabled(self.changing_win_v)
+                                                .dropdown_menu(move |menu, _, _| {
+                                                    let actions = if state.restoring {
+                                                        vec![
+                                                            (
+                                                                "Restart Explorer to restore Win+V",
+                                                                win_v::Action::Restart,
                                                             ),
-                                                        ),
-                                                        (
-                                                            "Restart Explorer",
-                                                            win_v::Action::Restart,
-                                                        ),
-                                                        (
-                                                            "Refresh Win+V status",
-                                                            win_v::Action::Refresh,
-                                                        ),
-                                                    ]
-                                                } else {
-                                                    vec![(
-                                                        "Open spark233 with Win+V",
-                                                        win_v::Action::Enable,
-                                                    )]
-                                                };
-                                                actions.into_iter().fold(
-                                                    menu,
-                                                    |menu, (label, action)| {
-                                                        let panel = panel.clone();
-                                                        menu.item(
-                                                            PopupMenuItem::new(label).on_click(
-                                                                move |_, _, cx| {
-                                                                    let _ = panel.update(
+                                                            (
+                                                                "Refresh Win+V status",
+                                                                win_v::Action::Refresh,
+                                                            ),
+                                                        ]
+                                                    } else if state.enabled {
+                                                        let history =
+                                                            if state.system_history_disabled {
+                                                                "Restore Windows clipboard history"
+                                                            } else {
+                                                                "Disable Windows clipboard history"
+                                                            };
+                                                        vec![
+                                                            (
+                                                                "Restore Windows Win+V",
+                                                                win_v::Action::Disable,
+                                                            ),
+                                                            (
+                                                                history,
+                                                                win_v::Action::SystemHistory(
+                                                                    !state.system_history_disabled,
+                                                                ),
+                                                            ),
+                                                            (
+                                                                "Restart Explorer",
+                                                                win_v::Action::Restart,
+                                                            ),
+                                                            (
+                                                                "Refresh Win+V status",
+                                                                win_v::Action::Refresh,
+                                                            ),
+                                                        ]
+                                                    } else {
+                                                        vec![(
+                                                            "Open spark233 with Win+V",
+                                                            win_v::Action::Enable,
+                                                        )]
+                                                    };
+                                                    actions.into_iter().fold(
+                                                        menu,
+                                                        |menu, (label, action)| {
+                                                            let panel = panel.clone();
+                                                            menu.item(
+                                                                PopupMenuItem::new(label).on_click(
+                                                                    move |_, _, cx| {
+                                                                        let _ = panel.update(
                                                                         cx,
                                                                         |panel, cx| {
                                                                             panel.configure_win_v(
@@ -1248,305 +1675,344 @@ impl Render for HistoryPanel {
                                                                             )
                                                                         },
                                                                     );
-                                                                },
-                                                            ),
-                                                        )
-                                                    },
-                                                )
-                                            }),
-                                    )
-                                },
-                            )
-                            .child(
-                                Button::new("import-gallery")
-                                    .icon(IconName::Upload)
-                                    .ghost()
-                                    .tooltip("Import images into a collection")
-                                    .accessibility_label("Import images into a collection")
-                                    .disabled(self.importing_gallery || self.exporting)
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.choose_gallery(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("merge-selection")
-                                    .icon(IconName::ListChecks)
-                                    .ghost()
-                                    .tooltip(if merging_selection.is_some() {
-                                        "Cancel selection"
-                                    } else {
-                                        "Select entries to merge"
-                                    })
-                                    .accessibility_label(if merging_selection.is_some() {
-                                        "Cancel selection"
-                                    } else {
-                                        "Select entries to merge"
-                                    })
-                                    .disabled(self.merging)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.entries.update(cx, |list, cx| {
-                                            let entries = list.delegate_mut();
-                                            entries.cancel_paste();
-                                            entries.merge_selection =
-                                                entries.merge_selection.is_none().then(Vec::new);
+                                                                    },
+                                                                ),
+                                                            )
+                                                        },
+                                                    )
+                                                }),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new("import-gallery")
+                                        .icon(IconName::Upload)
+                                        .ghost()
+                                        .tooltip("Import images into a collection")
+                                        .accessibility_label("Import images into a collection")
+                                        .disabled(self.importing_gallery || self.exporting)
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| view.choose_gallery(cx)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("merge-selection")
+                                        .icon(IconName::ListChecks)
+                                        .ghost()
+                                        .tooltip(if merging_selection.is_some() {
+                                            "Cancel selection"
+                                        } else {
+                                            "Select entries to merge"
+                                        })
+                                        .accessibility_label(if merging_selection.is_some() {
+                                            "Cancel selection"
+                                        } else {
+                                            "Select entries to merge"
+                                        })
+                                        .disabled(self.merging)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.entries.update(cx, |list, cx| {
+                                                let entries = list.delegate_mut();
+                                                entries.cancel_paste();
+                                                entries.merge_selection = entries
+                                                    .merge_selection
+                                                    .is_none()
+                                                    .then(Vec::new);
+                                                cx.notify();
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    Button::new("exclusions")
+                                        .icon(IconName::Shield)
+                                        .ghost()
+                                        .tooltip("Excluded programs")
+                                        .accessibility_label("Excluded programs")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_paste(cx);
+                                            let exclusions = this.exclusions.join("\n");
+                                            this.exclusion_editor.update(cx, |editor, cx| {
+                                                editor.set_value(exclusions, window, cx);
+                                                editor.focus(window, cx);
+                                            });
+                                            this.editing_exclusions = true;
                                             cx.notify();
-                                        });
-                                    })),
-                            )
-                            .child(
-                                Button::new("exclusions")
-                                    .icon(IconName::Shield)
-                                    .ghost()
-                                    .tooltip("Excluded programs")
-                                    .accessibility_label("Excluded programs")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_paste(cx);
-                                        let exclusions = this.exclusions.join("\n");
-                                        this.exclusion_editor.update(cx, |editor, cx| {
-                                            editor.set_value(exclusions, window, cx);
-                                            editor.focus(window, cx);
-                                        });
-                                        this.editing_exclusions = true;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("pin")
-                                    .icon(IconName::Pin)
-                                    .ghost()
-                                    .accessibility_label(pin_label)
-                                    .tooltip(pin_label)
-                                    .disabled(entry.is_none())
-                                    .on_click(move |_, _, _| {
-                                        if let Some((id, pinned)) = entry {
-                                            let _ = commands.try_send(Command::Pin(id, !pinned));
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("favorite")
-                                    .icon(IconName::Bookmark)
-                                    .ghost()
-                                    .accessibility_label(favorite_label)
-                                    .tooltip(favorite_label)
-                                    .disabled(favorite.is_none())
-                                    .on_click(move |_, _, _| {
-                                        if let Some((id, favorite)) = favorite {
-                                            let _ = favorite_commands
-                                                .try_send(Command::Favorite(id, !favorite));
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("segment-words")
-                                    .icon(IconName::Scissors)
-                                    .ghost()
-                                    .tooltip("Split into words")
-                                    .accessibility_label("Split into words")
-                                    .disabled(words.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(text) = &words {
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pin")
+                                        .icon(IconName::Pin)
+                                        .ghost()
+                                        .accessibility_label(pin_label)
+                                        .tooltip(pin_label)
+                                        .disabled(entry.is_none())
+                                        .on_click(move |_, _, _| {
+                                            if let Some((id, pinned)) = entry {
+                                                let _ =
+                                                    commands.try_send(Command::Pin(id, !pinned));
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("favorite")
+                                        .icon(IconName::Bookmark)
+                                        .ghost()
+                                        .accessibility_label(favorite_label)
+                                        .tooltip(favorite_label)
+                                        .disabled(favorite.is_none())
+                                        .on_click(move |_, _, _| {
+                                            if let Some((id, favorite)) = favorite {
+                                                let _ = favorite_commands
+                                                    .try_send(Command::Favorite(id, !favorite));
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("segment-words")
+                                        .icon(IconName::Scissors)
+                                        .ghost()
+                                        .tooltip("Split into words")
+                                        .accessibility_label("Split into words")
+                                        .disabled(words.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(text) = &words {
+                                                this.cancel_paste(cx);
+                                                app::words_from_history(text.clone(), window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("clipboard-send-ai")
+                                        .icon(IconName::MessageSquare)
+                                        .ghost()
+                                        .tooltip("Ask AI")
+                                        .accessibility_label("Ask AI")
+                                        .disabled(text_for_ai.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(text) = &text_for_ai {
+                                                this.cancel_paste(cx);
+                                                app::dismiss(window, cx, true);
+                                                app::open_ai(Some(text.clone()), cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("clipboard-send-translate")
+                                        .icon(IconName::Languages)
+                                        .ghost()
+                                        .tooltip("Translate")
+                                        .accessibility_label("Translate")
+                                        .disabled(text_for_translate.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(text) = &text_for_translate {
+                                                this.cancel_paste(cx);
+                                                app::dismiss(window, cx, true);
+                                                app::open_translation(Some(text.clone()), cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("clipboard-send-launcher")
+                                        .icon(IconName::Search)
+                                        .ghost()
+                                        .tooltip("Send to Launcher")
+                                        .accessibility_label("Send to Launcher")
+                                        .disabled(
+                                            text_for_launcher.is_none() && selected_files.is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_paste(cx);
-                                            app::words_from_history(text.clone(), window, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("clipboard-send-ai")
-                                    .icon(IconName::MessageSquare)
-                                    .ghost()
-                                    .tooltip("Ask AI")
-                                    .accessibility_label("Ask AI")
-                                    .disabled(text_for_ai.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(text) = &text_for_ai {
-                                            this.cancel_paste(cx);
-                                            app::dismiss(window, cx, true);
-                                            app::open_ai(Some(text.clone()), cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("clipboard-send-translate")
-                                    .icon(IconName::Languages)
-                                    .ghost()
-                                    .tooltip("Translate")
-                                    .accessibility_label("Translate")
-                                    .disabled(text_for_translate.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(text) = &text_for_translate {
-                                            this.cancel_paste(cx);
-                                            app::dismiss(window, cx, true);
-                                            app::open_translation(Some(text.clone()), cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("clipboard-send-launcher")
-                                    .icon(IconName::Search)
-                                    .ghost()
-                                    .tooltip("Send to Launcher")
-                                    .accessibility_label("Send to Launcher")
-                                    .disabled(
-                                        text_for_launcher.is_none() && selected_files.is_none(),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cancel_paste(cx);
-                                        app::dismiss(window, cx, false);
-                                        if let Some(paths) = &selected_files {
-                                            app::launcher_files(paths.clone(), cx);
-                                        } else if let Some(text) = &text_for_launcher {
-                                            app::launcher_text(text.clone(), cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("ocr-image")
-                                    .icon(IconName::FileText)
-                                    .ghost()
-                                    .tooltip("Recognize text in clipboard image")
-                                    .accessibility_label("Recognize text in clipboard image")
-                                    .disabled(image_for_ocr.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(path) = &image_for_ocr {
-                                            this.cancel_paste(cx);
-                                            app::recognize_clipboard_image(
-                                                path.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("edit-text")
-                                    .icon(IconName::FilePen)
-                                    .ghost()
-                                    .tooltip("Edit text")
-                                    .accessibility_label("Edit text")
-                                    .disabled(editable.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some((id, original, draft)) = &editable {
-                                            this.cancel_paste(cx);
-                                            this.text_editor.update(cx, |editor, cx| {
-                                                editor.set_value(
-                                                    draft.as_ref().unwrap_or(original).clone(),
+                                            app::dismiss(window, cx, false);
+                                            if let Some(paths) = &selected_files {
+                                                app::launcher_files(paths.clone(), cx);
+                                            } else if let Some(text) = &text_for_launcher {
+                                                app::launcher_text(text.clone(), cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("ocr-image")
+                                        .icon(IconName::FileText)
+                                        .ghost()
+                                        .tooltip("Recognize text in clipboard image")
+                                        .accessibility_label("Recognize text in clipboard image")
+                                        .disabled(image_for_ocr.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(path) = &image_for_ocr {
+                                                this.cancel_paste(cx);
+                                                app::recognize_clipboard_image(
+                                                    path.clone(),
                                                     window,
                                                     cx,
                                                 );
-                                                editor.focus(window, cx);
-                                            });
-                                            this.editing_text = Some((*id, original.clone()));
-                                            this.error = None;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("export-entry")
-                                    .icon(IconName::Download)
-                                    .ghost()
-                                    .tooltip("Export entry")
-                                    .accessibility_label("Export entry")
-                                    .disabled(
-                                        exportable.is_none()
-                                            || self.exporting
-                                            || self.importing_gallery,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some((id, name)) = exportable {
-                                            this.cancel_paste(cx);
-                                            let pick =
-                                                cx.prompt_for_new_path(Path::new(""), Some(name));
-                                            this.exporting = true;
-                                            cx.spawn(async move |view, cx| {
-                                                let selection = pick
-                                                    .await
-                                                    .map_err(|error| error.to_string())
-                                                    .and_then(|result| {
-                                                        result.map_err(|error| error.to_string())
-                                                    });
-                                                let _ = view.update(cx, |view, cx| {
-                                                    match selection {
-                                                        Ok(Some(path)) => {
-                                                            if let Err(error) = view
-                                                                .commands
-                                                                .try_send(Command::Export(id, path))
-                                                            {
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("edit-text")
+                                        .icon(IconName::FilePen)
+                                        .ghost()
+                                        .tooltip("Edit text")
+                                        .accessibility_label("Edit text")
+                                        .disabled(editable.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some((id, original, draft)) = &editable {
+                                                this.cancel_paste(cx);
+                                                this.text_editor.update(cx, |editor, cx| {
+                                                    editor.set_value(
+                                                        draft.as_ref().unwrap_or(original).clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    editor.focus(window, cx);
+                                                });
+                                                this.editing_text = Some((*id, original.clone()));
+                                                this.error = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("export-entry")
+                                        .icon(IconName::Download)
+                                        .ghost()
+                                        .tooltip("Export entry")
+                                        .accessibility_label("Export entry")
+                                        .disabled(
+                                            exportable.is_none()
+                                                || self.exporting
+                                                || self.importing_gallery,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some((id, name)) = exportable {
+                                                this.cancel_paste(cx);
+                                                let pick = cx
+                                                    .prompt_for_new_path(Path::new(""), Some(name));
+                                                this.exporting = true;
+                                                cx.spawn(async move |view, cx| {
+                                                    let selection = pick
+                                                        .await
+                                                        .map_err(|error| error.to_string())
+                                                        .and_then(|result| {
+                                                            result
+                                                                .map_err(|error| error.to_string())
+                                                        });
+                                                    let _ = view.update(cx, |view, cx| {
+                                                        match selection {
+                                                            Ok(Some(path)) => {
+                                                                if let Err(error) =
+                                                                    view.commands.try_send(
+                                                                        Command::Export(id, path),
+                                                                    )
+                                                                {
+                                                                    view.exporting = false;
+                                                                    view.error =
+                                                                        Some(error.to_string());
+                                                                }
+                                                            }
+                                                            Ok(None) => view.exporting = false,
+                                                            Err(error) => {
                                                                 view.exporting = false;
-                                                                view.error =
-                                                                    Some(error.to_string());
+                                                                view.error = Some(error);
                                                             }
                                                         }
-                                                        Ok(None) => view.exporting = false,
-                                                        Err(error) => {
-                                                            view.exporting = false;
-                                                            view.error = Some(error);
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("details")
-                                    .icon(IconName::Pencil)
-                                    .ghost()
-                                    .accessibility_label("Edit details")
-                                    .tooltip("Edit details")
-                                    .disabled(metadata.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some((id, details)) = &metadata {
-                                            this.open_details(*id, details, window, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("delete")
-                                    .icon(IconName::Trash)
-                                    .ghost()
-                                    .accessibility_label(delete_label)
-                                    .tooltip(delete_label)
-                                    .disabled(entry.is_none())
-                                    .on_click(move |_, _, _| {
-                                        if let Some((id, _)) = entry {
-                                            let _ = remove.try_send(Command::Remove(id));
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("close")
-                                    .icon(IconName::X)
-                                    .ghost()
-                                    .accessibility_label("Close")
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.cancel_paste(cx);
-                                        if probe {
-                                            app::close_probe(window, cx);
-                                        } else {
-                                            app::dismiss(window, cx, true);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("details")
+                                        .icon(IconName::Pencil)
+                                        .ghost()
+                                        .accessibility_label("Edit details")
+                                        .tooltip("Edit details")
+                                        .disabled(metadata.is_none())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some((id, details)) = &metadata {
+                                                this.open_details(*id, details, window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("delete")
+                                        .icon(IconName::Trash)
+                                        .ghost()
+                                        .accessibility_label(delete_label)
+                                        .tooltip(delete_label)
+                                        .disabled(entry.is_none())
+                                        .on_click(move |_, _, _| {
+                                            if let Some((id, _)) = entry {
+                                                let _ = remove.try_send(Command::Remove(id));
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("history-list")
                     .flex_1()
                     .min_h_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.entries.update(cx, |list, cx| list.focus(window, cx));
-                        }),
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .px(px(8.))
+                    .child(List::new(&self.entries).scrollbar_visible(false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .px(px(16.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .when(entry.is_some(), |bar| {
+                                bar.child("Enter  Paste").child("Shift+Enter  Plain text")
+                            })
+                            .child("Esc  Back"),
                     )
-                    .child(List::new(&self.entries).search_placeholder("Search clipboard")),
+                    .child(
+                        Button::new("clipboard-actions")
+                            .icon(IconName::Ellipsis)
+                            .ghost()
+                            .small()
+                            .tooltip("Clipboard actions")
+                            .accessibility_label("Clipboard actions")
+                            .toggled(show_actions)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.actions_open = !view.actions_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("close")
+                            .icon(IconName::X)
+                            .ghost()
+                            .small()
+                            .tooltip("Close")
+                            .accessibility_label("Close")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.cancel_paste(cx);
+                                if probe {
+                                    app::close_probe(window, cx);
+                                } else {
+                                    app::dismiss(window, cx, true);
+                                }
+                            })),
+                    ),
             )
             .when_some(
                 self.error

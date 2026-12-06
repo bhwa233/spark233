@@ -12,14 +12,15 @@ use crate::{
 };
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{IconName, IndexPath, Theme};
+use gpui_kit::component::{IconName, Theme};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+mod launcher_layout;
 
 actions!(
     pane,
@@ -70,6 +71,8 @@ enum Row {
         preview: String,
     },
     App(usize),
+    File(crate::files::Hit),
+    MoreFiles(i32),
     Plugin(Box<plugins::Plugin>, plugins::Hit),
 }
 
@@ -82,12 +85,17 @@ struct Apps {
     plugins: Vec<plugins::Plugin>,
     plugin_hits: Vec<(plugins::Plugin, plugins::Hit)>,
     note_hits: Vec<(i64, String, String)>,
+    file_preview: Option<crate::files::Page>,
+    file_search_cancel: Option<crate::files::Cancel>,
+    file_search_task: Task<()>,
     web_suggestions: Vec<String>,
     plugin_error: Option<String>,
     plugin_action: Option<Task<()>>,
+    search: Task<()>,
+    prompt: Option<(QuickLinkHit, bool)>,
     power_command_running: bool,
     plugins_suspended: bool,
-    selected: Option<IndexPath>,
+    selected: Option<usize>,
     loading: bool,
     error: Option<String>,
     catalog_errors: Vec<String>,
@@ -135,6 +143,14 @@ impl Apps {
         for (plugin, hit) in &self.plugin_hits {
             rows.push(Row::Plugin(Box::new(plugin.clone()), hit.clone()));
         }
+        if let Some(page) = &self.file_preview {
+            // The original launcher shows three file rows before its View all entry.
+            const INLINE_FILES: usize = 3;
+            rows.extend(page.hits.iter().take(INLINE_FILES).cloned().map(Row::File));
+            if page.total > INLINE_FILES as i32 {
+                rows.push(Row::MoreFiles(page.total));
+            }
+        }
         for suggestion in &self.web_suggestions {
             if let Some(hit) = self.state.default_web_search(suggestion) {
                 rows.push(Row::WebSuggestion {
@@ -148,14 +164,14 @@ impl Apps {
     }
 
     fn selected_app(&self) -> Option<&launcher::Shortcut> {
-        let row = self.selected?.row;
+        let row = self.selected?;
         match self.rows.get(row)? {
             Row::App(index) => self.shortcuts.get(*index),
             _ => None,
         }
     }
 
-    fn persist_state(&self, cx: &mut Context<ListState<Self>>) {
+    fn persist_state(&self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.background_spawn(async move {
             if let Ok(data) = clipboard::data_directory() {
@@ -170,7 +186,7 @@ impl Apps {
         index: usize,
         admin: bool,
         window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
+        cx: &mut Context<Self>,
     ) {
         let Some(shortcut) = self.shortcuts.get(index) else {
             return;
@@ -203,7 +219,7 @@ impl Apps {
         action: Option<String>,
         attachment: Option<plugins::LauncherAttachment>,
         window: &Window,
-        cx: &mut Context<ListState<Self>>,
+        cx: &mut Context<Self>,
     ) {
         self.plugin_error = None;
         let job = cx.background_spawn(async move {
@@ -213,20 +229,18 @@ impl Apps {
             let result = job.await;
             let _ = cx.update(|window, cx| {
                 let _ = list.update(cx, |list, cx| {
-                    list.delegate_mut().plugin_action = None;
+                    list.plugin_action = None;
                     match result {
                         Ok(plugins::Effect::Copy { text }) => {
                             match platform::clipboard::write_text(window, text) {
                                 Ok(()) => app::dismiss(window, cx, true),
                                 Err(error) => {
-                                    list.delegate_mut().plugin_error = Some(error.to_string());
+                                    list.plugin_error = Some(error.to_string());
                                 }
                             }
                         }
-                        Ok(plugins::Effect::Message { text }) => {
-                            list.delegate_mut().plugin_error = Some(text)
-                        }
-                        Err(error) => list.delegate_mut().plugin_error = Some(error.to_string()),
+                        Ok(plugins::Effect::Message { text }) => list.plugin_error = Some(text),
+                        Err(error) => list.plugin_error = Some(error.to_string()),
                     }
                     cx.notify();
                 });
@@ -234,192 +248,17 @@ impl Apps {
         }));
         cx.notify();
     }
-}
-
-impl ListDelegate for Apps {
-    type Item = ListItem;
-
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.rows.len()
-    }
-
-    fn render_item(
-        &mut self,
-        index: IndexPath,
-        _: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Option<Self::Item> {
-        let list = cx.weak_entity();
-        let row = self.rows.get(index.row)?;
-        match row {
-            Row::Power(power) => {
-                let name = power.name();
-                Some(
-                    ListItem::new("power-timer")
-                        .accessibility_label(name.clone())
-                        .child(name),
-                )
-            }
-            Row::Calculator(value) => Some(
-                ListItem::new("calculator")
-                    .accessibility_label(format!("Copy result {value}"))
-                    .child(format!("= {value}")),
-            ),
-            Row::Terminal(cmd) => Some(
-                ListItem::new(("terminal", index.row))
-                    .accessibility_label(format!("Run terminal command {cmd}"))
-                    .child(format!("> {cmd}")),
-            ),
-            Row::QuickLink(hit) => Some(
-                ListItem::new(("quick-link", index.row))
-                    .accessibility_label(format!("Quick link {}", hit.name))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(hit.name.clone())
-                            .child(div().text_xs().child(hit.detail.clone())),
-                    ),
-            ),
-            Row::WebSearch(hit) => Some(
-                ListItem::new(("web-search", index.row))
-                    .accessibility_label(format!("Search {} for {}", hit.engine, hit.query))
-                    .child(format!("Search {}: {}", hit.engine, hit.query)),
-            ),
-            Row::WebSuggestion { engine, query, .. } => Some(
-                ListItem::new(("web-suggestion", index.row))
-                    .accessibility_label(format!("Suggestion {query}"))
-                    .child(format!("{engine}: {query}")),
-            ),
-            Row::System(cmd) => Some(
-                ListItem::new(SharedString::from(cmd.id))
-                    .accessibility_label(cmd.name)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .w_full()
-                            .child(cmd.name)
-                            .child(div().text_xs().child(cmd.detail)),
-                    ),
-            ),
-            Row::Note { title, preview, .. } => Some(
-                ListItem::new(("note", index.row))
-                    .accessibility_label(format!("Note {title}"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(format!("[Note] {title}"))
-                            .when(!preview.is_empty(), |item| {
-                                item.child(div().text_xs().child(preview.clone()))
-                            }),
-                    ),
-            ),
-            Row::Plugin(plugin, hit) => Some(
-                ListItem::new(("plugin-result", index.row))
-                    .accessibility_label(format!("{}: {}", plugin.manifest.name, hit.title))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when_some(hit.icon.clone(), |row, path| {
-                                row.child(
-                                    div()
-                                        .id(("plugin-result-icon", index.row))
-                                        .role(Role::Image)
-                                        .aria_label(format!("{} icon", hit.title))
-                                        .size(px(18.))
-                                        .flex_shrink_0()
-                                        .child(
-                                            img(path).size_full().object_fit(ObjectFit::Contain),
-                                        ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(hit.title.clone())
-                                    .when_some(hit.detail.clone(), |pane, detail| {
-                                        pane.child(div().text_sm().child(detail))
-                                    }),
-                            ),
-                    ),
-            ),
-            Row::App(shortcut_index) => {
-                let shortcut = self.shortcuts.get(*shortcut_index)?;
-                let id = shortcut.id();
-                let pinned = self.state.is_pinned(&id);
-                let label = if pinned {
-                    format!("★ {}", shortcut.name)
-                } else {
-                    shortcut.name.clone()
-                };
-                let icon_path = (self.state.icon_style != IconStyle::Hidden)
-                    .then(|| self.icons.get(&id).cloned())
-                    .flatten();
-                let rounded = self.state.icon_style == IconStyle::Rounded;
-                Some(
-                    ListItem::new(("app", index.row))
-                        .accessibility_label(shortcut.name.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .when_some(icon_path, |row, path| {
-                                    row.child(
-                                        img(path).size(px(18.)).when(rounded, |el| el.rounded_sm()),
-                                    )
-                                })
-                                .child(label),
-                        ),
-                )
-            }
-        }
-        // Kit exposes selection on the outer row. Expose activation on its labelled content.
-        .map(|item| {
-            item.role(Role::Group)
-                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = list.update(cx, |list, cx| {
-                        list.set_right_clicked_index(None, window, cx);
-                        list.set_selected_index(Some(index), window, cx);
-                        list.delegate_mut().confirm(false, window, cx);
-                        cx.emit(ListEvent::Confirm(index));
-                        cx.notify();
-                    });
-                })
-        })
-    }
-
-    fn render_empty(
-        &mut self,
-        _: &mut Window,
-        _: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        div().px_3().py_2().text_sm().child(crate::i18n::tr(
-            "没有匹配项",
-            "沒有符合項目",
-            "No matching items",
-        ))
-    }
-
-    fn loading(&self, _: &App) -> bool {
-        self.loading
-    }
-
     fn perform_search(
         &mut self,
         query: &str,
         window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
+        cx: &mut Context<Self>,
     ) -> Task<()> {
         self.query = query.to_owned();
         self.plugin_hits.clear();
         self.note_hits.clear();
+        self.file_preview = None;
+        self.file_search_cancel = None;
         self.web_suggestions.clear();
         self.plugin_error = None;
         self.plugin_action = None;
@@ -427,11 +266,38 @@ impl ListDelegate for Apps {
             self.error = None;
         }
         self.rebuild_rows();
+        self.selected = (!self.rows.is_empty()).then_some(0);
         cx.notify();
 
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             return Task::ready(());
+        }
+        if !trimmed.starts_with('>')
+            && self.state.match_web_search(&trimmed).is_none()
+            && let Ok((search, cancel)) = crate::files::Search::new()
+        {
+            self.file_search_cancel = Some(cancel);
+            let query = trimmed.clone();
+            let job = cx.background_spawn(async move {
+                let page = search.page(&query, crate::files::Category::All, false, 0);
+                (query, page)
+            });
+            self.file_search_task = cx.spawn(async move |model, cx| {
+                let (query, page) = job.await;
+                let _ = model.update(cx, |model, cx| {
+                    if model.query.trim() == query
+                        && let Ok(page) = page
+                    {
+                        model.file_preview = Some(page);
+                        model.rebuild_rows();
+                        if model.selected.is_none() && !model.rows.is_empty() {
+                            model.selected = Some(0);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
         }
         let selected_plugins: Vec<_> = if self.plugins_suspended {
             Vec::new()
@@ -482,9 +348,8 @@ impl ListDelegate for Apps {
         });
         cx.spawn_in(window, async move |list, cx| {
             let (query, hits, note_hits, suggestions, errors) = job.await;
-            let _ = cx.update(|window, cx| {
-                let _ = list.update(cx, |list, cx| {
-                    let delegate = list.delegate_mut();
+            let _ = cx.update(|_, cx| {
+                let _ = list.update(cx, |delegate, cx| {
                     if delegate.query.trim() != query {
                         return;
                     }
@@ -493,9 +358,8 @@ impl ListDelegate for Apps {
                     delegate.web_suggestions = suggestions;
                     delegate.plugin_error = (!errors.is_empty()).then(|| errors.join("\n"));
                     delegate.rebuild_rows();
-                    let has_rows = !delegate.rows.is_empty();
-                    if list.selected_index().is_none() && has_rows {
-                        list.set_selected_index(Some(IndexPath::default()), window, cx);
+                    if delegate.selected.is_none() && !delegate.rows.is_empty() {
+                        delegate.selected = Some(0);
                     }
                     cx.notify();
                 });
@@ -503,27 +367,28 @@ impl ListDelegate for Apps {
         })
     }
 
-    fn set_selected_index(
-        &mut self,
-        index: Option<IndexPath>,
-        _: &mut Window,
-        _: &mut Context<ListState<Self>>,
-    ) {
-        self.selected = index;
-    }
-
-    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.power_command_running {
             return;
         }
         let Some(index) = self.selected else {
             return;
         };
-        let Some(row) = self.rows.get(index.row).cloned() else {
+        let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
         match row {
             Row::Power(power) => app::run_timer_action(power, window, cx),
+            Row::File(hit) => {
+                match platform::host::open_target(&hit.path.to_string_lossy(), None, false) {
+                    Ok(()) => app::dismiss(window, cx, false),
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            }
+            Row::MoreFiles(_) => app::open_file_search(self.query.clone(), window, cx),
             Row::Calculator(value) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(value));
                 app::dismiss(window, cx, true);
@@ -540,19 +405,12 @@ impl ListDelegate for Apps {
                 }
             },
             Row::QuickLink(hit) => {
-                let result = match hit.kind {
-                    QuickLinkKind::Url | QuickLinkKind::Executable => {
-                        platform::host::open_target(&hit.target, hit.args.as_deref(), secondary)
-                    }
-                    QuickLinkKind::Command => commands::execute_terminal(&hit.target),
-                };
-                match result {
-                    Ok(()) => app::dismiss(window, cx, false),
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        cx.notify();
-                    }
+                if hit.prompt.is_some() {
+                    self.prompt = Some((hit, secondary));
+                    cx.notify();
+                    return;
                 }
+                self.execute_quick_link(hit, secondary, window, cx);
             }
             Row::WebSearch(hit) => match platform::host::open_target(&hit.url, None, false) {
                 Ok(()) => {
@@ -611,11 +469,11 @@ impl ListDelegate for Apps {
                     };
                     let _ = cx.update(|window, cx| {
                         let _ = list.update(cx, |list, cx| {
-                            list.delegate_mut().power_command_running = false;
+                            list.power_command_running = false;
                             match result {
                                 Some(Ok(_)) => app::dismiss(window, cx, false),
                                 Some(Err(error)) => {
-                                    list.delegate_mut().error = Some(error.to_string());
+                                    list.error = Some(error.to_string());
                                     cx.notify();
                                 }
                                 None => {}
@@ -652,17 +510,47 @@ impl ListDelegate for Apps {
         }
     }
 
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        app::dismiss(window, cx, true);
+    fn execute_quick_link(
+        &mut self,
+        hit: QuickLinkHit,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = match hit.kind {
+            QuickLinkKind::Url | QuickLinkKind::Executable => {
+                platform::host::open_target(&hit.target, hit.args.as_deref(), secondary)
+            }
+            QuickLinkKind::Command => commands::execute_terminal(&hit.target),
+        };
+        match result {
+            Ok(()) => {
+                app::dismiss(window, cx, false);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
     }
 }
 
 pub(crate) struct Launcher {
-    apps: Entity<ListState<Apps>>,
+    apps: Entity<Apps>,
     files: Vec<std::path::PathBuf>,
     attached_text: Option<String>,
     portable_dirs: Vec<std::path::PathBuf>,
     editing_app: Option<(String, String)>,
+    query_input: Entity<InputState>,
+    result_scroll: ScrollHandle,
+    installed_fonts: Vec<String>,
+    result_bands: Vec<launcher_layout::Band>,
+    quick_link_form: Option<launcher_layout::QuickLinkForm>,
+    window_size: Option<(f32, f32)>,
+    _query_changed: Subscription,
+    _escape: Subscription,
     alias_input: Entity<InputState>,
     hotkey_input: Entity<InputState>,
     managing_plugins: bool,
@@ -677,43 +565,66 @@ impl Launcher {
             .ok()
             .and_then(|dir| LauncherState::read(&dir).ok())
             .unwrap_or_default();
-        let apps = cx.new(|cx| {
-            ListState::new(
-                Apps {
-                    shortcuts: Vec::new(),
-                    icons: HashMap::new(),
-                    state: initial_state.clone(),
-                    rows: Vec::new(),
-                    query: String::new(),
-                    plugins: Vec::new(),
-                    plugin_hits: Vec::new(),
-                    note_hits: Vec::new(),
-                    web_suggestions: Vec::new(),
-                    plugin_error: None,
-                    plugin_action: None,
-                    power_command_running: false,
-                    plugins_suspended: false,
-                    selected: None,
-                    loading: true,
-                    error: None,
-                    catalog_errors: Vec::new(),
-                },
-                window,
-                cx,
-            )
-            .searchable(true)
+        let apps = cx.new(|_| Apps {
+            shortcuts: Vec::new(),
+            icons: HashMap::new(),
+            state: initial_state.clone(),
+            rows: Vec::new(),
+            query: String::new(),
+            plugins: Vec::new(),
+            plugin_hits: Vec::new(),
+            note_hits: Vec::new(),
+            file_preview: None,
+            file_search_cancel: None,
+            file_search_task: Task::ready(()),
+            web_suggestions: Vec::new(),
+            plugin_error: None,
+            plugin_action: None,
+            search: Task::ready(()),
+            prompt: None,
+            power_command_running: false,
+            plugins_suspended: false,
+            selected: None,
+            loading: true,
+            error: None,
+            catalog_errors: Vec::new(),
         });
-        apps.update(cx, |apps, cx| apps.focus(window, cx));
+        let query_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(launcher_layout::search_placeholder())
+        });
+        let query_changed = cx.subscribe_in(&query_input, window, Self::on_query_input);
+        query_input.read(cx).focus_handle(cx).focus(window, cx);
         let alias_input = cx.new(|cx| InputState::new(window, cx).placeholder("Alias e.g. wx"));
         let hotkey_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Hotkey e.g. Ctrl+Alt+1"));
-        let width = initial_state.width.clamp(420.0, 960.0);
-        let height =
-            (140.0 + (initial_state.max_rows.clamp(4, 16) as f32) * 32.0).clamp(260.0, 640.0);
-        let _ = platform::resize_window(window, width, height);
+        let window_id = window.window_handle().window_id();
+        let launcher_view = cx.weak_entity();
+        let escape = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == window_id
+                && event.keystroke.key == "escape"
+                && !event
+                    .context_stack
+                    .iter()
+                    .any(|context| context.contains("PopupMenu"))
+                && launcher_view
+                    .update(cx, |view, cx| view.escape(window, cx))
+                    .is_ok()
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         let mut launcher = Self {
             _apps_changed: cx.observe(&apps, |_, _, cx| cx.notify()),
             apps,
+            query_input,
+            result_scroll: ScrollHandle::new(),
+            installed_fonts: platform::host::installed_fonts(),
+            result_bands: Vec::new(),
+            quick_link_form: None,
+            window_size: None,
+            _query_changed: query_changed,
+            _escape: escape,
             files: Vec::new(),
             attached_text: None,
             portable_dirs: Vec::new(),
@@ -728,7 +639,7 @@ impl Launcher {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apps.update(cx, |list, cx| list.focus(window, cx));
+        self.query_input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     pub fn attach_files(
@@ -754,12 +665,9 @@ impl Launcher {
         if let Ok(dir) = clipboard::data_directory()
             && let Ok(state) = LauncherState::read(&dir)
         {
-            let width = state.width.clamp(420.0, 960.0);
-            let height = (140.0 + (state.max_rows.clamp(4, 16) as f32) * 32.0).clamp(260.0, 640.0);
-            let _ = platform::resize_window(window, width, height);
             self.apps.update(cx, |list, cx| {
-                list.delegate_mut().state = state;
-                list.delegate_mut().rebuild_rows();
+                list.state = state;
+                list.rebuild_rows();
                 cx.notify();
             });
             apply_appearance(window, cx);
@@ -774,17 +682,16 @@ impl Launcher {
     }
 
     pub(crate) fn shortcuts<'a>(&self, cx: &'a App) -> &'a [launcher::Shortcut] {
-        &self.apps.read(cx).delegate().shortcuts
+        &self.apps.read(cx).shortcuts
     }
 
     pub fn set_index(
         &mut self,
         result: std::io::Result<launcher::Catalog>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apps.update(cx, |list, cx| {
-            let delegate = list.delegate_mut();
+        self.apps.update(cx, |delegate, cx| {
             delegate.loading = false;
             match result {
                 Ok(catalog) => {
@@ -793,8 +700,8 @@ impl Launcher {
                     delegate.catalog_errors = catalog.errors;
                     delegate.error = None;
                     delegate.rebuild_rows();
-                    let selected = (!delegate.rows.is_empty()).then(IndexPath::default);
-                    list.set_selected_index(selected, window, cx);
+                    let selected = (!delegate.rows.is_empty()).then_some(0);
+                    delegate.selected = selected;
                 }
                 Err(error) => {
                     delegate.error = Some(format!("Could not load launcher apps: {error}"));
@@ -805,7 +712,6 @@ impl Launcher {
         let targets: Vec<(String, PathBuf)> = self
             .apps
             .read(cx)
-            .delegate()
             .shortcuts
             .iter()
             .map(|s| (s.id(), s.path.clone()))
@@ -826,7 +732,7 @@ impl Launcher {
             cx.spawn(async move |_, cx| {
                 let icons = job.await;
                 apps.update(cx, |list, cx| {
-                    list.delegate_mut().icons = icons;
+                    list.icons = icons;
                     cx.notify();
                 });
             })
@@ -841,7 +747,7 @@ impl Launcher {
         {
             return Some(text.clone());
         }
-        let q = self.apps.read(cx).delegate().query.trim().to_owned();
+        let q = self.apps.read(cx).query.trim().to_owned();
         (!q.is_empty()).then_some(q)
     }
 
@@ -862,7 +768,7 @@ impl Launcher {
             }
             4 => {
                 if let Some(q) = text
-                    && let Some(hit) = self.apps.read(cx).delegate().state.default_web_search(&q)
+                    && let Some(hit) = self.apps.read(cx).state.default_web_search(&q)
                     && platform::host::open_target(&hit.url, None, false).is_ok()
                 {
                     app::dismiss(window, cx, false);
@@ -883,7 +789,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.apps.update(cx, |list, cx| {
-            list.delegate_mut().loading = true;
+            list.loading = true;
             cx.notify();
         });
         let picker = remove.is_none().then(|| {
@@ -926,7 +832,7 @@ impl Launcher {
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |view, cx| match result {
                     Ok(None) => view.apps.update(cx, |list, cx| {
-                        list.delegate_mut().loading = false;
+                        list.loading = false;
                         cx.notify();
                     }),
                     Ok(Some(catalog)) => view.set_index(Ok(catalog), window, cx),
@@ -949,12 +855,12 @@ impl Launcher {
     ) {
         self.managing_plugins = true;
         self.apps.update(cx, |list, cx| {
-            list.delegate_mut().plugin_error = None;
-            list.delegate_mut().plugin_hits.clear();
-            list.delegate_mut().plugin_action = None;
-            list.delegate_mut().plugins_suspended = true;
-            let query = list.delegate().query.clone();
-            list.set_query(&query, window, cx);
+            list.plugin_error = None;
+            list.plugin_hits.clear();
+            list.plugin_action = None;
+            list.plugins_suspended = true;
+            let query = list.query.clone();
+            list.search = list.perform_search(&query, window, cx);
             cx.notify();
         });
         let picker = matches!(change, PluginChange::Install).then(|| {
@@ -1004,15 +910,15 @@ impl Launcher {
                 let _ = view.update(cx, |view, cx| {
                     view.managing_plugins = false;
                     view.apps.update(cx, |list, cx| {
-                        list.delegate_mut().plugins_suspended = false;
+                        list.plugins_suspended = false;
                         match result {
                             Ok(plugins) => {
-                                let query = list.delegate().query.clone();
-                                list.delegate_mut().plugins = plugins;
-                                list.set_query(&query, window, cx);
+                                let query = list.query.clone();
+                                list.plugins = plugins;
+                                list.search = list.perform_search(&query, window, cx);
                             }
                             Err(error) => {
-                                list.delegate_mut().plugin_error = Some(error.to_string());
+                                list.plugin_error = Some(error.to_string());
                                 cx.notify();
                             }
                         }
@@ -1055,7 +961,9 @@ pub(crate) fn apply_appearance(window: &mut Window, cx: &mut App) {
     } else {
         0xF6F6F800 | alpha
     };
-    Theme::sync_system_appearance(Some(window), cx);
+    if matches!(settings.theme, crate::settings::ThemeMode::System) {
+        Theme::sync_system_appearance(Some(window), cx);
+    }
     Theme::update(cx, |theme| {
         theme.tokens.background = Hsla::from(rgba(tint)).into();
     });
@@ -1063,11 +971,11 @@ pub(crate) fn apply_appearance(window: &mut Window, cx: &mut App) {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.apps.read(cx).delegate();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.result_bands = launcher_layout::bands(self.apps.read(cx));
+        let model = self.apps.read(cx);
         let loading = model.loading;
         let query_text = model.query.trim().to_owned();
-        let has_text = !query_text.is_empty() || self.attached_text.is_some();
         let selected_app = model.selected_app().map(|s| {
             (
                 s.id(),
@@ -1078,7 +986,7 @@ impl Render for Launcher {
         });
         let selected_plugin = model
             .selected
-            .and_then(|index| model.rows.get(index.row))
+            .and_then(|index| model.rows.get(index))
             .and_then(|row| match row {
                 Row::Plugin(plugin, hit) => Some((plugin.as_ref().clone(), hit.clone())),
                 _ => None,
@@ -1093,19 +1001,28 @@ impl Render for Launcher {
         let plugin_error = model.plugin_error.clone();
         let plugins = model.plugins.clone();
         let directories = self.portable_dirs.clone();
+        let web_engine = model
+            .state
+            .match_web_search(&query_text)
+            .map(|hit| hit.engine);
         let launcher = cx.weak_entity();
         let plugin_launcher = launcher.clone();
         let apps_entity = self.apps.clone();
+        let palette = launcher_layout::Palette::new(cx);
+        let dimensions = self.dimensions(window, cx);
+        let result_view = self.render_results(dimensions.results, palette, cx);
+        let show_footer = result_view.is_some();
+        self.fit_window(dimensions, window, cx);
         div()
             .id("launcher")
             .key_context("PaneLauncher")
             .size_full()
-            .p_2()
             .flex()
             .flex_col()
-            .gap_1()
+.font(self.launcher_font(false, cx))
+            .text_size(px(14.))
             .on_action(cx.listener(|view, _: &LauncherOpenSecondary, window, cx| {
-                let model = view.apps.read(cx).delegate();
+                let model = view.apps.read(cx);
                 let query = model.query.clone();
                 let trimmed = query.trim();
                 if let Some(rest) = trimmed
@@ -1136,7 +1053,7 @@ impl Render for Launcher {
                             ));
                         }
                         (Some(_), Some(_)) => view.apps.update(cx, |list, cx| {
-                            list.delegate_mut().plugin_error =
+                            list.plugin_error =
                                 Some(format!("Multiple plugins registered Tab for {trimmed}"));
                             cx.notify();
                         }),
@@ -1154,12 +1071,8 @@ impl Render for Launcher {
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                if key.key == "escape" && view.apps.read(cx).delegate().loading {
-                    app::dismiss(window, cx, true);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
-                }
+                if view.handle_launcher_key(event, window, cx) { return; }
+                if view.quick_link_form.is_some() { return; }
                 if key.modifiers.alt && !key.modifiers.control && !key.modifiers.shift {
                     let slot = match key.key.as_str() {
                         "1" => Some(1),
@@ -1178,10 +1091,10 @@ impl Render for Launcher {
                 }
                 if key.modifiers.control && !key.modifiers.alt && key.key.eq_ignore_ascii_case("p") {
                     view.apps.update(cx, |list, cx| {
-                        if let Some(app_id) = list.delegate().selected_app().map(|s| s.id()) {
-                            list.delegate_mut().state.toggle_pin(&app_id);
-                            list.delegate().persist_state(cx);
-                            list.delegate_mut().rebuild_rows();
+                        if let Some(app_id) = list.selected_app().map(|s| s.id()) {
+                            list.state.toggle_pin(&app_id);
+                            list.persist_state(cx);
+                            list.rebuild_rows();
                             cx.notify();
                         }
                     });
@@ -1189,7 +1102,11 @@ impl Render for Launcher {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(self.search_row(web_engine, palette, cx))
+            .when(self.quick_link_form.is_some(), |panel| panel.child(self.render_quick_link(palette, cx)))
+            .when(self.quick_link_form.is_none(), |panel| panel
+                .when_some(result_view, |panel, results| panel.child(results))
+                .when(show_footer, |panel| panel.child(self.footer(palette, cx).child(
                 div()
                     .flex()
                     .justify_between()
@@ -1237,7 +1154,7 @@ impl Render for Launcher {
                                                                 None => None,
                                                             };
                                                             view.apps.update(cx, |list, cx| {
-                                                                list.delegate_mut().run_plugin_action(
+                                                                list.run_plugin_action(
                                                                     plugin.clone(),
                                                                     hit_id.clone(),
                                                                     Some(action_id.clone()),
@@ -1280,9 +1197,9 @@ impl Render for Launcher {
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     apps_pin.update(cx, |list, cx| {
-                                                        list.delegate_mut().state.toggle_pin(&pin_id);
-                                                        list.delegate().persist_state(cx);
-                                                        list.delegate_mut().rebuild_rows();
+                                                        list.state.toggle_pin(&pin_id);
+                                                        list.persist_state(cx);
+                                                        list.rebuild_rows();
                                                         cx.notify();
                                                     });
                                                 }),
@@ -1325,9 +1242,9 @@ impl Render for Launcher {
                                             .item(PopupMenuItem::new("Hide from launcher").on_click(
                                                 move |_, _, cx| {
                                                     apps_hide.update(cx, |list, cx| {
-                                                        list.delegate_mut().state.hide(&hide_id);
-                                                        list.delegate().persist_state(cx);
-                                                        list.delegate_mut().rebuild_rows();
+                                                        list.state.hide(&hide_id);
+                                                        list.persist_state(cx);
+                                                        list.rebuild_rows();
                                                         cx.notify();
                                                     });
                                                 },
@@ -1340,37 +1257,6 @@ impl Render for Launcher {
                         div()
                             .flex()
                             .gap_1()
-                            .child(
-                                Button::new("launcher-settings")
-                                    .icon(IconName::Settings)
-                                    .ghost()
-                                    .tooltip("Settings Center")
-                                    .accessibility_label("Settings Center")
-                                    .on_click(|_, window, cx| {
-                                        app::dismiss(window, cx, false);
-                                        app::open_settings(cx);
-                                    }),
-                            )
-                            .child(
-                                Button::new("launcher-translate")
-                                    .icon(gpui_kit::assets::IconName::Languages)
-                                    .ghost()
-                                    .tooltip("Translate (Alt+1)")
-                                    .accessibility_label("Translate")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.run_text_action(1, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("launcher-ai")
-                                    .icon(gpui_kit::assets::IconName::MessageSquare)
-                                    .ghost()
-                                    .tooltip("Open AI chat (Alt+2)")
-                                    .accessibility_label("Open AI chat")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.run_text_action(2, window, cx);
-                                    })),
-                            )
                             .child(
                                 Button::new("plugins")
                                     .icon(IconName::LayoutDashboard)
@@ -1476,7 +1362,7 @@ impl Render for Launcher {
                                                                             view.apps.update(
                                                                                 cx,
                                                                                 |list, cx| {
-                                                                                    list.delegate_mut()
+                                                                                    list
                                                                                         .plugin_error =
                                                                                         Some(error);
                                                                                     cx.notify();
@@ -1526,8 +1412,8 @@ impl Render for Launcher {
                                     }),
                             ),
                     ),
-            )
-            .when(has_text, |panel| {
+                )))
+            .when(self.attached_text.is_some(), |panel| {
                 panel.child(
                     div()
                         .flex()
@@ -1576,18 +1462,6 @@ impl Render for Launcher {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(List::new(&self.apps).search_placeholder(
-                        crate::i18n::tr(
-                            "搜索应用、命令、便签或输入 > 执行终端",
-                            "搜尋應用程式、指令、便箋或輸入 > 執行終端機",
-                            "Search apps, commands, notes, or > terminal",
-                        ),
-                    )),
-            )
             .when_some(plugin_preview, |panel, preview| {
                 panel.child(
                     div()
@@ -1601,34 +1475,13 @@ impl Render for Launcher {
                         .child(preview),
                 )
             })
-            .when_some(self.attached_text.clone(), |panel, text| {
-                let preview: String = text.chars().take(48).collect();
-                panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .child(format!("Attached: {preview}"))
-                        .child(
-                            Button::new("clear-attached-text")
-                                .icon(IconName::Close)
-                                .ghost()
-                                .accessibility_label("Clear attachment")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.attached_text = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .when(!self.files.is_empty(), |panel| {
                 panel.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(format!("{} files attached", self.files.len()))
+
                         .child(
                             div()
                                 .flex()
@@ -1657,17 +1510,6 @@ impl Render for Launcher {
                                             ));
                                         })),
                                 )
-                                .child(
-                                    Button::new("remove-file-attachment")
-                                        .icon(IconName::Close)
-                                        .ghost()
-                                        .tooltip("Remove file attachment")
-                                        .accessibility_label("Remove file attachment")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.files.clear();
-                                            cx.notify();
-                                        })),
-                                ),
                         ),
                 )
             })
@@ -1687,19 +1529,19 @@ impl Render for Launcher {
                                 let hk_text = view.hotkey_input.read(cx).value().trim().to_owned();
                                 view.apps.update(cx, |list, cx| {
                                     if !alias.is_empty() {
-                                        list.delegate_mut().state.add_alias(&app_id, &alias);
+                                        list.state.add_alias(&app_id, &alias);
                                     }
                                     if !hk_text.is_empty()
                                         && let Some(spec) = HotkeySpec::parse(&hk_text)
                                     {
-                                        list.delegate_mut().state.set_app_hotkey(
+                                        list.state.set_app_hotkey(
                                             app_id.clone(),
                                             app_name.clone(),
                                             Some(spec),
                                         );
                                     }
-                                    list.delegate().persist_state(cx);
-                                    list.delegate_mut().rebuild_rows();
+                                    list.persist_state(cx);
+                                    list.rebuild_rows();
                                     cx.notify();
                                 });
                                 app::reload_app_hotkeys(cx);
@@ -1715,11 +1557,6 @@ impl Render for Launcher {
                         )),
                 )
             })
-            .child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .child("Enter Open · Tab Files (Shift+Tab Translate · Ctrl+Tab AI) · Ctrl+P Pin · Alt+1..5 Actions"),
             )
             .when_some(error, |panel, error| {
                 panel.child(div().px_3().text_sm().child(error))

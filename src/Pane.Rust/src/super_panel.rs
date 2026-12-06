@@ -9,12 +9,13 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Component, PathBuf, Prefix},
     ptr::null_mut,
 };
 use url::Url;
@@ -37,9 +38,19 @@ pub struct SuperPanel {
     replacement_plugin: Option<plugins::Plugin>,
     status: Option<String>,
     mouse_notice: Option<String>,
+    focus: Option<FocusHandle>,
+    selected: usize,
+    ai_preset: Option<Option<ai::Preset>>,
 }
 
 impl SuperPanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: Some(cx.focus_handle()),
+            ..Self::default()
+        }
+    }
+
     pub fn mouse_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.mouse_notice = Some(error);
         cx.notify();
@@ -67,6 +78,8 @@ impl SuperPanel {
         self.answer_ready = false;
         self.replacement_plugin = None;
         self.plugin_list = None;
+        self.selected = 0;
+        self.ai_preset = None;
         let foreground = source.window;
         let clipboard_fallback = app::super_settings(cx).clipboard_fallback;
         let selection = cx.background_spawn(async move {
@@ -114,8 +127,9 @@ impl SuperPanel {
                             view.text = Some(text);
                             view.target = target;
                             view.load_plugins(&[SuperSelectionKind::Text], window, cx);
-                            if view.text.as_deref().and_then(translation::detect)
-                                != Some(translation::Language::Chinese)
+                            if app::host_settings(cx).module_enabled(ModuleId::Ai)
+                                && view.text.as_deref().and_then(translation::detect)
+                                    != Some(translation::Language::Chinese)
                             {
                                 view.run_ai(None, window, cx);
                             }
@@ -133,6 +147,9 @@ impl SuperPanel {
                         }
                         Ok((None, _, _)) => {}
                         Err(error) => view.status = Some(error.to_string()),
+                    }
+                    if let Some(focus) = &view.focus {
+                        focus.focus(window, cx);
                     }
                     app::show_super(window, cx);
                     cx.notify();
@@ -190,6 +207,7 @@ impl SuperPanel {
             return;
         };
         self.request = None;
+        self.ai_preset = Some(preset);
         self.answer.clear();
         self.answer_ready = false;
         self.replacement_plugin = None;
@@ -305,6 +323,7 @@ impl SuperPanel {
         let text = self.text.clone();
         let files = self.files.clone();
         self.request = None;
+        self.ai_preset = None;
         self.answer.clear();
         self.answer_ready = false;
         self.replacement_plugin = None;
@@ -390,395 +409,638 @@ impl SuperPanel {
         self.replacement_plugin = None;
         self.files.clear();
         self.status = None;
+        self.ai_preset = None;
         app::dismiss(window, cx, true);
         cx.notify();
     }
 }
 
+#[derive(Clone)]
+enum TileAction {
+    Ai(ai::Preset),
+    Translate,
+    Chat,
+    Dictionary,
+    Search,
+    CopySelection,
+    CopyFiles { names: bool },
+    AttachFiles,
+    Favorite(PathBuf),
+    Tool(PaneBuiltinAction),
+    Plugin(usize),
+}
+
+struct Tile {
+    label: SharedString,
+    accessible_label: SharedString,
+    icon: IconName,
+    action: TileAction,
+}
+
+impl Tile {
+    fn new(label: impl Into<SharedString>, icon: IconName, action: TileAction) -> Self {
+        let label = label.into();
+        Self {
+            accessible_label: label.clone(),
+            label,
+            icon,
+            action,
+        }
+    }
+
+    fn accessible_label(mut self, label: &'static str) -> Self {
+        self.accessible_label = label.into();
+        self
+    }
+}
+
+impl SuperPanel {
+    fn tiles(&self, cx: &App) -> Vec<Vec<Tile>> {
+        use crate::i18n::tr;
+        use PaneBuiltinAction as Action;
+
+        let mut rows = if self.text.is_some() {
+            let (label, icon, aria_label) = if self.open_target.is_some() {
+                (
+                    tr("打开", "開啟", "Open"),
+                    IconName::FolderOpen,
+                    "Open selected target",
+                )
+            } else {
+                (
+                    tr("搜索", "搜尋", "Search"),
+                    IconName::Globe,
+                    "Search the web",
+                )
+            };
+            let ai_enabled = app::host_settings(cx).module_enabled(ModuleId::Ai);
+            let mut primary: Vec<_> = ai::Preset::ALL
+                .into_iter()
+                .filter(|_| ai_enabled)
+                .map(|preset| {
+                    let (simplified, traditional, icon) = match preset {
+                        ai::Preset::Translate => ("翻译", "翻譯", IconName::Languages),
+                        ai::Preset::Summarize => ("总结", "摘要", IconName::FileText),
+                        ai::Preset::Polish => ("润色", "潤色", IconName::Pencil),
+                        ai::Preset::Explain => ("解释", "解釋", IconName::MessageSquare),
+                    };
+                    Tile::new(
+                        tr(simplified, traditional, preset.name()),
+                        icon,
+                        TileAction::Ai(preset),
+                    )
+                })
+                .collect();
+            primary.extend([
+                Tile::new(label, icon, TileAction::Search).accessible_label(aria_label),
+                Tile::new(
+                    tr("复制", "複製", "Copy"),
+                    IconName::Copy,
+                    TileAction::CopySelection,
+                )
+                .accessible_label("Copy selection"),
+            ]);
+            vec![
+                primary,
+                vec![
+                    Tile::new(
+                        tr("翻译窗口", "翻譯視窗", "Translation window"),
+                        IconName::Languages,
+                        TileAction::Translate,
+                    )
+                    .accessible_label("Translate selection"),
+                    Tile::new(
+                        tr("问 AI", "問 AI", "Ask AI"),
+                        IconName::MessageSquare,
+                        TileAction::Chat,
+                    )
+                    .accessible_label("Open in AI chat"),
+                    Tile::new(
+                        tr("离线查词", "離線查詞", "Dictionary"),
+                        IconName::BookOpen,
+                        TileAction::Dictionary,
+                    )
+                    .accessible_label("Look up offline"),
+                ],
+            ]
+        } else if !self.files.is_empty() {
+            vec![vec![
+                Tile::new(
+                    tr("复制路径", "複製路徑", "Copy paths"),
+                    IconName::Copy,
+                    TileAction::CopyFiles { names: false },
+                )
+                .accessible_label("Copy file paths"),
+                Tile::new(
+                    tr("复制名称", "複製名稱", "Copy names"),
+                    IconName::FileText,
+                    TileAction::CopyFiles { names: true },
+                )
+                .accessible_label("Copy file names"),
+                Tile::new(
+                    tr("发送到启动器", "傳送至啟動器", "Send to launcher"),
+                    IconName::ArrowRight,
+                    TileAction::AttachFiles,
+                )
+                .accessible_label("Send files to launcher"),
+            ]]
+        } else if self.selection.is_none() {
+            let shortcuts = app::launcher_shortcuts(cx);
+            let settings = app::super_settings(cx);
+            let mut favorites = settings
+                .apps
+                .iter()
+                .filter_map(|id| shortcuts.iter().find(|app| app.id() == *id))
+                .map(|app| {
+                    Tile::new(
+                        app.name.clone(),
+                        IconName::Play,
+                        TileAction::Favorite(app.path.clone()),
+                    )
+                });
+            // The original favorites grid uses four columns. The settings already cap it at two rows.
+            let mut rows = Vec::new();
+            loop {
+                let row: Vec<_> = favorites.by_ref().take(4).collect();
+                if row.is_empty() {
+                    break;
+                }
+                rows.push(row);
+            }
+            let host = app::host_settings(cx);
+            rows.push(
+                [
+                    (
+                        ModuleId::Clipboard,
+                        Action::OpenClipboard,
+                        IconName::Clipboard,
+                        tr("剪贴板", "剪貼簿", "Clipboard"),
+                    ),
+                    (
+                        ModuleId::Notes,
+                        Action::NewDesktopNote,
+                        IconName::Plus,
+                        tr("新建便签", "新增便箋", "New note"),
+                    ),
+                    (
+                        ModuleId::Launcher,
+                        Action::OpenFiles,
+                        IconName::FolderOpen,
+                        tr("文件搜索", "檔案搜尋", "File search"),
+                    ),
+                    (
+                        ModuleId::Launcher,
+                        Action::OpenLauncher,
+                        IconName::Search,
+                        tr("启动器", "啟動器", "Launcher"),
+                    ),
+                    (
+                        ModuleId::SuperPanel,
+                        Action::OpenSuperSettings,
+                        IconName::Settings,
+                        tr("设置", "設定", "Super panel settings"),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(module, _, _, _)| host.module_enabled(*module))
+                .map(|(_, action, icon, label)| Tile::new(label, icon, TileAction::Tool(action)))
+                .collect(),
+            );
+            rows
+        } else {
+            Vec::new()
+        };
+        rows.extend(self.actions.chunks(3).enumerate().map(|(row, actions)| {
+            actions
+                .iter()
+                .enumerate()
+                .map(|(column, (_, _, action))| {
+                    Tile::new(
+                        action.title.clone(),
+                        IconName::Play,
+                        TileAction::Plugin(row * 3 + column),
+                    )
+                })
+                .collect()
+        }));
+        rows.retain(|row| !row.is_empty());
+        rows
+    }
+
+    fn run_tile(&mut self, action: TileAction, window: &Window, cx: &mut Context<Self>) {
+        match action {
+            TileAction::Ai(preset) => self.run_ai(Some(preset), window, cx),
+            TileAction::Translate | TileAction::Chat | TileAction::Dictionary => {
+                let text = self.text.clone();
+                self.close(window, cx);
+                match action {
+                    TileAction::Translate => app::open_translation(text, cx),
+                    TileAction::Chat => app::open_ai(text, cx),
+                    _ => app::open_dictionary(text, cx),
+                }
+            }
+            TileAction::Search | TileAction::Favorite(_) => {
+                let target = match action {
+                    TileAction::Favorite(path) => path,
+                    _ => self.open_target.clone().unwrap_or_else(|| {
+                        PathBuf::from(
+                            Url::parse_with_params(
+                                "https://www.bing.com/search",
+                                [("q", self.text.as_deref().unwrap_or_default())],
+                            )
+                            .expect("fixed Bing search URL")
+                            .as_str(),
+                        )
+                    }),
+                };
+                match platform::open(window, &target) {
+                    Ok(()) => self.close(window, cx),
+                    Err(error) => {
+                        self.status = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            }
+            TileAction::CopySelection => {
+                if let Some(text) = self.text.clone() {
+                    self.copy_and_close(text, window, cx);
+                }
+            }
+            TileAction::CopyFiles { names } => {
+                self.copy_and_close(file_text(&self.files, names), window, cx);
+            }
+            TileAction::AttachFiles => {
+                let paths = self.files.clone();
+                self.close(window, cx);
+                app::launcher_files(paths, cx);
+            }
+            TileAction::Tool(action) => {
+                self.close(window, cx);
+                cx.defer(move |cx| app::run_builtin_action(action, cx));
+            }
+            TileAction::Plugin(index) => {
+                if let Some((plugin, kind, action)) = self.actions.get(index).cloned() {
+                    self.execute(plugin, kind, action.id, window, cx);
+                }
+            }
+        }
+    }
+
+    fn copy_answer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.status = Some(
+            match platform::clipboard::write_text(window, self.answer.clone()) {
+                Ok(()) => crate::i18n::tr("已复制", "已複製", "Copied").to_owned(),
+                Err(error) => error.to_string(),
+            },
+        );
+        cx.notify();
+    }
+
+    fn handle_key(
+        &mut self,
+        key: &str,
+        control: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key == "escape" {
+            self.close(window, cx);
+            return true;
+        }
+        if self.action.is_some() {
+            return false;
+        }
+        match (key, control) {
+            ("c", true) if !self.answer.is_empty() => self.copy_answer(window, cx),
+            ("r", true) if let Some(preset) = self.ai_preset => self.run_ai(preset, window, cx),
+            ("tab", false)
+                if self
+                    .ai_preset
+                    .is_some_and(|preset| matches!(preset, None | Some(ai::Preset::Translate)))
+                    && (self.request.is_some() || !self.answer.is_empty()) =>
+            {
+                self.run_tile(TileAction::Translate, window, cx)
+            }
+            ("enter", false) if self.answer_ready && self.target.is_some() => {
+                self.replace_selection(window, cx)
+            }
+            (_, true) => return false,
+            _ => {
+                let rows = self.tiles(cx);
+                let tiles = rows.iter().flatten();
+                let count = tiles.clone().count();
+                if count == 0 {
+                    return false;
+                }
+                let selected = self.selected.min(count - 1);
+                match key {
+                    "left" => self.selected = (selected + count - 1) % count,
+                    "right" => self.selected = (selected + 1) % count,
+                    "up" | "down" => {
+                        let mut start = 0;
+                        for (row, tiles) in rows.iter().enumerate() {
+                            let end = start + tiles.len();
+                            if selected < end {
+                                let column = selected - start;
+                                if key == "up" && row > 0 {
+                                    let width = rows[row - 1].len();
+                                    self.selected = start - width + column.min(width - 1);
+                                } else if key == "down"
+                                    && let Some(next) = rows.get(row + 1)
+                                {
+                                    self.selected = end + column.min(next.len() - 1);
+                                }
+                                break;
+                            }
+                            start = end;
+                        }
+                    }
+                    "enter" => {
+                        if let Some(tile) = tiles.clone().nth(selected) {
+                            self.run_tile(tile.action.clone(), window, cx);
+                        }
+                    }
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                        let number = usize::from(key.as_bytes()[0] - b'1');
+                        let has_selection = self.text.is_some() || !self.files.is_empty();
+                        let tile = tiles.clone().nth(number);
+                        if let Some(tile) = tile.filter(|tile| {
+                            if has_selection {
+                                number < 6
+                            } else {
+                                matches!(tile.action, TileAction::Favorite(_))
+                            }
+                        }) {
+                            self.run_tile(tile.action.clone(), window, cx);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+}
+
 impl Render for SuperPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::i18n::tr;
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let busy = self.action.is_some();
         let running = self.request.is_some();
-        let host = app::host_settings(cx);
-        use PaneBuiltinAction as Action;
-        let (target_icon, target_label) = if self.open_target.is_some() {
-            (IconName::FolderOpen, "Open selected target")
-        } else {
-            (IconName::Search, "Search the web")
-        };
-        div()
-            .size_full()
+        let rows = self.tiles(cx);
+        let selected = self
+            .selected
+            .min(rows.iter().flatten().count().saturating_sub(1));
+        let dim = cx.theme().muted_foreground;
+        let has_selection = self.text.is_some() || !self.files.is_empty();
+        let files = self.files.first().map(|first| {
+            // The original header shows the first three names. Copy actions still use every path.
+            let names = self
+                .files
+                .iter()
+                .take(3)
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .collect::<Vec<_>>()
+                .join(tr("、", "、", ", "));
+            let title = if self.files.len() == 1 {
+                names.clone()
+            } else {
+                format!("{} {}", self.files.len(), tr("个文件", "個檔案", "files"))
+            };
+            let detail = if self.files.len() == 1 {
+                first
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default()
+            } else if self.files.len() > 3 {
+                format!("{names} …")
+            } else {
+                names
+            };
+            (
+                title,
+                detail,
+                if image::ImageFormat::from_path(first).is_ok() {
+                    IconName::Image
+                } else {
+                    IconName::Files
+                },
+            )
+        });
+        let panel = cx.entity().downgrade();
+        let available_height = platform::work_area(platform::hwnd(window) as usize)
+            .map(|area| px((area.bottom - area.top) as f32 / window.scale_factor()));
+        let mut index = 0;
+        let content = div()
+            .relative()
+            .p_3()
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
+            .text_sm()
             .child(
                 div()
+                    .relative()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Super panel")
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .when(self.text.is_some(), |buttons| {
-                                buttons
-                                    .child(
-                                        Button::new("translate-selection")
-                                            .icon(IconName::Languages)
-                                            .ghost()
-                                            .tooltip("Translate selection")
-                                            .accessibility_label("Translate selection")
-                                            .disabled(self.text.is_none())
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                if let Some(text) = view.text.clone() {
-                                                    view.close(window, cx);
-                                                    app::open_translation(Some(text), cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ai-selection")
-                                            .icon(IconName::MessageSquare)
-                                            .ghost()
-                                            .tooltip("Open in AI chat")
-                                            .accessibility_label("Open in AI chat")
-                                            .disabled(self.text.is_none())
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                if let Some(text) = view.text.clone() {
-                                                    view.close(window, cx);
-                                                    app::open_ai(Some(text), cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("dictionary-selection")
-                                            .icon(IconName::BookOpen)
-                                            .ghost()
-                                            .tooltip("Look up offline")
-                                            .accessibility_label("Look up offline")
-                                            .disabled(self.text.is_none())
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                if let Some(text) = view.text.clone() {
-                                                    view.close(window, cx);
-                                                    app::open_dictionary(Some(text), cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-selection")
-                                            .icon(IconName::Copy)
-                                            .ghost()
-                                            .tooltip("Copy selection")
-                                            .accessibility_label("Copy selection")
-                                            .disabled(self.text.is_none())
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                if let Some(text) = view.text.clone() {
-                                                    view.copy_and_close(text, window, cx);
-                                                }
-                                            })),
-                                    )
-                            })
-                            .when(self.text.is_some(), |buttons| {
-                                buttons.child(
-                                    Button::new("search-selection")
-                                        .icon(target_icon)
-                                        .ghost()
-                                        .tooltip(target_label)
-                                        .accessibility_label(target_label)
-                                        .disabled(self.text.is_none())
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            if let Some(text) = view.text.as_ref() {
-                                                let result = if let Some(target) = &view.open_target
-                                                {
-                                                    platform::open(window, target)
-                                                } else {
-                                                    let address = Url::parse_with_params(
-                                                        "https://www.bing.com/search",
-                                                        [("q", text)],
-                                                    )
-                                                    .expect("fixed Bing search URL");
-                                                    platform::open(
-                                                        window,
-                                                        Path::new(address.as_str()),
-                                                    )
-                                                };
-                                                match result {
-                                                    Ok(()) => view.close(window, cx),
-                                                    Err(error) => {
-                                                        view.status = Some(error.to_string());
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }
-                                        })),
-                                )
-                            })
-                            .when(!self.files.is_empty(), |actions| {
-                                actions
-                                    .child(
-                                        Button::new("copy-paths")
-                                            .icon(IconName::Copy)
-                                            .ghost()
-                                            .tooltip("Copy file paths")
-                                            .accessibility_label("Copy file paths")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.copy_and_close(
-                                                    file_text(&view.files, false),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-names")
-                                            .icon(IconName::FileText)
-                                            .ghost()
-                                            .tooltip("Copy file names")
-                                            .accessibility_label("Copy file names")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.copy_and_close(
-                                                    file_text(&view.files, true),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("launcher-files")
-                                            .icon(IconName::ArrowRight)
-                                            .ghost()
-                                            .tooltip("Send files to launcher")
-                                            .accessibility_label("Send files to launcher")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                let paths = view.files.clone();
-                                                view.close(window, cx);
-                                                app::launcher_files(paths, cx);
-                                            })),
-                                    )
-                            })
-                            .child(
-                                Button::new("close-super")
-                                    .icon(IconName::X)
-                                    .ghost()
-                                    .tooltip("Close")
-                                    .accessibility_label("Close")
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.close(window, cx)),
-                                    ),
-                            ),
-                    ),
-            )
-            .when(
-                self.selection.is_none() && self.text.is_none() && self.files.is_empty(),
-                |pane| {
-                    let shortcuts = app::launcher_shortcuts(cx);
-                    let favorites: Vec<_> = app::super_settings(cx)
-                        .apps
-                        .iter()
-                        .filter_map(|id| shortcuts.iter().find(|app| app.id() == *id))
-                        .map(|app| (app.name.clone(), app.path.clone()))
-                        .collect();
-                    let tools = [
-                        (
-                            ModuleId::Clipboard,
-                            Action::OpenClipboard,
-                            IconName::Clipboard,
-                            "Clipboard",
-                        ),
-                        (
-                            ModuleId::Notes,
-                            Action::NewDesktopNote,
-                            IconName::Plus,
-                            "New note",
-                        ),
-                        (
-                            ModuleId::Launcher,
-                            Action::OpenFiles,
-                            IconName::FolderOpen,
-                            "File search",
-                        ),
-                        (
-                            ModuleId::Launcher,
-                            Action::OpenLauncher,
-                            IconName::Search,
-                            "Launcher",
-                        ),
-                        (
-                            ModuleId::SuperPanel,
-                            Action::OpenSuperSettings,
-                            IconName::Settings,
-                            "Super panel settings",
-                        ),
-                    ];
-                    pane.when(!favorites.is_empty(), |pane| {
-                        pane.child(
+                    .items_start()
+                    .gap_2()
+                    .when(has_selection, |header| {
+                        header.child(
                             div()
-                                .id("super-favorite-apps")
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(favorites.into_iter().enumerate().map(
-                                    |(index, (name, path))| {
-                                        Button::new(("super-favorite", index))
-                                            .icon(IconName::Play)
-                                            .label(name.clone())
-                                            .tooltip(name)
-                                            .ghost()
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                match platform::open(window, &path) {
-                                                    Ok(()) => view.close(window, cx),
-                                                    Err(error) => {
-                                                        view.status = Some(error.to_string());
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            }))
-                                    },
-                                )),
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .window_control_area(WindowControlArea::Drag),
                         )
                     })
                     .child(
-                        div().flex().flex_wrap().gap_2().children(
-                            tools
-                                .into_iter()
-                                .enumerate()
-                                .filter(|(_, (module, _, _, _))| host.module_enabled(*module))
-                                .map(|(index, (_, action, icon, label))| {
-                                    Button::new(("super-home", index))
-                                        .icon(icon)
-                                        .label(label)
-                                        .ghost()
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.close(window, cx);
-                                            cx.defer(move |cx| app::run_builtin_action(action, cx));
-                                        }))
-                                }),
-                        ),
-                    )
-                },
-            )
-            .when_some(
-                if self.answer.is_empty() {
-                    self.text.clone()
-                } else {
-                    Some(self.answer.clone())
-                },
-                |pane, text| {
-                    pane.child(
                         div()
-                            .id("super-selection")
-                            .role(Role::Status)
-                            .aria_label(text.clone())
                             .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(text),
-                    )
-                },
-            )
-            .when(
-                self.text.is_some() || running || !self.answer.is_empty(),
-                |pane| {
-                    pane.child(
-                        div()
-                            .id("super-ai-actions")
-                            .flex()
-                            .gap_1()
-                            .overflow_x_scroll()
-                            .when(self.text.is_some(), |actions| {
-                                actions.children(ai::Preset::ALL.into_iter().enumerate().map(
-                                    |(index, preset)| {
-                                        Button::new(("super-ai", index))
-                                            .label(preset.name())
-                                            .ghost()
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.run_ai(Some(preset), window, cx)
-                                            }))
-                                    },
-                                ))
-                            })
-                            .when(running, |actions| {
-                                actions.child(
-                                    Button::new("super-stop").label("Stop").ghost().on_click(
-                                        cx.listener(|view, _, _, cx| {
-                                            view.request = None;
-                                            cx.notify();
-                                        }),
-                                    ),
+                            .min_w_0()
+                            .when_some(self.text.clone(), |header, text| {
+                                // The original quote is limited to two display lines.
+                                header.child(
+                                    div()
+                                        .id("super-selection")
+                                        .role(Role::Status)
+                                        .aria_label(text.clone())
+                                        .relative()
+                                        .border_l_2()
+                                        .border_color(dim)
+                                        .pl(px(10.))
+                                        .py(px(2.))
+                                        .line_height(px(19.))
+                                        .text_color(dim)
+                                        .child(div().line_clamp(2).child(text)),
                                 )
                             })
-                            .when(!self.answer.is_empty(), |actions| {
-                                actions.child(
-                                    Button::new("super-copy-result")
-                                        .icon(IconName::Copy)
-                                        .ghost()
-                                        .tooltip("Copy result")
-                                        .accessibility_label("Copy result")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            let result = platform::clipboard::write_text(
-                                                window,
-                                                view.answer.clone(),
-                                            );
-                                            view.status = Some(match result {
-                                                Ok(()) => "Copied".to_owned(),
-                                                Err(error) => error.to_string(),
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(self.answer_ready && self.target.is_some(), |actions| {
-                                actions.child(
-                                    Button::new("super-replace-selection")
-                                        .label("Replace")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.replace_selection(window, cx)
-                                        })),
+                            .when_some(files, |header, (title, detail, icon)| {
+                                header.child(
+                                    div()
+                                        .id("super-files")
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .size(px(40.))
+                                                .rounded(px(9.))
+                                                .bg(cx.theme().secondary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(Icon::new(icon).size(px(19.))),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(dim)
+                                                        .child(detail),
+                                                ),
+                                        ),
                                 )
                             }),
                     )
-                },
-            )
-            .when(!self.files.is_empty() && self.answer.is_empty(), |pane| {
-                pane.child(
-                    div()
-                        .id("super-files")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_scroll()
-                        .children(
-                            self.files
-                                .iter()
-                                .map(|path| div().child(path.to_string_lossy().into_owned())),
+                    .child(
+                        div().relative().occlude().child(
+                            Button::new("close-super")
+                                .icon(IconName::X)
+                                .ghost()
+                                .tooltip(tr("关闭", "關閉", "Close"))
+                                .accessibility_label(tr("关闭", "關閉", "Close"))
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.close(window, cx)),
+                                ),
                         ),
-                )
-            })
-            .when(!self.actions.is_empty(), |pane| {
+                    ),
+            )
+            .children(rows.into_iter().map(|row| {
+                let columns = row.len() as f32;
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .children(row.into_iter().map(|tile| {
+                        let item = index;
+                        index += 1;
+                        let icon_size = if matches!(tile.action, TileAction::Favorite(_)) {
+                            28.
+                        } else {
+                            19.
+                        };
+                        let button_height = if icon_size == 28. { 65. } else { 52. };
+                        Button::new(("super-tile", item))
+                            .ghost()
+                            .w(px((338. / columns) - 2.))
+                            .h(px(button_height))
+                            .p_0()
+                            .when(item == selected, |button| button.bg(cx.theme().secondary))
+                            .tooltip(tile.accessible_label.clone())
+                            .accessibility_label(tile.accessible_label)
+                            .disabled(busy)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(Icon::new(tile.icon).size(px(icon_size)))
+                                    .child(
+                                        div().max_w_full().text_xs().truncate().child(tile.label),
+                                    ),
+                            )
+                            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                                if *hovered && view.selected != item {
+                                    view.selected = item;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.run_tile(tile.action.clone(), window, cx)
+                            }))
+                    }))
+            }))
+            .when(running || !self.answer.is_empty(), |pane| {
+                let result = self.answer.clone();
                 pane.child(
                     div()
-                        .id("super-actions")
+                        .id("super-answer")
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt_2()
                         .flex()
+                        .flex_col()
                         .gap_1()
-                        .overflow_x_scroll()
-                        .children(self.actions.iter().enumerate().map(
-                            |(index, (plugin, kind, hit))| {
-                                let plugin = plugin.clone();
-                                let kind = *kind;
-                                let id = hit.id.clone();
-                                Button::new(("super-action", index))
-                                    .label(hit.title.clone())
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.execute(plugin.clone(), kind, id.clone(), window, cx)
-                                    }))
-                            },
-                        )),
+                        .when(!result.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .id("super-result-text")
+                                    .role(Role::Status)
+                                    .aria_label(result.clone())
+                                    .child(result),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_1()
+                                .when(running, |actions| {
+                                    actions.child(
+                                        Button::new("super-stop")
+                                            .label(tr("停止", "停止", "Stop"))
+                                            .ghost()
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.request = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(!self.answer.is_empty(), |actions| {
+                                    actions.child(
+                                        Button::new("super-copy-result")
+                                            .icon(IconName::Copy)
+                                            .ghost()
+                                            .tooltip(tr("复制结果", "複製結果", "Copy result"))
+                                            .accessibility_label(tr(
+                                                "复制结果",
+                                                "複製結果",
+                                                "Copy result",
+                                            ))
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.copy_answer(window, cx)
+                                            })),
+                                    )
+                                })
+                                .when(self.answer_ready && self.target.is_some(), |actions| {
+                                    actions.child(
+                                        Button::new("super-replace-selection")
+                                            .label(tr("替换", "取代", "Replace"))
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.replace_selection(window, cx)
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
             })
             .when_some(
@@ -793,6 +1055,48 @@ impl Render for SuperPanel {
                             .child(status),
                     )
                 },
+            );
+        div()
+            .on_children_prepainted(move |bounds, window, _| {
+                if let Some(bound) = bounds.first() {
+                    let height = bound.size.height;
+                    let height = available_height.map_or(height, |available| height.min(available));
+                    let height = f32::from(height).ceil();
+                    if (f32::from(window.viewport_size().height) - height).abs() >= 1.0 {
+                        let panel = panel.clone();
+                        window.on_next_frame(move |window, cx| {
+                            match platform::resize_window(window, 360., height) {
+                                Ok(()) => window.bounds_changed(cx),
+                                Err(error) => {
+                                    let _ = panel.update(cx, |view, cx| {
+                                        view.status = Some(error.to_string());
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            })
+            .child(
+                div()
+                    .id("super-panel")
+                    .w(px(360.))
+                    .track_focus(&focus)
+                    .when_some(available_height, |pane, height| pane.max_h(height))
+                    .overflow_y_scroll()
+                    .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if !key.modifiers.alt
+                            && !key.modifiers.shift
+                            && !key.modifiers.platform
+                            && view.handle_key(&key.key, key.modifiers.control, window, cx)
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(content),
             )
     }
 }

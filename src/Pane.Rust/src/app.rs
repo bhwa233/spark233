@@ -63,6 +63,7 @@ impl Global for AppHotkeys {}
 struct AuxHotkeys {
     words: Option<(platform::Hotkey, Task<()>)>,
     screenshots: Option<(platform::Hotkey, Task<()>)>,
+    screenshot_history: Option<(platform::Hotkey, Task<()>)>,
     super_panel: Option<(platform::Hotkey, Task<()>)>,
     desktop_cards: Option<(platform::Hotkey, Task<()>)>,
     gesture_pause: Option<(platform::Hotkey, Task<()>)>,
@@ -136,7 +137,7 @@ fn bind_launcher_hotkey(
     let listen = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
             let result = window.update(cx, |_, window, cx| {
-                if platform::visible(window) {
+                if platform::visible(window) && platform::has_foreground(window) {
                     WindowHost::hide(window, cx, true);
                 } else {
                     WindowHost::show(window, cx);
@@ -283,6 +284,29 @@ fn bind_screenshots_hotkey(
     Ok(())
 }
 
+fn bind_screenshot_history_hotkey(
+    spec: crate::settings::HotkeySpec,
+    enabled: bool,
+    cx: &mut App,
+) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        format!(
+            "Could not register screenshot history ({}) {error}",
+            spec.format()
+        )
+    })?;
+    let task = cx.spawn(async move |cx| {
+        while presses.recv().await.is_ok() {
+            cx.update(open_screenshot_history);
+        }
+    });
+    cx.global_mut::<AuxHotkeys>().screenshot_history = Some((hotkey, task));
+    Ok(())
+}
+
 fn bind_super_hotkey(
     spec: crate::settings::HotkeySpec,
     enabled: bool,
@@ -318,7 +342,10 @@ fn bind_super_hotkey(
                         if !cfg.is_excluded(proc_name.as_deref())
                             && (!cfg.fullscreen || !platform::fullscreen(fg))
                         {
-                            view.show_selection(source, window, cx);
+                            match platform::place_near_cursor(window) {
+                                Ok(()) => view.show_selection(source, window, cx),
+                                Err(error) => view.mouse_error(error.to_string(), cx),
+                            }
                         }
                     }
                 });
@@ -513,6 +540,7 @@ pub(crate) fn apply_host_settings(
         let aux = cx.global_mut::<AuxHotkeys>();
         aux.words = None;
         aux.screenshots = None;
+        aux.screenshot_history = None;
         aux.super_panel = None;
         aux.desktop_cards = None;
         aux.gesture_pause = None;
@@ -562,6 +590,13 @@ pub(crate) fn apply_host_settings(
     let gestures_enabled = settings.module_enabled(ModuleId::Gestures);
     let super_enabled = settings.module_enabled(ModuleId::SuperPanel);
     bind_aux_hotkeys(&settings.hotkeys, gestures_enabled, cx);
+    if let Err(error) = bind_screenshot_history_hotkey(
+        settings.hotkeys.screenshot_history,
+        settings.module_enabled(ModuleId::Screenshots),
+        cx,
+    ) {
+        warnings.push(error);
+    }
 
     if let Some(control) = cx
         .try_global::<MouseSettings>()
@@ -1112,6 +1147,13 @@ pub fn run(
                 if let Err(error) = plugin_views::restore_hotkeys(cx) {
                     platform::startup_error(error, cx).detach();
                 }
+                if let Err(error) = bind_screenshot_history_hotkey(
+                    initial_host.hotkeys.screenshot_history,
+                    initial_host.module_enabled(crate::settings::ModuleId::Screenshots),
+                    cx,
+                ) {
+                    platform::startup_error(error, cx).detach();
+                }
                 start_tray(
                     launcher.0,
                     clipboard.clone(),
@@ -1147,7 +1189,10 @@ pub fn run(
                 if !hidden {
                     launcher
                         .0
-                        .update(cx, |_, window, cx| WindowHost::show(window, cx))
+                        .update(cx, |_, window, cx| {
+                            WindowHost::show(window, cx);
+                            let _ = launcher.1.update(cx, |view, cx| view.focus(window, cx));
+                        })
                         .map_err(|error| error.to_string())?;
                 }
                 Ok::<_, String>(())
@@ -1336,7 +1381,7 @@ fn start_launcher(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(592.), px(296.)),
+            size(px(592.), px(60.)),
             cx,
         ))),
         titlebar: None,
@@ -1602,7 +1647,9 @@ fn restore_screenshot_cards(cx: &mut App) {
 fn open_screenshot_history(cx: &mut App) {
     if let Ok((handle, view)) = ensure_screenshots_window(cx) {
         let _ = handle.update(cx, |_, window, cx| {
-            show_screenshot_window(window, cx);
+            if !platform::has_foreground(window) {
+                WindowHost::show(window, cx);
+            }
             let _ = view.update(cx, |view, cx| view.reload(cx));
         });
     }
@@ -1659,7 +1706,7 @@ fn ensure_super_window(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<Supe
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(455.), px(205.)),
+            size(px(360.), px(140.)),
             cx,
         ))),
         titlebar: None,
@@ -1670,7 +1717,7 @@ fn ensure_super_window(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<Supe
     };
     let (handle, view) = WindowHost::open(options, Mode::Passive, cx, |window, cx| {
         window.set_window_title("spark233 Super Panel");
-        cx.new(|_| SuperPanel::default())
+        cx.new(SuperPanel::new)
     })?;
     handle
         .update(cx, |_, window, _| platform::keep_mouse_passive(window))
@@ -2158,7 +2205,7 @@ fn start_clipboard(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(540.), px(380.)),
+            size(px(372.), px(640.)),
             cx,
         ))),
         titlebar: None,

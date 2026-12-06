@@ -162,11 +162,17 @@ impl WindowHost {
 
     pub fn show(window: &mut Window, cx: &mut App) {
         let id = window.window_handle().window_id();
-        if cx
+        if let Some((clipboard, view)) = cx
             .try_global::<super::ClipboardWindow>()
-            .is_some_and(|entry| entry.0.window_id() == id)
+            .map(|entry| (entry.0, entry.1.clone()))
+            && clipboard.window_id() == id
+            && !platform::visible(window)
         {
             super::card_workspace::close_active(cx);
+            let _ = view.update(cx, |view, cx| view.reset_on_open(window, cx));
+            if let Err(error) = platform::place_near_cursor(window) {
+                eprintln!("Could not place clipboard near the pointer: {error}");
+            }
         }
         if let Some(hosted) = cx.global_mut::<Self>().windows.get_mut(&id) {
             let activate = hosted.mode == Mode::Activate;

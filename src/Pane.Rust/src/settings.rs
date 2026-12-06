@@ -203,6 +203,7 @@ pub struct HotkeysConfig {
     pub notes: HotkeySpec,
     pub words: HotkeySpec,
     pub screenshots: HotkeySpec,
+    pub screenshot_history: HotkeySpec,
     pub super_panel: HotkeySpec,
     pub gesture_pause: HotkeySpec,
     pub desktop_cards: HotkeySpec,
@@ -212,11 +213,12 @@ impl Default for HotkeysConfig {
     fn default() -> Self {
         let preview = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
         Self {
-            launcher: HotkeySpec::new(preview, u32::from(b'L')),
-            clipboard: HotkeySpec::new(preview, u32::from(b'C')),
-            notes: HotkeySpec::new(preview, u32::from(b'N')),
+            launcher: HotkeySpec::new(MOD_ALT, u32::from(VK_SPACE)),
+            clipboard: HotkeySpec::new(MOD_ALT, u32::from(b'V')),
+            notes: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'N')),
             words: HotkeySpec::new(preview, u32::from(b'F')),
-            screenshots: HotkeySpec::new(preview, u32::from(b'S')),
+            screenshots: HotkeySpec::new(MOD_ALT, u32::from(b'A')),
+            screenshot_history: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'A')),
             super_panel: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'S')),
             gesture_pause: HotkeySpec::new(preview, u32::from(b'W')),
             desktop_cards: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'D')),

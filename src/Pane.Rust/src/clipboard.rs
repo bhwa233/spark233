@@ -39,6 +39,7 @@ pub struct Entry {
     pub archived: bool,
     pub details: Details,
     pub draft: Option<String>,
+    pub copied_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +84,7 @@ impl History {
                     identity BLOB NOT NULL,
                     pinned BOOLEAN NOT NULL DEFAULT 0,
                     sequence INTEGER NOT NULL,
+                    copied_at INTEGER,
                     UNIQUE(kind, identity)
                 );
              CREATE TABLE IF NOT EXISTS clipboard_formats (
@@ -115,6 +117,12 @@ impl History {
                     text TEXT NOT NULL
                 );",
         )?;
+        if !tx.column_exists(None, "clipboard_entries", "copied_at")? {
+            tx.execute(
+                "ALTER TABLE clipboard_entries ADD COLUMN copied_at INTEGER",
+                [],
+            )?;
+        }
         if tx.table_exists(None, "clipboard_text")? {
             tx.execute_batch(
                 "INSERT INTO clipboard_entries (id, text, kind, identity, pinned, sequence)
@@ -176,8 +184,8 @@ impl History {
                 id
             } else {
                 let id = transaction.query_row(
-                    "INSERT INTO clipboard_entries(text, kind, identity, sequence)
-                     SELECT ?1, 'image', ?2, coalesce(max(sequence), 0) + 1 FROM clipboard_entries
+                    "INSERT INTO clipboard_entries(text, kind, identity, sequence, copied_at)
+                     SELECT ?1, 'image', ?2, coalesce(max(sequence), 0) + 1, unixepoch() FROM clipboard_entries
                      RETURNING id",
                     params![text, identity],
                     |row| row.get(0),
@@ -201,11 +209,12 @@ impl History {
             return Ok(attached.then_some(id));
         }
         let id: i64 = transaction.query_row(
-            "INSERT INTO clipboard_entries (text, kind, identity, sequence)
+            "INSERT INTO clipboard_entries (text, kind, identity, sequence, copied_at)
              SELECT ?1, ?2, CASE WHEN ?4 AND ?2 = 'text'
                 THEN CAST(x'00' || randomblob(32) AS BLOB) ELSE ?3 END,
-                coalesce(max(sequence), 0) + 1 FROM clipboard_entries WHERE true
-             ON CONFLICT(kind, identity) DO UPDATE SET sequence = excluded.sequence
+                coalesce(max(sequence), 0) + 1, unixepoch() FROM clipboard_entries WHERE true
+             ON CONFLICT(kind, identity) DO UPDATE
+                SET sequence = excluded.sequence, copied_at = excluded.copied_at
              RETURNING id",
             params![
                 text,
@@ -366,8 +375,8 @@ impl History {
             return Err(io::Error::other("Enter different, non-empty text").into());
         }
         let copy = tx.query_row(
-            "INSERT INTO clipboard_entries (text, kind, identity, sequence)
-             SELECT ?1, 'text', CAST(x'00' || randomblob(32) AS BLOB), coalesce(max(sequence), 0) + 1
+            "INSERT INTO clipboard_entries (text, kind, identity, sequence, copied_at)
+             SELECT ?1, 'text', CAST(x'00' || randomblob(32) AS BLOB), coalesce(max(sequence), 0) + 1, unixepoch()
                FROM clipboard_entries RETURNING id",
             [text],
             |row| row.get(0),
@@ -417,7 +426,7 @@ impl History {
             "SELECT entries.id, entries.text, pinned, kind = 'files',
                     CASE WHEN kind = 'image' THEN CAST(identity AS TEXT) END, sources.program,
                     coalesce(details.favorite, 0), coalesce(details.archived, 0), coalesce(details.note, ''),
-                    drafts.text
+                    drafts.text, entries.copied_at
                FROM clipboard_entries AS entries
                LEFT JOIN clipboard_sources AS sources ON sources.entry_id = entries.id
                LEFT JOIN clipboard_details AS details ON details.entry_id = entries.id
@@ -441,6 +450,7 @@ impl History {
                     ..Details::default()
                 },
                 draft: row.get(9)?,
+                copied_at: row.get(10)?,
             })
         })?;
         let mut entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;

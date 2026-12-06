@@ -229,7 +229,7 @@ pub fn search(shortcuts: &[Shortcut], query: &str) -> Vec<usize> {
 pub fn search_with_state(shortcuts: &[Shortcut], query: &str, state: &LauncherState) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        let mut items: Vec<(usize, bool, i64)> = shortcuts
+        let mut items: Vec<(usize, bool, Option<i64>)> = shortcuts
             .iter()
             .enumerate()
             .filter_map(|(index, app)| {
@@ -238,8 +238,8 @@ pub fn search_with_state(shortcuts: &[Shortcut], query: &str, state: &LauncherSt
                     return None;
                 }
                 let pinned = state.is_pinned(&id);
-                let recent = state.usage.get(&id).map(|u| u.last_used_unix).unwrap_or(0);
-                Some((index, pinned, recent))
+                let recent = state.usage.get(&id).map(|usage| usage.last_used_unix);
+                (pinned || recent.is_some()).then_some((index, pinned, recent))
             })
             .collect();
         items.sort_by(|a, b| {

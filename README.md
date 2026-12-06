@@ -18,7 +18,7 @@ Copy-Item ./out/native-payload/Pane.Native.dll ./src/Pane.Rust/target/release/
 ./src/Pane.Rust/target/release/spark233.exe
 ```
 
-用 `Ctrl+Alt+Shift+L` 打开启动器，`Ctrl+Alt+Shift+C` 打开剪贴板历史。托盘菜单提供其他功能入口。 [快捷键、数据目录和插件接口](src/Pane.Rust/README.md)
+用 `Alt+Space` 打开启动器，`Alt+V` 打开剪贴板历史。托盘菜单提供其他功能入口。 [快捷键、数据目录和插件接口](src/Pane.Rust/README.md)
 
 ## 安装包
 

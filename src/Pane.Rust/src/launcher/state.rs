@@ -73,6 +73,95 @@ pub struct QuickLinkHit {
     pub kind: QuickLinkKind,
     pub target: String,
     pub args: Option<String>,
+    pub prompt: Option<QuickLinkPrompt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuickLinkPrompt {
+    target: String,
+    args: String,
+    pub fields: Vec<(String, String)>,
+}
+
+fn quick_link_fields() -> &'static regex::Regex {
+    static FIELDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{([\p{L}_][\p{L}\p{N}_-]{0,39})\}").unwrap()
+    });
+    &FIELDS
+}
+
+impl QuickLink {
+    fn hit(&self, query: &str) -> QuickLinkHit {
+        let mut fields = Vec::new();
+        for template in [&self.target, &self.args] {
+            for capture in quick_link_fields().captures_iter(template) {
+                let name = &capture[1];
+                if !fields.iter().any(|(field, _)| field == name) {
+                    fields.push((
+                        name.to_owned(),
+                        if name == "query" {
+                            query.to_owned()
+                        } else {
+                            String::new()
+                        },
+                    ));
+                }
+            }
+        }
+        let mut hit = QuickLinkHit {
+            name: self.name.clone(),
+            detail: self.keyword.clone(),
+            kind: self.kind,
+            target: self.target.clone(),
+            args: (!self.args.trim().is_empty()).then(|| self.args.clone()),
+            prompt: None,
+        };
+        if !fields.is_empty() {
+            let prompt = QuickLinkPrompt {
+                target: self.target.clone(),
+                args: self.args.clone(),
+                fields,
+            };
+            if prompt.fields.iter().any(|(_, value)| value.is_empty()) {
+                hit.prompt = Some(prompt);
+            } else {
+                let values = prompt
+                    .fields
+                    .iter()
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>();
+                hit = hit.expand(&prompt, &values);
+            }
+        }
+        hit
+    }
+}
+
+impl QuickLinkHit {
+    pub fn expand(mut self, prompt: &QuickLinkPrompt, values: &[&str]) -> Self {
+        let fields: HashMap<_, _> = prompt
+            .fields
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .zip(values.iter().copied())
+            .collect();
+        let expand = |template: &str, encode| {
+            quick_link_fields()
+                .replace_all(template, |capture: &regex::Captures<'_>| {
+                    let value = fields[&capture[1]];
+                    if encode {
+                        encode_uri_component(value)
+                    } else {
+                        value.to_owned()
+                    }
+                })
+                .into_owned()
+        };
+        self.target = expand(&prompt.target, self.kind == QuickLinkKind::Url);
+        self.args = (!prompt.args.trim().is_empty()).then(|| expand(&prompt.args, false));
+        self.prompt = None;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -285,57 +374,25 @@ impl LauncherState {
             return Vec::new();
         }
         let lower = trimmed.to_lowercase();
-        let mut hits = Vec::new();
-        for link in &self.quick_links {
-            let kw = link.keyword.trim().to_lowercase();
-            let param = if !kw.is_empty() && lower == kw {
-                Some("")
-            } else if !kw.is_empty() {
-                trimmed
-                    .strip_prefix(&link.keyword)
-                    .or_else(|| {
-                        lower
-                            .starts_with(&kw)
-                            .then(|| &trimmed[link.keyword.len()..])
-                    })
-                    .and_then(|rest| rest.strip_prefix(char::is_whitespace))
-                    .map(str::trim)
-            } else {
-                None
-            };
-            let name_match = link.name.to_lowercase().contains(&lower);
-            if let Some(param) = param {
-                let encoded = encode_uri_component(param);
-                let target = if link.kind == QuickLinkKind::Url {
-                    link.target.replace("{query}", &encoded)
+        let (keyword, parameter) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        let keyword = keyword.to_lowercase();
+        self.quick_links
+            .iter()
+            .filter_map(|link| {
+                let link_keyword = link.keyword.trim().to_lowercase();
+                if !link_keyword.is_empty() && link_keyword == keyword {
+                    Some(link.hit(parameter.trim()))
+                } else if link.name.to_lowercase().contains(&lower)
+                    || link_keyword.starts_with(&lower)
+                {
+                    Some(link.hit(""))
                 } else {
-                    link.target.replace("{query}", param)
-                };
-                let args =
-                    (!link.args.trim().is_empty()).then(|| link.args.replace("{query}", param));
-                let detail = if param.is_empty() {
-                    target.clone()
-                } else {
-                    format!("{}: {param}", link.keyword)
-                };
-                hits.push(QuickLinkHit {
-                    name: link.name.clone(),
-                    detail,
-                    kind: link.kind,
-                    target,
-                    args,
-                });
-            } else if name_match && !link.target.contains("{query}") {
-                hits.push(QuickLinkHit {
-                    name: link.name.clone(),
-                    detail: link.target.clone(),
-                    kind: link.kind,
-                    target: link.target.clone(),
-                    args: (!link.args.trim().is_empty()).then(|| link.args.clone()),
-                });
-            }
-        }
-        hits
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn match_web_search(&self, raw_query: &str) -> Option<WebSearchHit> {

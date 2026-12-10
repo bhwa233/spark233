@@ -2,7 +2,9 @@ use crate::{app, clipboard, dictionary};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -20,7 +22,9 @@ pub struct DictionaryPanel {
 
 impl DictionaryPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Word or phrase"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("单词或短语", "Word or phrase"))
+        });
         let subscription =
             cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) && view.operation.is_none() {
@@ -76,7 +80,9 @@ impl DictionaryPanel {
                 view.search = None;
                 match result {
                     Ok((results, history)) => {
-                        view.notice = results.is_empty().then(|| "No matching entries".to_owned());
+                        view.notice = results.is_empty().then(|| {
+                            crate::i18n::tr("没有匹配条目", "No matching entries").to_owned()
+                        });
                         view.results = results;
                         view.selected = 0;
                         view.history = history;
@@ -95,7 +101,13 @@ impl DictionaryPanel {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select an ECDICT ZIP or SQLite database".into()),
+            prompt: Some(
+                crate::i18n::tr(
+                    "选择 ECDICT ZIP 或 SQLite 数据库",
+                    "Select an ECDICT ZIP or SQLite database",
+                )
+                .into(),
+            ),
         });
         self.operation = Some(cx.spawn(async move |view, cx| {
             let result = async {
@@ -115,7 +127,8 @@ impl DictionaryPanel {
                 match result {
                     Ok(true) => {
                         view.results.clear();
-                        view.notice = Some("Dictionary imported".to_owned());
+                        view.notice =
+                            Some(crate::i18n::tr("词典已导入", "Dictionary imported").to_owned());
                     }
                     Ok(false) => {}
                     Err(error) => view.notice = Some(error.to_string()),
@@ -150,62 +163,74 @@ impl DictionaryPanel {
 }
 
 impl Render for DictionaryPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::refresh_placeholder!(
+            self.input,
+            crate::i18n::tr("单词或短语", "Word or phrase"),
+            window,
+            cx
+        );
+
         let busy = self.operation.is_some() || self.search.is_some();
         let selected = self.results.get(self.selected);
         div()
             .size_full()
-            .p_3()
+            .bg(cx.theme().background)
             .flex()
             .flex_col()
-            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Offline dictionary")
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("dictionary-import")
-                                    .icon(IconName::Upload)
-                                    .ghost()
-                                    .disabled(busy)
-                                    .tooltip("Import dictionary")
-                                    .accessibility_label("Import dictionary")
-                                    .on_click(cx.listener(|view, _, _, cx| view.import(cx))),
-                            )
-                            .child(
-                                Button::new("dictionary-history")
-                                    .icon(IconName::Clock)
-                                    .ghost()
-                                    .toggled(self.show_history)
-                                    .disabled(busy)
-                                    .tooltip("Lookup history")
-                                    .accessibility_label("Lookup history")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_history = !view.show_history;
-                                        if view.show_history {
-                                            view.reload_history(None, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("dictionary-close")
-                                    .icon(IconName::X)
-                                    .ghost()
-                                    .tooltip("Close")
-                                    .accessibility_label("Close")
-                                    .on_click(|_, window, cx| app::dismiss(window, cx, true)),
-                            ),
-                    ),
+                app::chrome::secondary_header(
+                    IconName::Search,
+                    crate::i18n::tr("离线词典", "Offline dictionary"),
+                    cx,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("dictionary-import")
+                                .icon(IconName::Upload)
+                                .ghost()
+                                .disabled(busy)
+                                .tooltip(crate::i18n::tr("导入词典", "Import dictionary"))
+                                .accessibility_label(crate::i18n::tr(
+                                    "导入词典",
+                                    "Import dictionary",
+                                ))
+                                .on_click(cx.listener(|view, _, _, cx| view.import(cx))),
+                        )
+                        .child(
+                            Button::new("dictionary-history")
+                                .icon(IconName::Clock)
+                                .ghost()
+                                .toggled(self.show_history)
+                                .disabled(busy)
+                                .tooltip(crate::i18n::tr("查词历史", "Lookup history"))
+                                .accessibility_label(crate::i18n::tr("查词历史", "Lookup history"))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.show_history = !view.show_history;
+                                    if view.show_history {
+                                        view.reload_history(None, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dictionary-close")
+                                .icon(IconName::X)
+                                .ghost()
+                                .tooltip(crate::i18n::tr("关闭", "Close"))
+                                .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                                .on_click(|_, window, cx| app::dismiss(window, cx, true)),
+                        ),
+                ),
             )
             .child(
                 div()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
                     .flex()
                     .gap_2()
                     .child(
@@ -216,7 +241,8 @@ impl Render for DictionaryPanel {
                     )
                     .child(
                         Button::new("dictionary-lookup")
-                            .label("Look up")
+                            .primary()
+                            .label(crate::i18n::tr("查词", "Look up"))
                             .disabled(self.operation.is_some())
                             .on_click(cx.listener(|view, _, window, cx| view.lookup(window, cx))),
                     ),
@@ -234,7 +260,7 @@ impl Render for DictionaryPanel {
                         .when(!self.history.is_empty(), |body| {
                             body.child(
                                 Button::new("clear-dictionary-history")
-                                    .label("Clear history")
+                                    .label(crate::i18n::tr("清空历史", "Clear history"))
                                     .ghost()
                                     .disabled(busy)
                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -247,8 +273,16 @@ impl Render for DictionaryPanel {
                                 div()
                                     .id("dictionary-history-empty")
                                     .role(Role::Status)
-                                    .aria_label("No lookup history")
-                                    .child("No lookup history"),
+                                    .aria_label(crate::i18n::tr(
+                                        "没有查词历史",
+                                        "No lookup history",
+                                    ))
+                                    .child(Empty::new().header(EmptyHeader::new().description(
+                                        EmptyDescription::new().child(crate::i18n::tr(
+                                            "没有查词历史",
+                                            "No lookup history",
+                                        )),
+                                    ))),
                             )
                         })
                         .children(self.history.iter().enumerate().map(|(index, word)| {
@@ -271,8 +305,14 @@ impl Render for DictionaryPanel {
                                     Button::new(("remove-history-word", index))
                                         .icon(IconName::Trash)
                                         .ghost()
-                                        .tooltip("Remove from history")
-                                        .accessibility_label("Remove from history")
+                                        .tooltip(crate::i18n::tr(
+                                            "从历史中移除",
+                                            "Remove from history",
+                                        ))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "从历史中移除",
+                                            "Remove from history",
+                                        ))
                                         .disabled(busy)
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.reload_history(Some(Some(remove.clone())), cx)
@@ -287,18 +327,35 @@ impl Render for DictionaryPanel {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .gap_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
                         .child(
                             div()
                                 .id("dictionary-list")
-                                .w(px(165.))
+                                .w(px(180.))
+                                .flex_shrink_0()
+                                .bg(cx.theme().sidebar)
+                                .border_r_1()
+                                .border_color(cx.theme().border)
+                                .p_2()
                                 .flex()
                                 .flex_col()
+                                .gap_1()
                                 .overflow_y_scroll()
                                 .children(self.results.iter().enumerate().map(|(index, entry)| {
+                                    let is_selected = index == self.selected;
                                     Button::new(("dictionary-result", index))
-                                        .label(entry.word.clone())
-                                        .when(index != self.selected, |button| button.ghost())
+                                        .small()
+                                        .when(is_selected, |button| button.primary())
+                                        .when(!is_selected, |button| button.ghost())
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .truncate()
+                                                .child(entry.word.clone()),
+                                        )
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.selected = index;
                                             cx.notify();
@@ -326,8 +383,14 @@ impl Render for DictionaryPanel {
                                                 Button::new("copy-entry")
                                                     .icon(IconName::Copy)
                                                     .ghost()
-                                                    .tooltip("Copy definition")
-                                                    .accessibility_label("Copy definition")
+                                                    .tooltip(crate::i18n::tr(
+                                                        "复制释义",
+                                                        "Copy definition",
+                                                    ))
+                                                    .accessibility_label(crate::i18n::tr(
+                                                        "复制释义",
+                                                        "Copy definition",
+                                                    ))
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(copy.clone()),
@@ -350,7 +413,11 @@ impl Render for DictionaryPanel {
                 )
             })
             .when(self.search.is_some(), |pane| {
-                pane.child(div().text_sm().child("Looking up"))
+                pane.child(
+                    div()
+                        .text_sm()
+                        .child(crate::i18n::tr("正在查词", "Looking up")),
+                )
             })
             .when_some(self.notice.clone(), |pane, notice| {
                 pane.child(

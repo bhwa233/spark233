@@ -5,9 +5,13 @@ use crate::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::time::Duration;
@@ -17,6 +21,7 @@ const TYPING_PAUSE: Duration = Duration::from_millis(600);
 
 pub struct TranslationPanel {
     embedded: bool,
+    history_focus: FocusHandle,
     source: Entity<TextareaState>,
     result: Entity<TextareaState>,
     _source_changes: Subscription,
@@ -39,8 +44,12 @@ enum HistoryChange {
 
 impl TranslationPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let source = cx.new(|cx| TextareaState::new(window, cx).placeholder("Source text"));
-        let result = cx.new(|cx| TextareaState::new(window, cx).placeholder("Translation"));
+        let source = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(crate::i18n::tr("源文本", "Source text"))
+        });
+        let result = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(crate::i18n::tr("翻译", "Translation"))
+        });
         let source_changes = cx.subscribe_in(
             &source,
             window,
@@ -56,6 +65,7 @@ impl TranslationPanel {
         );
         Self {
             embedded: false,
+            history_focus: cx.focus_handle(),
             source,
             result,
             _source_changes: source_changes,
@@ -207,11 +217,15 @@ impl TranslationPanel {
     fn editor(&self, original: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let state = if original { &self.source } else { &self.result };
         let streaming = !original && self.request.is_some();
-        let label = if original { "Source" } else { "Translation" };
-        let lookup = if original {
-            "Look up selected source text offline"
+        let label = if original {
+            crate::i18n::tr("源文本", "Source")
         } else {
-            "Look up selected translation offline"
+            crate::i18n::tr("翻译", "Translation")
+        };
+        let lookup = if original {
+            crate::i18n::tr("离线查找所选源文本", "Look up selected source text offline")
+        } else {
+            crate::i18n::tr("离线查找所选译文", "Look up selected translation offline")
         };
         div()
             .flex_1()
@@ -241,8 +255,13 @@ impl TranslationPanel {
                             let state = if original { &view.source } else { &view.result };
                             let text = state.read(cx).selected_text().to_string();
                             if text.trim().is_empty() {
-                                view.error =
-                                    Some("Select a word or phrase to look it up".to_owned());
+                                view.error = Some(
+                                    crate::i18n::tr(
+                                        "选择单词或短语进行查词",
+                                        "Select a word or phrase to look it up",
+                                    )
+                                    .to_owned(),
+                                );
                                 cx.notify();
                             } else {
                                 app::open_dictionary(Some(text), cx);
@@ -263,9 +282,9 @@ impl TranslationPanel {
                         body.child(
                             Textarea::new(state)
                                 .aria_label(if original {
-                                    "Source text"
+                                    crate::i18n::tr("源文本", "Source text")
                                 } else {
-                                    "Translated text"
+                                    crate::i18n::tr("译文", "Translated text")
                                 })
                                 .readonly(!original)
                                 .size_full(),
@@ -292,9 +311,9 @@ impl TranslationPanel {
                     .child(
                         Button::new("translation-record")
                             .label(if self.recording {
-                                "Pause history"
+                                crate::i18n::tr("暂停历史记录", "Pause history")
                             } else {
-                                "Record translations"
+                                crate::i18n::tr("记录翻译", "Record translations")
                             })
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -303,7 +322,7 @@ impl TranslationPanel {
                     )
                     .child(
                         Button::new("translation-clear-history")
-                            .label("Clear history")
+                            .label(crate::i18n::tr("清空历史", "Clear history"))
                             .ghost()
                             .disabled(busy || self.history.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -322,8 +341,11 @@ impl TranslationPanel {
                             div()
                                 .id("translation-history-empty")
                                 .role(Role::Status)
-                                .aria_label("No translation history")
-                                .child("No translation history"),
+                                .aria_label(crate::i18n::tr(
+                                    "没有翻译历史",
+                                    "No translation history",
+                                ))
+                                .child(crate::i18n::tr("没有翻译历史", "No translation history")),
                         )
                     })
                     .children(
@@ -373,8 +395,14 @@ impl TranslationPanel {
                                         Button::new(("translation-delete", index))
                                             .icon(IconName::Trash)
                                             .ghost()
-                                            .tooltip("Delete translation")
-                                            .accessibility_label("Delete translation")
+                                            .tooltip(crate::i18n::tr(
+                                                "删除翻译",
+                                                "Delete translation",
+                                            ))
+                                            .accessibility_label(crate::i18n::tr(
+                                                "删除翻译",
+                                                "Delete translation",
+                                            ))
                                             .disabled(busy)
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 view.change_history(
@@ -390,86 +418,88 @@ impl TranslationPanel {
 }
 
 impl Render for TranslationPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::refresh_placeholder!(
+            self.source,
+            crate::i18n::tr("源文本", "Source text"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.result,
+            crate::i18n::tr("翻译", "Translation"),
+            window,
+            cx
+        );
+
         let running = self.request.is_some();
-        let detected = translation::detect(&self.observed).map_or("Auto detect", Language::name);
+        let detected = translation::detect(&self.observed)
+            .map_or(crate::i18n::tr("自动检测", "Auto detect"), Language::label);
         let target = translation::target(&self.observed, self.target);
         let view = cx.weak_entity();
         ui::form_with_tab_navigation()
             .size_full()
-            .p_3()
+            .bg(cx.theme().background)
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.alt || key.modifiers.shift || key.modifiers.platform {
+                    return;
+                }
+                match (key.key.as_str(), key.modifiers.control) {
+                    ("enter", true) => view.translate(false, window, cx),
+                    ("escape", false) if view.show_history => {
+                        view.show_history = false;
+                        view.history_focus.focus(window, cx);
+                    }
+                    ("escape", false) => {
+                        view.set_source(String::new(), window, cx);
+                        view.translate(false, window, cx);
+                        view.source
+                            .update(cx, |source, cx| source.focus(window, cx));
+                    }
+                    ("w", true) if !view.embedded => {
+                        view.stop(window, cx);
+                        app::dismiss(window, cx, true);
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .flex()
             .flex_col()
-            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(if self.show_history {
-                        "Translation history"
+                app::chrome::secondary_header(
+                    IconName::Languages,
+                    if self.show_history {
+                        crate::i18n::tr("翻译历史", "Translation history")
                     } else {
-                        "Translate"
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("translation-provider-settings")
-                                    .icon(IconName::Settings)
-                                    .ghost()
-                                    .tooltip("AI provider settings")
-                                    .accessibility_label("AI provider settings")
-                                    .on_click(|_, _, cx| app::open_ai_settings(cx)),
-                            )
-                            .child(
-                                Button::new("translation-history-toggle")
-                                    .icon(IconName::Clock)
-                                    .ghost()
-                                    .tooltip("Translation history")
-                                    .accessibility_label("Translation history")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_history = !view.show_history;
-                                        view.error = None;
-                                        if view.show_history && view.history_task.is_none() {
-                                            view.change_history(HistoryChange::Read, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(!self.embedded, |tools| {
-                                tools.child(
-                                    Button::new("translation-close")
-                                        .icon(IconName::X)
-                                        .ghost()
-                                        .tooltip("Close")
-                                        .accessibility_label("Close")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.stop(window, cx);
-                                            app::dismiss(window, cx, true);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            .when(self.show_history, |panel| {
-                panel.child(self.render_history(cx))
-            })
-            .when(!self.show_history, |panel| {
-                panel
-                    .child(
+                        crate::i18n::tr("翻译", "Translate")
+                    },
+                    cx,
+                )
+                .when(!self.show_history, |header| {
+                    header.child(
                         div()
                             .flex()
                             .gap_2()
                             .items_center()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
                             .child(detected)
+                            .child("→")
                             .child(
                                 Button::new("translation-language")
+                                    .small()
                                     .label(if self.target.is_none() {
-                                        format!("Auto · {}", target.name())
+                                        crate::i18n::tr_format!(
+                                            "自动 · {}",
+                                            "Auto · {}",
+                                            target.label()
+                                        )
                                     } else {
-                                        target.name().to_owned()
+                                        target.label().to_owned()
                                     })
                                     .ghost()
                                     .dropdown_menu(move |menu, _, _| {
@@ -478,9 +508,10 @@ impl Render for TranslationPanel {
                                             .fold(menu, |menu, language| {
                                                 let view = view.clone();
                                                 menu.item(
-                                                    PopupMenuItem::new(
-                                                        language.map_or("Auto", Language::name),
-                                                    )
+                                                    PopupMenuItem::new(language.map_or(
+                                                        crate::i18n::tr("自动", "Auto"),
+                                                        Language::label,
+                                                    ))
                                                     .on_click(move |_, window, cx| {
                                                         let _ = view.update(cx, |view, cx| {
                                                             view.target = language;
@@ -493,7 +524,14 @@ impl Render for TranslationPanel {
                             )
                             .child(
                                 Button::new("translation-run")
-                                    .label(if running { "Stop" } else { "Translate" })
+                                    .small()
+                                    .when(!running, |b| b.primary())
+                                    .when(running, |b| b.danger())
+                                    .label(if running {
+                                        crate::i18n::tr("停止", "Stop")
+                                    } else {
+                                        crate::i18n::tr("翻译", "Translate")
+                                    })
                                     .disabled(self.observed.is_empty())
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if running {
@@ -504,18 +542,131 @@ impl Render for TranslationPanel {
                                     })),
                             ),
                     )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("translation-open-dictionary")
+                                .icon(IconName::BookOpen)
+                                .ghost()
+                                .tooltip(crate::i18n::tr("离线词典", "Offline dictionary"))
+                                .accessibility_label(crate::i18n::tr(
+                                    "离线词典",
+                                    "Offline dictionary",
+                                ))
+                                .on_click(|_, _, cx| app::open_dictionary(None, cx)),
+                        )
+                        .child(
+                            Button::new("translation-provider-settings")
+                                .icon(IconName::Settings)
+                                .ghost()
+                                .tooltip(crate::i18n::tr("AI 服务商设置", "AI provider settings"))
+                                .accessibility_label(crate::i18n::tr(
+                                    "AI 服务商设置",
+                                    "AI provider settings",
+                                ))
+                                .on_click(|_, _, cx| app::open_ai_settings(cx)),
+                        )
+                        .child(
+                            Button::new("translation-history-toggle")
+                                .track_focus(&self.history_focus)
+                                .icon(IconName::Clock)
+                                .ghost()
+                                .tooltip(crate::i18n::tr("翻译历史", "Translation history"))
+                                .accessibility_label(crate::i18n::tr(
+                                    "翻译历史",
+                                    "Translation history",
+                                ))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.show_history = !view.show_history;
+                                    view.error = None;
+                                    if view.show_history && view.history_task.is_none() {
+                                        view.change_history(HistoryChange::Read, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!self.embedded, |tools| {
+                            tools.child(
+                                Button::new("translation-close")
+                                    .icon(IconName::X)
+                                    .ghost()
+                                    .tooltip(crate::i18n::tr("关闭", "Close"))
+                                    .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.stop(window, cx);
+                                        app::dismiss(window, cx, true);
+                                    })),
+                            )
+                        }),
+                ),
+            )
+            .when(self.show_history, |panel| {
+                panel.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_4()
+                        .child(self.render_history(cx)),
+                )
+            })
+            .when(!self.show_history, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(div().flex_1().min_w_0().p_4().child(self.editor(true, cx)))
+                        .child(Separator::vertical())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .bg(cx.theme().group_box)
+                                .p_4()
+                                .child(self.editor(false, cx)),
+                        ),
+                )
+            })
+            .when_some(self.error.clone(), |panel, error| {
+                panel.child(
+                    div()
+                        .px_4()
+                        .pb_2()
+                        .child(Alert::error("translation-error-alert", error)),
+                )
+            })
+            .child(
+                app::chrome::secondary_footer(cx)
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap_3()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.editor(true, cx))
-                            .child(self.editor(false, cx)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Kbd::label("Ctrl+Enter"))
+                                    .child(crate::i18n::tr("翻译", "Translate")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Kbd::label("Esc"))
+                                    .child(crate::i18n::tr("清空", "Clear")),
+                            ),
                     )
-            })
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(div().text_sm().child(error))
-            })
+                    .child(crate::i18n::tr_format!(
+                        "{} 个字符",
+                        "{} chars",
+                        self.observed.chars().count()
+                    )),
+            )
     }
 }

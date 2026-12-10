@@ -26,6 +26,31 @@ impl IconStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepInput {
+    #[default]
+    Clear,
+    OneMinute,
+    Always,
+}
+
+impl KeepInput {
+    pub const ALL: [Self; 3] = [Self::Clear, Self::OneMinute, Self::Always];
+
+    pub fn label(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::Clear => tr("清空", "Clear"),
+            Self::OneMinute => tr("保留一分钟", "Keep for one minute"),
+            Self::Always => tr("始终保留", "Always keep"),
+        }
+    }
+}
+
+// These are the automatic attachment intervals offered by Pane.
+pub const AUTO_ATTACH_SECONDS: [u64; 4] = [0, 1, 3, 5];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub count: u32,
@@ -64,6 +89,25 @@ pub struct SearchEngine {
     pub name: String,
     pub keyword: String,
     pub url_template: String,
+}
+
+impl SearchEngine {
+    pub(crate) fn matches_keyword(&self, keyword: &str) -> bool {
+        self.keyword.to_lowercase() == keyword.to_lowercase()
+    }
+
+    fn hit(&self, query: &str) -> WebSearchHit {
+        // Pane escapes the query as a URI component, including when it appears in a path.
+        let encoded = encode_uri_component(query)
+            .replace('+', "%20")
+            .replace('*', "%2A")
+            .replace("%7E", "~");
+        WebSearchHit {
+            engine: self.name.clone(),
+            query: query.to_owned(),
+            url: self.url_template.replace("{query}", &encoded),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +226,7 @@ pub struct LauncherState {
     pub app_hotkeys: Vec<AppHotkey>,
     pub quick_links: Vec<QuickLink>,
     pub search_engines: Vec<SearchEngine>,
+    pub default_search_engine: Option<String>,
     pub web_search_history: Vec<String>,
     pub remember_web_searches: bool,
     pub web_suggestions: bool,
@@ -190,6 +235,8 @@ pub struct LauncherState {
     pub width: f32,
     pub max_rows: usize,
     pub hide_on_blur: bool,
+    pub keep_input: KeepInput,
+    pub auto_attach_seconds: u64,
 }
 
 impl Default for LauncherState {
@@ -246,6 +293,7 @@ impl Default for LauncherState {
                     url_template: "https://search.bilibili.com/all?keyword={query}".to_owned(),
                 },
             ],
+            default_search_engine: None,
             web_search_history: Vec::new(),
             remember_web_searches: true,
             web_suggestions: false,
@@ -254,6 +302,8 @@ impl Default for LauncherState {
             width: 592.0,
             max_rows: 8,
             hide_on_blur: true,
+            keep_input: KeepInput::Clear,
+            auto_attach_seconds: 3,
         }
     }
 }
@@ -396,30 +446,23 @@ impl LauncherState {
     }
 
     pub fn match_web_search(&self, raw_query: &str) -> Option<WebSearchHit> {
-        let trimmed = raw_query.trim();
-        if trimmed.is_empty() {
-            return None;
+        let (keyword, query) = raw_query.trim().split_once(char::is_whitespace)?;
+        let engine = self
+            .search_engines
+            .iter()
+            .find(|engine| engine.matches_keyword(keyword))?;
+        Some(engine.hit(query.trim_start()))
+    }
+
+    pub(crate) fn selected_web_engine(&self) -> Option<&SearchEngine> {
+        match &self.default_search_engine {
+            Some(keyword) => self
+                .search_engines
+                .iter()
+                .find(|engine| engine.matches_keyword(keyword)),
+            // Existing launcher settings used the first entry as the default.
+            None => self.search_engines.first(),
         }
-        let lower = trimmed.to_lowercase();
-        for engine in &self.search_engines {
-            let kw = engine.keyword.to_lowercase();
-            if lower.starts_with(&kw)
-                && let Some(rest) =
-                    trimmed[engine.keyword.len()..].strip_prefix(char::is_whitespace)
-            {
-                let q = rest.trim();
-                if !q.is_empty() {
-                    return Some(WebSearchHit {
-                        engine: engine.name.clone(),
-                        query: q.to_owned(),
-                        url: engine
-                            .url_template
-                            .replace("{query}", &encode_uri_component(q)),
-                    });
-                }
-            }
-        }
-        None
     }
 
     pub fn default_web_search(&self, query: &str) -> Option<WebSearchHit> {
@@ -427,14 +470,7 @@ impl LauncherState {
         if q.is_empty() {
             return None;
         }
-        let engine = self.search_engines.first()?;
-        Some(WebSearchHit {
-            engine: engine.name.clone(),
-            query: q.to_owned(),
-            url: engine
-                .url_template
-                .replace("{query}", &encode_uri_component(q)),
-        })
+        Some(self.selected_web_engine()?.hit(query))
     }
 }
 
@@ -455,6 +491,8 @@ mod tests {
         assert!(state.toggle_pin("app:notepad"));
         state.record_terminal("git status");
         state.record_web_search("rust gpui");
+        assert_eq!(state.selected_web_engine().unwrap().keyword, "bing");
+        state.default_search_engine = Some("G".to_owned());
         state.save(dir.path()).unwrap();
 
         let loaded = LauncherState::read(dir.path()).unwrap();
@@ -467,6 +505,9 @@ mod tests {
         assert!(links[0].target.contains("pane+rust"));
         let web = loaded.match_web_search("g hello world").unwrap();
         assert_eq!(web.engine, "Google");
-        assert!(web.url.contains("hello+world"));
+        assert!(web.url.ends_with("hello%20world"));
+        let default_search = loaded.default_web_search(" 字\n+*~ ").unwrap();
+        assert_eq!(default_search.engine, "Google");
+        assert!(default_search.url.ends_with("%20%E5%AD%97%0A%2B%2A~%20"));
     }
 }

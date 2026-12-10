@@ -38,6 +38,19 @@ impl Language {
             Self::Russian => "Russian",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chinese => crate::i18n::tr("中文", "Chinese"),
+            Self::English => crate::i18n::tr("英文", "English"),
+            Self::Japanese => crate::i18n::tr("日文", "Japanese"),
+            Self::Korean => crate::i18n::tr("韩文", "Korean"),
+            Self::French => crate::i18n::tr("法文", "French"),
+            Self::German => crate::i18n::tr("德文", "German"),
+            Self::Spanish => crate::i18n::tr("西班牙文", "Spanish"),
+            Self::Russian => crate::i18n::tr("俄文", "Russian"),
+        }
+    }
 }
 
 pub fn detect(text: &str) -> Option<Language> {

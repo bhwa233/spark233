@@ -3,8 +3,11 @@ use crate::{
     clipboard,
     notes::{self, Reminder},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -181,42 +184,60 @@ impl Popup {
 impl Render for Popup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if self.reminder.title.trim().is_empty() {
-            "Untitled note"
+            crate::i18n::tr("无标题便签", "Untitled note")
         } else {
             &self.reminder.title
         };
         div()
             .size_full()
-            .p_3()
+            .p_4()
             .flex()
             .flex_col()
+            .justify_between()
             .gap_2()
-            .child(div().text_sm().child("Note reminder"))
-            .child(div().truncate().child(title.to_owned()))
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(Icon::new(IconName::Timer).size(px(14.)))
+                    .child(crate::i18n::tr("便签提醒", "Note reminder")),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_clamp(2)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("open-reminder-note")
-                            .label("Open note")
-                            .disabled(self.busy)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.finish(true, window, cx)),
-                            ),
-                    )
-                    .child(
                         Button::new("dismiss-note-reminder")
-                            .label("Dismiss")
+                            .label(crate::i18n::tr("关闭提示", "Dismiss"))
                             .ghost()
                             .disabled(self.busy)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.finish(false, window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("open-reminder-note")
+                            .primary()
+                            .label(crate::i18n::tr("打开便签", "Open note"))
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.finish(true, window, cx)),
+                            ),
                     ),
             )
             .when_some(self.error.clone(), |pane, error| {
-                pane.child(div().text_sm().child(error))
+                pane.child(Alert::error("note-reminder-error", error))
             })
     }
 }

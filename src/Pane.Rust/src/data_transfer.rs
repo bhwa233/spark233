@@ -22,7 +22,6 @@ pub struct TransferScope {
     pub clipboard: bool,
     pub notes: bool,
     pub screenshots_ocr: bool,
-    pub gestures: bool,
     pub ai_config: bool,
     pub plugins: bool,
     pub desktop_cards: bool,
@@ -36,7 +35,6 @@ impl TransferScope {
             clipboard: true,
             notes: true,
             screenshots_ocr: true,
-            gestures: true,
             ai_config: true,
             plugins: true,
             desktop_cards: true,
@@ -93,9 +91,6 @@ pub fn export_backup(
         push_if_exists(data_dir, "screenshots.sqlite3", &mut paths);
         push_if_exists(data_dir, "ocr-history.sqlite3", &mut paths);
         collect_dir(data_dir, Path::new("screenshots"), &mut paths)?;
-    }
-    if scope.gestures {
-        push_if_exists(data_dir, "gestures.json", &mut paths);
     }
     if scope.ai_config {
         push_if_exists(data_dir, "ai.json", &mut paths);

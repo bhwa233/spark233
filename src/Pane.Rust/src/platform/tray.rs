@@ -1,6 +1,5 @@
-use crate::power_timer::{LauncherAction, Schedule};
 use gpui_kit::Window;
-use std::{cell::RefCell, io, ptr, rc::Rc};
+use std::io;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
@@ -16,26 +15,17 @@ const TRAY_ICON_ID: u32 = 1;
 // shellapi.h defines NIN_KEYSELECT as NIN_SELECT | NINF_KEY.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
+#[derive(Clone)]
 pub enum Command {
+    OpenMenu(i32, i32),
     Launcher,
     Clipboard,
     Notes,
-    NoteCapsules,
-    DesktopCards,
-    CardDesktop,
-    ToggleDesktopCards,
     Words,
-    Timer,
     Traffic,
     Screenshots,
-    FolderJump,
-    Dictionary,
-    Ai,
     Translate,
-    Gestures,
-    SuperSettings,
     Settings,
-    CancelTimer,
     PluginPanel { plugin_id: String, panel: String },
     Quit,
 }
@@ -44,8 +34,7 @@ struct State {
     icon: HICON,
     taskbar: u32,
     actions: async_channel::Sender<Command>,
-    timer: Rc<RefCell<Option<Schedule>>>,
-    plugin_entries: Box<dyn Fn() -> Vec<(Command, String)>>,
+    _plugin_entries: Box<dyn Fn() -> Vec<(Command, String)>>,
 }
 
 impl State {
@@ -76,72 +65,6 @@ impl State {
         }
         true
     }
-
-    fn menu(&self, hwnd: HWND) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let timer = *self.timer.borrow();
-            let timer_label = timer.map_or_else(|| LauncherAction::Open.name(), Schedule::label);
-            let cancel_timer_label = LauncherAction::Cancel.name();
-            let mut commands: Vec<_> = [
-                (Command::Launcher, "Launcher"),
-                (Command::Clipboard, "Clipboard"),
-                (Command::Notes, "Notes"),
-                (Command::NoteCapsules, "Toggle note capsules"),
-                (Command::DesktopCards, "Desktop cards overview"),
-                (Command::CardDesktop, "Card desktop"),
-                (Command::ToggleDesktopCards, "Toggle desktop cards"),
-                (Command::Words, "Words"),
-                (Command::Timer, timer_label.as_str()),
-                (Command::Traffic, "Network traffic"),
-                (Command::Screenshots, "Screenshots"),
-                (Command::FolderJump, "Folder jump"),
-                (Command::Dictionary, "Offline dictionary"),
-                (Command::Ai, "AI chat"),
-                (Command::Translate, "Translate"),
-                (Command::Gestures, "Gesture editor"),
-                (Command::SuperSettings, "Super panel settings"),
-                (Command::Settings, "Settings center"),
-                (Command::CancelTimer, cancel_timer_label.as_str()),
-            ]
-            .into_iter()
-            .filter(|(command, _)| !matches!(command, Command::CancelTimer) || timer.is_some())
-            .map(|(command, label)| (command, label.to_owned()))
-            .collect();
-            commands.extend((self.plugin_entries)());
-            commands.push((Command::Quit, "Quit spark233".to_owned()));
-            let actions = self.actions.clone();
-            for (index, (command, label)) in commands.iter().enumerate() {
-                if matches!(command, Command::Quit) {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                }
-                let label: Vec<_> = label.encode_utf16().chain([0]).collect();
-                AppendMenuW(menu, MF_STRING, index + 1, label.as_ptr());
-            }
-            let mut cursor = POINT::default();
-            GetCursorPos(&mut cursor);
-            SetForegroundWindow(hwnd);
-            let clicked = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                cursor.x,
-                cursor.y,
-                0,
-                hwnd,
-                ptr::null(),
-            );
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            if clicked > 0
-                && let Some((command, _)) = commands.into_iter().nth(clicked as usize - 1)
-            {
-                let _ = actions.try_send(command);
-            }
-        }
-    }
 }
 
 unsafe extern "system" fn window_message(
@@ -164,7 +87,13 @@ unsafe extern "system" fn window_message(
             return 0;
         } else if message == CALLBACK {
             match (lparam as u32) & 0xffff {
-                WM_CONTEXTMENU | WM_RBUTTONUP => (*state).menu(hwnd),
+                WM_CONTEXTMENU | WM_RBUTTONUP => {
+                    let mut cursor = POINT::default();
+                    GetCursorPos(&mut cursor);
+                    let _ = (*state)
+                        .actions
+                        .try_send(Command::OpenMenu(cursor.x, cursor.y));
+                }
                 NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
                     let _ = (*state).actions.try_send(Command::Launcher);
                 }
@@ -178,7 +107,6 @@ unsafe extern "system" fn window_message(
 
 pub fn install(
     window: &Window,
-    timer: Rc<RefCell<Option<Schedule>>>,
     plugin_entries: impl Fn() -> Vec<(Command, String)> + 'static,
 ) -> io::Result<async_channel::Receiver<Command>> {
     let artwork = include_bytes!("../../../../assets/pane.ico");
@@ -204,8 +132,7 @@ pub fn install(
         icon,
         taskbar: unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) },
         actions,
-        timer,
-        plugin_entries: Box::new(plugin_entries),
+        _plugin_entries: Box::new(plugin_entries),
     });
     let state = Box::into_raw(state);
     unsafe {

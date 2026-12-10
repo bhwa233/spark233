@@ -14,8 +14,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HWND, LPARAM,
-        RECT, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, LPARAM, RECT,
+        WAIT_OBJECT_0,
     },
     Graphics::{
         Dwm::{
@@ -28,21 +28,26 @@ use windows_sys::Win32::{
         },
     },
     System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
             RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
         Threading::{
             CreateMutexW, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+            WaitForSingleObject,
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_VOLUME_DOWN,
-            VK_VOLUME_MUTE, VK_VOLUME_UP,
+        Shell::{
+            SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+            SHParseDisplayName, ShellExecuteExW, ShellExecuteW,
         },
-        Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
@@ -192,21 +197,6 @@ pub fn set_topmost(window: &Window, topmost: bool) -> io::Result<()> {
     }
 }
 
-pub fn set_click_through(window: &Window, enabled: bool) -> io::Result<()> {
-    let hwnd = super::hwnd(window);
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = if enabled {
-            style
-                | (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize
-        } else {
-            style & !(WS_EX_TRANSPARENT as isize)
-        };
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-    }
-    Ok(())
-}
-
 pub fn set_window_region(
     window: &Window,
     bounds: &[gpui_kit::Bounds<gpui_kit::ScaledPixels>],
@@ -277,20 +267,94 @@ pub fn process_path_for_pid(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
 }
 
-pub fn process_name_for_pid(pid: u32) -> Option<String> {
-    process_path_for_pid(pid)?
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
+pub fn can_terminate_pid(pid: u32) -> bool {
+    pid > 4 && pid != std::process::id()
 }
 
-pub fn process_name_for_window(hwnd: HWND) -> Option<String> {
-    if hwnd.is_null() {
-        return None;
+pub fn terminate_process(pid: u32) -> io::Result<()> {
+    if !can_terminate_pid(pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Cannot terminate system or current process",
+        ));
     }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    process_name_for_pid(pid)
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    let err = if ok == 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe { CloseHandle(handle) };
+    match err {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub fn terminate_app_processes(
+    image_path: Option<&Path>,
+    name: &str,
+    fallback_pid: u32,
+) -> io::Result<usize> {
+    let target_path = image_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
+    let target_name = name.to_ascii_lowercase();
+    let mut pids = Vec::new();
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                if can_terminate_pid(pid) {
+                    let matched = if let Some(ref want) = target_path {
+                        process_path_for_pid(pid)
+                            .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == *want)
+                    } else {
+                        let len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        OsString::from_wide(&entry.szExeFile[..len])
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            == target_name
+                    };
+                    if matched {
+                        pids.push(pid);
+                    }
+                }
+                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snapshot) };
+    }
+    if pids.is_empty() && can_terminate_pid(fallback_pid) {
+        pids.push(fallback_pid);
+    }
+    let mut ended = 0usize;
+    let mut last_err = None;
+    for pid in pids {
+        match terminate_process(pid) {
+            Ok(()) => ended += 1,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if ended > 0 {
+        Ok(ended)
+    } else {
+        Err(last_err
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Process not found")))
+    }
 }
 
 pub fn open_target(target: &str, args: Option<&str>, run_as_admin: bool) -> io::Result<()> {
@@ -316,8 +380,28 @@ pub fn open_target(target: &str, args: Option<&str>, run_as_admin: bool) -> io::
 }
 
 pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
-    let arg = format!("/select,\"{}\"", path.display());
-    open_target("explorer.exe", Some(&arg), false)
+    use windows::core::HRESULT;
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut item = null_mut();
+    // Pass the absolute shell item with no children, as Pane does for a single selection.
+    unsafe {
+        HRESULT(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32))
+            .ok()
+            .map_err(io::Error::other)?;
+        let result = HRESULT(SHParseDisplayName(
+            name.as_ptr(),
+            null_mut(),
+            &mut item,
+            0,
+            null_mut(),
+        ))
+        .ok()
+        .and_then(|()| HRESULT(SHOpenFolderAndSelectItems(item, 0, null(), 0)).ok());
+        CoTaskMemFree(item.cast());
+        CoUninitialize();
+        result.map_err(io::Error::other)
+    }
 }
 
 pub fn show_file_properties(path: &Path) -> io::Result<()> {
@@ -479,106 +563,4 @@ pub fn installed_fonts() -> Vec<String> {
         }
     }
     set.into_iter().collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowActionKind {
-    Minimize,
-    MaximizeRestore,
-    Close,
-    ToggleTopmost,
-}
-
-pub fn perform_window_action(hwnd: HWND, action: WindowActionKind) {
-    if hwnd.is_null() {
-        return;
-    }
-    unsafe {
-        match action {
-            WindowActionKind::Minimize => {
-                ShowWindow(hwnd, SW_MINIMIZE);
-            }
-            WindowActionKind::MaximizeRestore => {
-                let cmd = if IsZoomed(hwnd) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
-                };
-                ShowWindow(hwnd, cmd);
-            }
-            WindowActionKind::Close => {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            WindowActionKind::ToggleTopmost => {
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let topmost = ex & (WS_EX_TOPMOST as isize) != 0;
-                SetWindowPos(
-                    hwnd,
-                    if topmost {
-                        HWND_NOTOPMOST
-                    } else {
-                        HWND_TOPMOST
-                    },
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VolumeActionKind {
-    Up,
-    Down,
-    Mute,
-}
-
-pub fn send_volume_keys(action: VolumeActionKind, step: i32) {
-    let vk = match action {
-        VolumeActionKind::Up => VK_VOLUME_UP,
-        VolumeActionKind::Down => VK_VOLUME_DOWN,
-        VolumeActionKind::Mute => VK_VOLUME_MUTE,
-    };
-    let make = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    let inputs = [make(0), make(KEYEVENTF_KEYUP)];
-    for _ in 0..volume_key_taps(action, step) {
-        unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
-    }
-}
-
-fn volume_key_taps(action: VolumeActionKind, step: i32) -> i32 {
-    if action == VolumeActionKind::Mute {
-        return 1;
-    }
-    // The legacy executor limits a single gesture to 1–100 volume-key taps.
-    step.clamp(1, 100)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gestures_apply_the_configured_volume_step_and_toggle_mute_once() {
-        assert_eq!(volume_key_taps(VolumeActionKind::Up, 10), 10);
-        assert_eq!(volume_key_taps(VolumeActionKind::Down, 5), 5);
-        assert_eq!(volume_key_taps(VolumeActionKind::Mute, 10), 1);
-        assert_eq!(volume_key_taps(VolumeActionKind::Up, 0), 1);
-        assert_eq!(volume_key_taps(VolumeActionKind::Down, 101), 100);
-    }
 }

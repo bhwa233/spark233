@@ -2,6 +2,7 @@ use crate::clipboard::{Content, HTML, RTF};
 use gpui_kit::Window;
 use image::{DynamicImage, ImageFormat, codecs::bmp::BmpDecoder};
 use std::io::Cursor;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::{io, ptr};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree};
@@ -391,6 +392,21 @@ pub fn write_text(window: &Window, text: String) -> io::Result<()> {
         rtf: None,
     })?;
     write(window, content)
+}
+
+pub fn save_image_dialog(source: &Path, name: &str) -> io::Result<()> {
+    let library = std::env::current_exe()?.with_file_name("Pane.Native.dll");
+    let library = unsafe { libloading::Library::new(library) }.map_err(io::Error::other)?;
+    let save = unsafe {
+        library.get::<unsafe extern "C" fn(*const u16, *const u16) -> i32>(b"PaneClipSaveDialog\0")
+    }
+    .map_err(io::Error::other)?;
+    let source: Vec<_> = source.as_os_str().encode_wide().chain([0]).collect();
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    match unsafe { save(source.as_ptr(), name.as_ptr()) } {
+        1 | 2 => Ok(()),
+        _ => Err(io::Error::other("Could not save the clipboard image")),
+    }
 }
 
 pub fn write(window: &Window, paste: Paste) -> io::Result<()> {

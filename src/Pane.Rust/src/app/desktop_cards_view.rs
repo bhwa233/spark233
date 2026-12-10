@@ -382,13 +382,19 @@ impl Render for OverviewView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("Desktop Cards Overview")
+                    .child(crate::i18n::tr("桌面卡片总览", "Desktop Cards Overview"))
                     .child(
                         Button::new("cards-overview-close")
                             .icon(IconName::X)
                             .ghost()
-                            .tooltip("Close desktop cards overview")
-                            .accessibility_label("Close desktop cards overview")
+                            .tooltip(crate::i18n::tr(
+                                "关闭桌面卡片总览",
+                                "Close desktop cards overview",
+                            ))
+                            .accessibility_label(crate::i18n::tr(
+                                "关闭桌面卡片总览",
+                                "Close desktop cards overview",
+                            ))
                             .on_click(|_, window, cx| WindowHost::hide(window, cx, true)),
                     ),
             )
@@ -399,23 +405,30 @@ impl Render for OverviewView {
                     .gap_2()
                     .child(
                         Button::new("cards-toggle-visibility")
-                            .label(if hidden { "Show Cards" } else { "Hide Cards" })
+                            .label(if hidden {
+                                crate::i18n::tr("显示卡片", "Show Cards")
+                            } else {
+                                crate::i18n::tr("隐藏卡片", "Hide Cards")
+                            })
                             .disabled(!can_toggle)
                             .on_click(|_, _, cx| toggle_cards(cx)),
                     )
                     .child(
                         Button::new("cards-toggle-traffic")
-                            .label("Toggle Traffic Card")
+                            .label(crate::i18n::tr("切换流量卡片", "Toggle Traffic Card"))
                             .on_click(|_, _, cx| super::toggle_traffic_card(cx)),
                     )
                     .child(
                         Button::new("cards-toggle-capsules")
-                            .label("Toggle Note Capsules")
+                            .label(crate::i18n::tr("切换便签胶囊", "Toggle Note Capsules"))
                             .on_click(|_, _, cx| super::note_capsules::toggle_bar(cx)),
                     )
                     .child(
                         Button::new("cards-move-here")
-                            .label("Move Group to Cursor Screen")
+                            .label(crate::i18n::tr(
+                                "将卡片组移至鼠标所在屏幕",
+                                "Move Group to Cursor Screen",
+                            ))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(mon) = platform::host::cursor_monitor() {
                                     view.refresh(cx);
@@ -447,8 +460,13 @@ impl Render for OverviewView {
                                     match result {
                                         Ok(()) => {
                                             view.refresh(cx);
-                                            view.message =
-                                                Some("Moved cards to current screen".to_owned());
+                                            view.message = Some(
+                                                crate::i18n::tr(
+                                                    "已将卡片移至当前屏幕",
+                                                    "Moved cards to current screen",
+                                                )
+                                                .to_owned(),
+                                            );
                                         }
                                         Err(error) => {
                                             view.refresh(cx);
@@ -466,7 +484,10 @@ impl Render for OverviewView {
             )
             .child(
                 Checkbox::new("cards-yield-fs")
-                    .label("Yield behind fullscreen applications")
+                    .label(crate::i18n::tr(
+                        "全屏应用时退让",
+                        "Yield behind fullscreen applications",
+                    ))
                     .checked(self.state.yield_fullscreen)
                     .on_click(|checked: &bool, _, cx| {
                         cx.global_mut::<CardsRuntime>().state.yield_fullscreen = *checked;
@@ -508,8 +529,12 @@ impl Render for OverviewView {
                                     .child(
                                         Button::new(SharedString::from(format!("card-open:{key}")))
                                             .ghost()
-                                            .label("Open")
-                                            .accessibility_label(format!("Open {}", card.title))
+                                            .label(crate::i18n::tr("打开", "Open"))
+                                            .accessibility_label(crate::i18n::tr_format!(
+                                                "打开 {}",
+                                                "Open {}",
+                                                card.title
+                                            ))
                                             .on_click(move |_, _, cx| match &kind {
                                                 CardKind::Note { id } => super::open_note(*id, cx),
                                                 CardKind::Traffic => super::show_traffic(cx),
@@ -532,8 +557,12 @@ impl Render for OverviewView {
                                         )))
                                         .icon(IconName::Close)
                                         .ghost()
-                                        .tooltip("Remove from desktop cards overview")
-                                        .accessibility_label(format!(
+                                        .tooltip(crate::i18n::tr(
+                                            "从桌面卡片总览移除",
+                                            "Remove from desktop cards overview",
+                                        ))
+                                        .accessibility_label(crate::i18n::tr_format!(
+                                            "从桌面卡片总览移除 {}",
                                             "Remove {} from desktop cards overview",
                                             card.title
                                         ))
@@ -547,7 +576,10 @@ impl Render for OverviewView {
                             )
                     }))
                     .when(self.state.cards.is_empty(), |list| {
-                        list.child(div().p_2().text_sm().child("No pinned desktop cards yet."))
+                        list.child(div().p_2().text_sm().child(crate::i18n::tr(
+                            "暂无固定的桌面卡片",
+                            "No pinned desktop cards yet.",
+                        )))
                     }),
             )
             .when_some(self.message.clone(), |pane, msg| {

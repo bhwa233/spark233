@@ -60,7 +60,7 @@ The client verifies the setup EXE against its SHA-256 before quitting. Setup wai
 - `Alt+Space` toggles the launcher.
 - `Alt+V` opens clipboard history. Click the history panel to focus it, then press Enter to paste the selected item or Shift+Enter to paste text or file paths as plain text.
 - `Ctrl+Alt+N` opens the notes manager. Notes autosave, and the clock button opens the selected note's version history.
-- `Ctrl+Alt+Shift+F` opens the words panel from selected text or the clipboard.
+- Open Words from the tray or from a clipboard history item. To open it from selected text or the clipboard with a global shortcut, set a Words hotkey in Settings. Leave the field blank to clear the binding.
 - Search for `gj`, `shutdown`, or a request such as `shutdown 30 min` in the launcher to open the power timer. The notification area icon provides another entry point to the panels.
 - Type a shortcut name to filter results. Select with the arrow keys or mouse and press Enter or click to open it.
 - Escape hides the launcher and returns focus to the previous window. `Ctrl+Q` exits from the launcher.

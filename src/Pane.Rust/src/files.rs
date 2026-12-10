@@ -60,14 +60,14 @@ impl Category {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::All => "All files",
-            Self::Folders => "Folders",
-            Self::Documents => "Documents",
-            Self::Images => "Images",
-            Self::Audio => "Audio",
-            Self::Video => "Video",
-            Self::Archives => "Archives",
-            Self::Programs => "Programs",
+            Self::All => crate::i18n::tr("全部文件", "All files"),
+            Self::Folders => crate::i18n::tr("文件夹", "Folders"),
+            Self::Documents => crate::i18n::tr("文档", "Documents"),
+            Self::Images => crate::i18n::tr("图片", "Images"),
+            Self::Audio => crate::i18n::tr("音频", "Audio"),
+            Self::Video => crate::i18n::tr("视频", "Video"),
+            Self::Archives => crate::i18n::tr("压缩包", "Archives"),
+            Self::Programs => crate::i18n::tr("程序", "Programs"),
         }
     }
 

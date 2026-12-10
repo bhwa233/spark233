@@ -48,7 +48,7 @@ function Invoke-PaneProcess([string]$Exe,[string[]]$Arguments,[switch]$Wait){
 }
 function Copy-PaneData([string]$Source,[string]$Destination,$Journal){
     if(Test-Path -LiteralPath (Join-Path $Destination 'settings.json')){Write-Host '已有正式设置，跳过开发数据迁移';return}
-    foreach($name in @('settings.json','gestures.json','launcher-usage.json','clipboard')){
+    foreach($name in @('settings.json','launcher-usage.json','clipboard')){
         $sourcePath=Join-Path $Source $name
         if(!(Test-Path -LiteralPath $sourcePath)){continue}
         $files=if((Get-Item -LiteralPath $sourcePath).PSIsContainer){@(Get-ChildItem -LiteralPath $sourcePath -Recurse -File)}else{@(Get-Item -LiteralPath $sourcePath)}

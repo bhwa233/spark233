@@ -53,7 +53,7 @@ pub(crate) fn show(
         if let Ok(initial_bounds) = platform::pin_bounds(window) {
             super::desktop_cards_view::record_card(
                 crate::desktop_cards::CardKind::Screenshot { id: id.clone() },
-                format!("Screenshot {}", &id[..id.len().min(8)]),
+                crate::i18n::tr_format!("截图 {}", "Screenshot {}", &id[..id.len().min(8)]),
                 initial_bounds,
                 window,
                 cx,
@@ -68,7 +68,8 @@ pub(crate) fn show(
                             crate::desktop_cards::CardKind::Screenshot {
                                 id: view.image.id.clone(),
                             },
-                            format!(
+                            crate::i18n::tr_format!(
+                                "截图 {}",
                                 "Screenshot {}",
                                 &view.image.id[..view.image.id.len().min(8)]
                             ),
@@ -169,16 +170,19 @@ impl Render for Card {
                         Button::new("edit-screenshot-card")
                             .icon(IconName::Pencil)
                             .ghost()
-                            .tooltip("Edit annotation")
-                            .accessibility_label("Edit annotation")
+                            .tooltip(crate::i18n::tr("编辑标注", "Edit annotation"))
+                            .accessibility_label(crate::i18n::tr("编辑标注", "Edit annotation"))
                             .on_click(move |_, _, cx| edit_screenshot(id.clone(), cx)),
                     )
                     .child(
                         Button::new("unpin-screenshot-card")
                             .icon(IconName::X)
                             .ghost()
-                            .tooltip("Unpin screenshot")
-                            .accessibility_label("Unpin screenshot")
+                            .tooltip(crate::i18n::tr("取消固定截图", "Unpin screenshot"))
+                            .accessibility_label(crate::i18n::tr(
+                                "取消固定截图",
+                                "Unpin screenshot",
+                            ))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let id = view.image.id.clone();
                                 let view = cx.weak_entity();

@@ -1,16 +1,16 @@
 pub(crate) mod card_workspace;
+pub(crate) mod chrome;
 pub(crate) mod desktop_cards_view;
 mod folder_jump_view;
 pub(crate) use folder_jump_view::dialog_search_opens_files;
-pub(crate) mod gesture_views;
 pub(crate) mod note_capsules;
 pub(crate) mod note_cards;
 pub(crate) mod note_reminders;
 pub(crate) mod plugin_views;
 pub(crate) mod screenshot_cards;
 pub(crate) mod settings_view;
-mod super_settings_view;
-mod window_host;
+mod tray_menu;
+pub(crate) mod window_host;
 
 use crate::{
     ai_panel::AiPanel,
@@ -21,10 +21,7 @@ use crate::{
     launcher, notes,
     notes_panel::{Command as NoteCommand, NotesPanel, Response as NoteResponse},
     platform,
-    power_timer::{LauncherAction, Schedule},
     screenshot_panel::ScreenshotPanel,
-    super_panel::SuperPanel,
-    timer_panel::{PowerReminder, TimerPanel},
     traffic_panel::{Monitor as TrafficMonitor, TrafficPanel},
     translation_panel::TranslationPanel,
     ui, win_v,
@@ -53,9 +50,6 @@ impl Global for HostState {}
 struct WindowProbe(bool);
 impl Global for WindowProbe {}
 
-struct SuperWindow(AnyWindowHandle, WeakEntity<SuperPanel>);
-impl Global for SuperWindow {}
-
 struct AppHotkeys(Vec<(platform::Hotkey, Task<()>)>);
 impl Global for AppHotkeys {}
 
@@ -64,9 +58,8 @@ struct AuxHotkeys {
     words: Option<(platform::Hotkey, Task<()>)>,
     screenshots: Option<(platform::Hotkey, Task<()>)>,
     screenshot_history: Option<(platform::Hotkey, Task<()>)>,
-    super_panel: Option<(platform::Hotkey, Task<()>)>,
     desktop_cards: Option<(platform::Hotkey, Task<()>)>,
-    gesture_pause: Option<(platform::Hotkey, Task<()>)>,
+    modifier: Option<(platform::modifier_hotkeys::ModifierHotkeys, Task<()>)>,
 }
 impl Global for AuxHotkeys {}
 
@@ -100,17 +93,13 @@ struct TrayState {
 impl Global for TrayState {}
 
 struct RecentClipboard {
-    text: Option<String>,
-    files: Vec<std::path::PathBuf>,
+    entry: clipboard::Entry,
     at: std::time::Instant,
 }
 
 #[derive(Default)]
 struct RecentClipboardSlot(Option<RecentClipboard>);
 impl Global for RecentClipboardSlot {}
-
-// Match Pane's existing 8-second quick-attach window after copying text/files.
-const RECENT_CLIPBOARD_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
 
 pub(crate) fn host_settings(cx: &App) -> crate::settings::HostSettings {
     cx.try_global::<HostState>()
@@ -132,20 +121,20 @@ fn bind_launcher_hotkey(
         let _ = window.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
         return Ok(());
     }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
+    if spec.double_tap_key().is_some() {
+        return Ok(());
+    }
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        crate::i18n::tr_format!(
+            "无法注册快捷键 {}：{error}",
+            "Could not register {}: {error}",
+            spec.format()
+        )
+    })?;
     let listen = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
             let result = window.update(cx, |_, window, cx| {
-                if platform::visible(window) && platform::has_foreground(window) {
-                    WindowHost::hide(window, cx, true);
-                } else {
-                    WindowHost::show(window, cx);
-                    if let Some(view) = view.upgrade() {
-                        consume_recent_clipboard(window, &view, cx);
-                        view.update(cx, |view, cx| view.focus(window, cx));
-                    }
-                }
+                toggle_launcher_hotkey(window, &view, cx);
             });
             if result.is_err() {
                 break;
@@ -154,6 +143,14 @@ fn bind_launcher_hotkey(
     });
     WindowHost::rebind_hotkey(window, Some(hotkey), Some(listen), cx);
     Ok(())
+}
+
+fn toggle_launcher_hotkey(window: &mut Window, view: &WeakEntity<ui::Launcher>, cx: &mut App) {
+    if platform::visible(window) && platform::has_foreground(window) {
+        WindowHost::hide(window, cx, true);
+    } else {
+        show_launcher(window, view, true, cx);
+    }
 }
 
 fn bind_clipboard_hotkey(
@@ -175,8 +172,16 @@ fn bind_clipboard_hotkey(
         });
         return Ok(());
     }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
+    if spec.double_tap_key().is_some() {
+        return Ok(());
+    }
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        crate::i18n::tr_format!(
+            "无法注册快捷键 {}：{error}",
+            "Could not register {}: {error}",
+            spec.format()
+        )
+    })?;
     let task = watch_clipboard_hotkey(window, view, presses, cx);
     WindowHost::rebind_hotkey(window, Some(hotkey), Some(task), cx);
     Ok(())
@@ -196,8 +201,13 @@ fn bind_notes_hotkey(
         let _ = window.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
         return Ok(());
     }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        crate::i18n::tr_format!(
+            "无法注册快捷键 {}：{error}",
+            "Could not register {}: {error}",
+            spec.format()
+        )
+    })?;
     let task = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
             if window
@@ -219,7 +229,7 @@ fn bind_notes_hotkey(
 }
 
 fn bind_words_hotkey(
-    spec: crate::settings::HotkeySpec,
+    spec: Option<crate::settings::HotkeySpec>,
     enabled: bool,
     cx: &mut App,
 ) -> Result<(), String> {
@@ -233,22 +243,108 @@ fn bind_words_hotkey(
         }
         return Ok(());
     }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
+    let Some(spec) = spec.filter(|spec| spec.double_tap_key().is_none()) else {
+        return Ok(());
+    };
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        crate::i18n::tr_format!(
+            "无法注册快捷键 {}：{error}",
+            "Could not register {}: {error}",
+            spec.format()
+        )
+    })?;
     let task = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
-            let target = cx.update(|cx| ensure_words_window(cx).ok());
-            let Some((window, view)) = target else {
-                continue;
-            };
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.load(WordsSource::ForegroundSelection, window, cx)
-                });
-            });
+            cx.update(load_words_from_foreground);
         }
     });
     cx.global_mut::<AuxHotkeys>().words = Some((hotkey, task));
+    Ok(())
+}
+
+fn load_words_from_foreground(cx: &mut App) {
+    if let Ok((window, view)) = ensure_words_window(cx) {
+        let _ = window.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.load(WordsSource::ForegroundSelection, window, cx)
+            });
+        });
+    }
+}
+
+fn bind_modifier_hotkeys(
+    launcher: crate::settings::HotkeySpec,
+    settings: &crate::settings::HostSettings,
+    cx: &mut App,
+) -> Result<(), String> {
+    use crate::settings::ModuleId;
+    let keys = [
+        (ModuleId::Launcher, Some(launcher)),
+        (ModuleId::Clipboard, Some(settings.hotkeys.clipboard)),
+        (ModuleId::Words, settings.hotkeys.words),
+    ]
+    .map(|(module, spec)| {
+        spec.filter(|_| settings.module_enabled(module))
+            .and_then(crate::settings::HotkeySpec::double_tap_key)
+            .unwrap_or(0)
+    });
+    if cx.global::<AuxHotkeys>().modifier.is_none() {
+        if keys == [0; 3] {
+            return Ok(());
+        }
+        let owner = cx.global::<LauncherWindow>().0;
+        let (binding, presses) = owner
+            .update(cx, |_, window, _| {
+                platform::modifier_hotkeys::ModifierHotkeys::listen(window)
+            })
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let task = cx.spawn(async move |cx| {
+            while let Ok(press) = presses.recv().await {
+                cx.update(|cx| {
+                    let action = cx
+                        .global::<AuxHotkeys>()
+                        .modifier
+                        .as_ref()
+                        .and_then(|(binding, _)| binding.action(press));
+                    match action {
+                        Some(ModuleId::Launcher) => {
+                            let LauncherWindow(window, view) = cx.global::<LauncherWindow>();
+                            let (window, view) = (*window, view.clone());
+                            let _ = window.update(cx, |_, window, cx| {
+                                toggle_launcher_hotkey(window, &view, cx)
+                            });
+                        }
+                        Some(ModuleId::Clipboard) => {
+                            let ClipboardWindow(window, view) = cx.global::<ClipboardWindow>();
+                            let (window, view) = (*window, view.clone());
+                            let _ = window.update(cx, |_, window, cx| {
+                                toggle_clipboard_hotkey(window, &view, cx)
+                            });
+                        }
+                        Some(ModuleId::Words) => load_words_from_foreground(cx),
+                        _ => {}
+                    }
+                });
+            }
+        });
+        cx.global_mut::<AuxHotkeys>().modifier = Some((binding, task));
+        cx.on_app_quit(|cx| {
+            cx.global_mut::<AuxHotkeys>().modifier = None;
+            std::future::ready(())
+        })
+        .detach();
+    }
+    if let Some((binding, _)) = &mut cx.global_mut::<AuxHotkeys>().modifier {
+        binding
+            .bind(keys, settings.hotkeys.pause_double_tap_in_fullscreen)
+            .map_err(|error| {
+                crate::i18n::tr_format!(
+                    "无法注册修饰键双击快捷键：{error}",
+                    "Could not register modifier double-tap hotkeys: {error}"
+                )
+            })?;
+    }
     Ok(())
 }
 
@@ -267,8 +363,13 @@ fn bind_screenshots_hotkey(
         }
         return Ok(());
     }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
+    let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
+        crate::i18n::tr_format!(
+            "无法注册快捷键 {}：{error}",
+            "Could not register {}: {error}",
+            spec.format()
+        )
+    })?;
     let task = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
             let target = cx.update(|cx| ensure_screenshots_window(cx).ok());
@@ -293,7 +394,8 @@ fn bind_screenshot_history_hotkey(
         return Ok(());
     }
     let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
-        format!(
+        crate::i18n::tr_format!(
+            "无法注册截图历史快捷键（{}）：{error}",
             "Could not register screenshot history ({}) {error}",
             spec.format()
         )
@@ -307,67 +409,13 @@ fn bind_screenshot_history_hotkey(
     Ok(())
 }
 
-fn bind_super_hotkey(
-    spec: crate::settings::HotkeySpec,
-    enabled: bool,
-    cx: &mut App,
-) -> Result<(), String> {
-    if cx.has_global::<AuxHotkeys>() {
-        cx.global_mut::<AuxHotkeys>().super_panel = None;
-    }
-    if !enabled {
-        if let Some(SuperWindow(window, _)) = cx.try_global::<SuperWindow>() {
-            let window = *window;
-            let _ = window.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
-        }
-        return Ok(());
-    }
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)
-        .map_err(|error| format!("Could not register {}: {error}", spec.format()))?;
-    let task = cx.spawn(async move |cx| {
-        while presses.recv().await.is_ok() {
-            let target = cx.update(|cx| ensure_super_window(cx).ok());
-            let Some((window, view)) = target else {
-                continue;
-            };
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if platform::visible(window) {
-                        view.close(window, cx);
-                    } else {
-                        let cfg = super_settings(cx);
-                        let source = platform::selection::SelectionSource::foreground();
-                        let fg = source.window as _;
-                        let proc_name = platform::host::process_name_for_window(fg);
-                        if !cfg.is_excluded(proc_name.as_deref())
-                            && (!cfg.fullscreen || !platform::fullscreen(fg))
-                        {
-                            match platform::place_near_cursor(window) {
-                                Ok(()) => view.show_selection(source, window, cx),
-                                Err(error) => view.mouse_error(error.to_string(), cx),
-                            }
-                        }
-                    }
-                });
-            });
-        }
-    });
-    cx.global_mut::<AuxHotkeys>().super_panel = Some((hotkey, task));
-    Ok(())
-}
-
-fn bind_aux_hotkeys(
-    hotkeys: &crate::settings::HotkeysConfig,
-    gestures_enabled: bool,
-    cx: &mut App,
-) {
+fn bind_aux_hotkeys(hotkeys: &crate::settings::HotkeysConfig, cx: &mut App) {
     let probe = cx.try_global::<WindowProbe>().is_some_and(|p| p.0);
     if !cx.has_global::<AuxHotkeys>() {
         cx.set_global(AuxHotkeys::default());
     }
     // Drop old hotkeys before registering new ones so overlapping rebinds succeed.
     cx.global_mut::<AuxHotkeys>().desktop_cards = None;
-    cx.global_mut::<AuxHotkeys>().gesture_pause = None;
 
     if !probe && let Ok((hk, presses)) = platform::Hotkey::register_spec(hotkeys.desktop_cards) {
         let task = cx.spawn(async move |cx| {
@@ -377,74 +425,30 @@ fn bind_aux_hotkeys(
         });
         cx.global_mut::<AuxHotkeys>().desktop_cards = Some((hk, task));
     }
-
-    if gestures_enabled && let Ok(binding) = gesture_pause_binding(hotkeys.gesture_pause, cx) {
-        cx.global_mut::<AuxHotkeys>().gesture_pause = Some(binding);
-    }
 }
 
-fn gesture_pause_binding(
-    spec: crate::settings::HotkeySpec,
+fn show_launcher(
+    window: &mut Window,
+    view: &WeakEntity<ui::Launcher>,
+    auto_attach: bool,
     cx: &mut App,
-) -> std::io::Result<(platform::Hotkey, Task<()>)> {
-    let (hotkey, presses) = platform::Hotkey::register_spec(spec)?;
-    let task = cx.spawn(async move |cx| {
-        while presses.recv().await.is_ok() {
-            cx.update(toggle_gesture_pause);
-        }
-    });
-    Ok((hotkey, task))
-}
-
-fn toggle_gesture_pause(cx: &mut App) {
-    if let Some(control) = cx
-        .try_global::<MouseSettings>()
-        .and_then(|s| s.control.clone())
-    {
-        match control.toggle_pause() {
-            Ok(paused) => gesture_views::show_pause_notice(paused, cx),
-            Err(error) => platform::startup_error(error.to_string(), cx).detach(),
-        }
+) {
+    if !platform::visible(window) {
+        let hidden_at = WindowHost::launcher_hidden_at(window, cx);
+        let _ = view.update(cx, |view, cx| {
+            view.prepare_open(hidden_at, window, cx);
+            if auto_attach
+                && host_settings(cx).module_enabled(crate::settings::ModuleId::Clipboard)
+                && let Some(recent) = cx.global::<RecentClipboardSlot>().0.as_ref()
+                && recent.at.elapsed()
+                    < std::time::Duration::from_secs(view.auto_attach_seconds(cx))
+            {
+                view.use_clipboard_entry(recent.entry.clone(), false, window, cx);
+            }
+        });
     }
-}
-
-fn apply_gesture_pause_hotkey(
-    spec: crate::settings::HotkeySpec,
-    cx: &mut App,
-) -> clipboard::Result<()> {
-    let mut settings = host_settings(cx);
-    if settings.hotkeys.gesture_pause == spec {
-        return Ok(());
-    }
-    let binding = settings
-        .module_enabled(crate::settings::ModuleId::Gestures)
-        .then(|| gesture_pause_binding(spec, cx))
-        .transpose()?;
-    settings.hotkeys.gesture_pause = spec;
-    settings.save(&clipboard::data_directory()?)?;
-    cx.set_global(HostState(settings));
-    cx.global_mut::<AuxHotkeys>().gesture_pause = binding;
-    Ok(())
-}
-
-fn consume_recent_clipboard(window: &mut Window, view: &Entity<ui::Launcher>, cx: &mut App) {
-    if !cx.has_global::<RecentClipboardSlot>() {
-        return;
-    }
-    let recent = cx.global_mut::<RecentClipboardSlot>().0.take();
-    let Some(recent) = recent else {
-        return;
-    };
-    if recent.at.elapsed() > RECENT_CLIPBOARD_WINDOW {
-        return;
-    }
-    if !recent.files.is_empty() {
-        view.update(cx, |v, cx| v.attach_files(recent.files, window, cx));
-    } else if let Some(text) = recent.text
-        && !text.trim().is_empty()
-    {
-        view.update(cx, |v, cx| v.attach_text(text, window, cx));
-    }
+    WindowHost::show(window, cx);
+    let _ = view.update(cx, |view, cx| view.focus(window, cx));
 }
 
 pub(crate) fn reload_app_hotkeys(cx: &mut App) {
@@ -453,6 +457,12 @@ pub(crate) fn reload_app_hotkeys(cx: &mut App) {
         cx.global_mut::<AppHotkeys>().0.clear();
     } else {
         cx.set_global(AppHotkeys(Vec::new()));
+    }
+    if cx
+        .try_global::<HotkeyRecording>()
+        .is_some_and(|state| state.0)
+    {
+        return;
     }
     let Ok(dir) = clipboard::data_directory() else {
         return;
@@ -486,30 +496,42 @@ pub(crate) fn reload_app_hotkeys(cx: &mut App) {
     cx.global_mut::<AppHotkeys>().0 = active;
 }
 
-pub(crate) fn apply_host_settings(
-    settings: crate::settings::HostSettings,
-    queue_sync: bool,
-    cx: &mut App,
-) -> Result<(), String> {
-    use crate::settings::ModuleId;
-    let dir = clipboard::data_directory().map_err(|e| e.to_string())?;
-    settings.save(&dir).map_err(|e| e.to_string())?;
-    if queue_sync
-        && crate::sync::StoredCredentials::read(&dir)
-            .ok()
-            .flatten()
-            .is_some()
-        && let Ok(mut store) = crate::sync::SyncStore::open(&dir)
-        && let Ok(payload) = serde_json::to_string(&settings.sync_allowlist())
-    {
-        let _ = store.enqueue_record("setting", "host", "general", Some(&payload), false);
-    }
-    crate::i18n::set_language(settings.language);
-    cx.set_global(HostState(settings.clone()));
-    WindowHost::apply_appearance(&settings, cx);
-    sync_tray_visibility(settings.show_tray_icon, cx);
-    card_workspace::refresh_trigger(cx);
+#[derive(Default)]
+struct HotkeyRecording(bool);
+impl Global for HotkeyRecording {}
 
+fn release_host_hotkeys(cx: &mut App) {
+    // Drop all current bindings before re-registering so swapping two hotkeys never self-conflicts.
+    for handle in [
+        cx.try_global::<LauncherWindow>().map(|w| w.0),
+        cx.try_global::<ClipboardWindow>().map(|w| w.0),
+        cx.try_global::<NotesWindow>().map(|w| w.0),
+        cx.try_global::<WordsWindow>().map(|w| w.0),
+        cx.try_global::<ScreenshotWindow>().map(|w| w.0),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        WindowHost::rebind_hotkey(handle, None, None, cx);
+    }
+    if cx.has_global::<AuxHotkeys>() {
+        let aux = cx.global_mut::<AuxHotkeys>();
+        aux.words = None;
+        aux.screenshots = None;
+        aux.screenshot_history = None;
+        aux.desktop_cards = None;
+    }
+}
+
+fn bind_host_hotkeys(settings: &crate::settings::HostSettings, cx: &mut App) -> Vec<String> {
+    use crate::settings::ModuleId;
+    if cx
+        .try_global::<HotkeyRecording>()
+        .is_some_and(|state| state.0)
+    {
+        return Vec::new();
+    }
+    release_host_hotkeys(cx);
     let probe = cx.try_global::<WindowProbe>().is_some_and(|p| p.0);
     let launcher_spec = if probe {
         crate::settings::HotkeySpec::new(
@@ -522,29 +544,6 @@ pub(crate) fn apply_host_settings(
         settings.hotkeys.launcher
     };
     let mut warnings = Vec::new();
-    // Drop all current bindings before re-registering so swapping two hotkeys never self-conflicts.
-    for handle in [
-        cx.try_global::<LauncherWindow>().map(|w| w.0),
-        cx.try_global::<ClipboardWindow>().map(|w| w.0),
-        cx.try_global::<NotesWindow>().map(|w| w.0),
-        cx.try_global::<WordsWindow>().map(|w| w.0),
-        cx.try_global::<ScreenshotWindow>().map(|w| w.0),
-        cx.try_global::<SuperWindow>().map(|w| w.0),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        WindowHost::rebind_hotkey(handle, None, None, cx);
-    }
-    if cx.has_global::<AuxHotkeys>() {
-        let aux = cx.global_mut::<AuxHotkeys>();
-        aux.words = None;
-        aux.screenshots = None;
-        aux.screenshot_history = None;
-        aux.super_panel = None;
-        aux.desktop_cards = None;
-        aux.gesture_pause = None;
-    }
     if let Err(e) = bind_launcher_hotkey(
         launcher_spec,
         settings.module_enabled(ModuleId::Launcher),
@@ -573,6 +572,9 @@ pub(crate) fn apply_host_settings(
     ) {
         warnings.push(e);
     }
+    if let Err(error) = bind_modifier_hotkeys(launcher_spec, settings, cx) {
+        warnings.push(error);
+    }
     if let Err(e) = bind_screenshots_hotkey(
         settings.hotkeys.screenshots,
         settings.module_enabled(ModuleId::Screenshots),
@@ -580,16 +582,7 @@ pub(crate) fn apply_host_settings(
     ) {
         warnings.push(e);
     }
-    if let Err(e) = bind_super_hotkey(
-        settings.hotkeys.super_panel,
-        settings.module_enabled(ModuleId::SuperPanel),
-        cx,
-    ) {
-        warnings.push(e);
-    }
-    let gestures_enabled = settings.module_enabled(ModuleId::Gestures);
-    let super_enabled = settings.module_enabled(ModuleId::SuperPanel);
-    bind_aux_hotkeys(&settings.hotkeys, gestures_enabled, cx);
+    bind_aux_hotkeys(&settings.hotkeys, cx);
     if let Err(error) = bind_screenshot_history_hotkey(
         settings.hotkeys.screenshot_history,
         settings.module_enabled(ModuleId::Screenshots),
@@ -598,28 +591,67 @@ pub(crate) fn apply_host_settings(
         warnings.push(error);
     }
 
-    if let Some(control) = cx
-        .try_global::<MouseSettings>()
-        .and_then(|s| s.control.clone())
+    warnings
+}
+
+pub(super) fn set_hotkey_recording(recording: bool, cx: &mut App) -> Result<(), String> {
+    cx.set_global(HotkeyRecording(recording));
+    if recording {
+        release_host_hotkeys(cx);
+        if let Some((modifier, _)) = &mut cx.global_mut::<AuxHotkeys>().modifier {
+            // The native entry point stops the worker when all three keys are zero.
+            let _ = modifier.bind([0; 3], false);
+        }
+    }
+    let warnings = if recording {
+        Vec::new()
+    } else {
+        bind_host_hotkeys(&host_settings(cx), cx)
+    };
+    reload_app_hotkeys(cx);
+    if warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(warnings.join("; "))
+    }
+}
+
+pub(crate) fn apply_host_settings(
+    settings: crate::settings::HostSettings,
+    queue_sync: bool,
+    cx: &mut App,
+) -> Result<(), String> {
+    use crate::settings::ModuleId;
+    let dir = clipboard::data_directory().map_err(|e| e.to_string())?;
+    settings.save(&dir).map_err(|e| e.to_string())?;
+    if queue_sync
+        && crate::sync::StoredCredentials::read(&dir)
+            .ok()
+            .flatten()
+            .is_some()
+        && let Ok(mut store) = crate::sync::SyncStore::open(&dir)
+        && let Ok(payload) = serde_json::to_string(&settings.sync_allowlist())
     {
-        let _ = control.set_module_gates(super_enabled, gestures_enabled);
+        let _ = store.enqueue_record("setting", "host", "general", Some(&payload), false);
     }
-    if !gestures_enabled {
-        gesture_views::hide_hint(cx, false);
-    }
+    crate::i18n::set_language(settings.language);
+    cx.refresh_windows();
+    cx.set_global(HostState(settings.clone()));
+    WindowHost::apply_appearance(&settings, cx);
+    sync_tray_visibility(settings.show_tray_icon, cx);
+    card_workspace::refresh_trigger(cx);
+
+    let warnings = bind_host_hotkeys(&settings, cx);
     folder_jump_view::set_module_enabled(settings.module_enabled(ModuleId::FolderJump), cx);
 
     if !settings.module_enabled(ModuleId::Traffic)
         && let Some(traffic) = cx.try_global::<Traffic>()
     {
-        let (detail, card) = {
+        let windows = {
             let m = traffic.0.read(cx);
-            (m.detail, m.card)
+            [m.detail, m.card]
         };
-        if let Some(h) = detail {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
-        }
-        if let Some(h) = card {
+        for h in windows.into_iter().flatten() {
             let _ = h.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -632,15 +664,6 @@ pub(crate) fn apply_host_settings(
             let h = *h;
             let _ = h.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
         }
-    }
-    if !settings.module_enabled(ModuleId::PowerTimer)
-        && let Some(TimerWindow(h, view)) = cx.try_global::<TimerWindow>()
-    {
-        let (h, view) = (*h, view.clone());
-        let _ = h.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |v, cx| v.command(LauncherAction::Cancel, window, cx));
-            WindowHost::hide(window, cx, false);
-        });
     }
 
     reload_launcher_state(cx);
@@ -665,10 +688,8 @@ pub(crate) fn reload_launcher_state(cx: &mut App) {
     }
 }
 
-pub(crate) fn launcher_shortcuts(cx: &App) -> &[launcher::Shortcut] {
-    cx.try_global::<LauncherWindow>()
-        .and_then(|entry| entry.1.upgrade())
-        .map_or(&[], |view| view.read(cx).shortcuts(cx))
+pub(crate) fn launcher_catalog(cx: &App) -> Option<Entity<ui::Launcher>> {
+    cx.try_global::<LauncherWindow>()?.1.upgrade()
 }
 
 pub(crate) fn reload_launcher_plugins(cx: &mut App) {
@@ -688,15 +709,114 @@ pub(crate) fn launcher_text(text: String, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = handle.update(cx, |_, window, cx| {
             if !platform::visible(window) {
-                WindowHost::show(window, cx);
+                show_launcher(window, &view, false, cx);
             }
             let _ = view.update(cx, |view, cx| view.attach_text(text, window, cx));
         });
     });
 }
 
+pub(crate) fn clipboard_over_launcher(cx: &App) -> bool {
+    WindowHost::clipboard_over_launcher(cx)
+}
+
+pub(crate) fn dismiss_launcher_if_blurred(cx: &mut App) {
+    let Some(LauncherWindow(handle, view)) = cx.try_global::<LauncherWindow>() else {
+        return;
+    };
+    let (handle, view) = (*handle, view.clone());
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |view, cx| view.dismiss_if_blurred(window, cx));
+        });
+    });
+}
+
+pub(crate) fn use_launcher_clipboard_entry(
+    entry: crate::clipboard::Entry,
+    clipboard: &Window,
+    cx: &mut App,
+) {
+    let Some(LauncherWindow(handle, view)) = cx.try_global::<LauncherWindow>() else {
+        return;
+    };
+    let (handle, view) = (*handle, view.clone());
+    let previous = WindowHost::previous(clipboard, cx);
+    let fill_short_query = clipboard_over_launcher(cx);
+    dismiss(clipboard, cx, true);
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            if !platform::visible(window) {
+                show_launcher(window, &view, false, cx);
+                if let Some(previous) = previous.filter(|&hwnd| hwnd != platform::hwnd(window)) {
+                    WindowHost::set_previous(handle, Some(previous), cx);
+                }
+            }
+            let _ = view.update(cx, |view, cx| {
+                view.use_clipboard_entry(entry, fill_short_query, window, cx)
+            });
+        });
+    });
+}
+
+pub(crate) fn open_clipboard_from_launcher(launcher: &Window, cx: &mut App) {
+    let Some(ClipboardWindow(handle, _)) = cx.try_global::<ClipboardWindow>() else {
+        return;
+    };
+    let handle = *handle;
+    let previous = WindowHost::previous(launcher, cx);
+    WindowHost::hide(launcher, cx, true);
+    let _ = handle.update(cx, |_, clipboard, cx| {
+        WindowHost::show(clipboard, cx);
+        WindowHost::set_previous(handle, previous, cx);
+    });
+}
+
 pub(crate) fn open_note_from_launcher(id: i64, cx: &mut App) {
     open_note(id, cx);
+}
+
+pub(crate) fn save_attachment_note(
+    text: String,
+    desktop: bool,
+    cx: &mut App,
+) -> Result<(), String> {
+    let notes = cx
+        .global::<NotesWindow>()
+        .1
+        .upgrade()
+        .ok_or("The notes service is unavailable")?;
+    let commands = notes.read(cx).card_commands();
+    let (reply, receipt) = async_channel::bounded(1);
+    commands
+        .try_send(NoteCommand::CreateNote(
+            notes::Draft {
+                body: text,
+                ..Default::default()
+            },
+            reply,
+        ))
+        .map_err(|error| error.to_string())?;
+    cx.spawn(async move |cx| {
+        let result = receipt
+            .recv()
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        cx.update(|cx| {
+            let result = result.and_then(|note| {
+                if desktop {
+                    note_cards::display(note, None, None, commands, cx)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                platform::startup_error(error, cx).detach();
+            }
+        });
+    })
+    .detach();
+    Ok(())
 }
 
 pub(crate) fn run_builtin_action(
@@ -727,79 +847,21 @@ pub(crate) fn run_builtin_action(
             }
         }
         A::OpenSettings => open_settings(cx),
-        A::OpenFiles => show_file_search(String::new(), None, cx),
-        A::OpenSuperSettings => super_settings_view::open(cx),
         A::OpenLauncher => {
             let LauncherWindow(handle, view) = cx.global::<LauncherWindow>();
             let (handle, view) = (*handle, view.clone());
-            let _ = handle.update(cx, |_, window, cx| {
-                let opening = !platform::visible(window);
-                if opening {
-                    WindowHost::show(window, cx);
-                } else {
-                    platform::show(window, true);
-                }
-                if let Some(view) = view.upgrade() {
-                    if opening {
-                        consume_recent_clipboard(window, &view, cx);
-                    }
-                    view.update(cx, |view, cx| view.focus(window, cx));
-                }
-            });
+            let _ = handle.update(cx, |_, window, cx| show_launcher(window, &view, true, cx));
         }
         A::DesktopCardsOverview => desktop_cards_view::open_overview(cx),
         A::CardDesktop => card_workspace::open(cx),
         A::CaptureScreenshot => open_screenshot_history(cx),
         A::OpenTraffic => show_traffic(cx),
         A::OpenDictionary => open_dictionary(None, cx),
-        A::OpenGestures => gesture_views::open_editor(cx),
     }
 }
 
 struct ClipboardWindow(AnyWindowHandle, WeakEntity<HistoryPanel>);
 impl Global for ClipboardWindow {}
-
-struct MouseSettings {
-    settings: crate::super_settings::Settings,
-    control: Option<platform::mouse::Control>,
-}
-impl Global for MouseSettings {}
-
-pub(crate) fn super_settings(cx: &App) -> crate::super_settings::Settings {
-    cx.try_global::<MouseSettings>()
-        .map(|state| state.settings.clone())
-        .unwrap_or_default()
-}
-
-fn apply_super_settings(
-    settings: crate::super_settings::Settings,
-    cx: &mut App,
-) -> std::io::Result<()> {
-    let control = cx
-        .try_global::<MouseSettings>()
-        .and_then(|state| state.control.clone());
-    cx.set_global(MouseSettings {
-        settings: settings.clone(),
-        control: control.clone(),
-    });
-    if let Some(control) = control {
-        control.configure(settings)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn apply_gesture_settings(
-    settings: crate::gestures::GestureSettings,
-    cx: &mut App,
-) -> std::io::Result<()> {
-    if let Some(control) = cx
-        .try_global::<MouseSettings>()
-        .and_then(|state| state.control.clone())
-    {
-        control.configure_gestures(settings)?;
-    }
-    Ok(())
-}
 
 fn report_note_error(error: String, cx: &mut App) {
     if let Some(NotesWindow(_, view)) = cx.try_global::<NotesWindow>() {
@@ -832,23 +894,14 @@ struct AiWindow(AnyWindowHandle, WeakEntity<AiPanel>);
 
 impl Global for AiWindow {}
 
-pub(crate) fn open_ai(text: Option<String>, cx: &mut App) {
-    show_ai(text, false, cx);
-}
-
 pub(crate) fn open_ai_settings(cx: &mut App) {
-    show_ai(None, true, cx);
-}
-
-fn show_ai(text: Option<String>, settings: bool, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(AiWindow(handle, view)) = cx.try_global::<AiWindow>() {
             let (handle, view) = (*handle, view.clone());
             if handle
                 .update(cx, |_, window, cx| {
                     WindowHost::show(window, cx);
-                    let _ =
-                        view.update(cx, |view, cx| view.show(text.clone(), settings, window, cx));
+                    let _ = view.update(cx, |view, cx| view.reload(window, cx));
                 })
                 .is_ok()
             {
@@ -861,25 +914,29 @@ fn show_ai(text: Option<String>, settings: bool, cx: &mut App) {
             show: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(680.), px(480.)),
+                size(px(620.), px(560.)),
                 cx,
             ))),
+            window_min_size: Some(size(px(480.), px(420.))),
             window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
-            window.set_window_title("spark233 AI");
-            cx.new(|cx| {
-                let mut view = AiPanel::new(window, cx);
-                view.show(text, settings, window, cx);
-                view
-            })
+            window.set_window_title("spark233 AI Settings");
+            cx.new(|cx| AiPanel::new(window, cx))
         }) {
-            Ok((handle, view)) => cx.set_global(AiWindow(handle, view.downgrade())),
+            Ok((handle, view)) => {
+                cx.set_global(AiWindow(handle, view.downgrade()));
+            }
             Err(error) => platform::startup_error(error, cx).detach(),
         }
     });
 }
+
+type LauncherHandoff = (
+    AnyWindowHandle,
+    Option<windows_sys::Win32::Foundation::HWND>,
+);
 
 struct DictionaryWindow(AnyWindowHandle, WeakEntity<DictionaryPanel>);
 
@@ -890,6 +947,18 @@ struct TranslationWindow(AnyWindowHandle, WeakEntity<TranslationPanel>);
 impl Global for TranslationWindow {}
 
 pub(crate) fn open_translation(text: Option<String>, cx: &mut App) {
+    show_translation(text, None, cx);
+}
+
+pub(crate) fn continue_launcher_translation(text: String, launcher: &Window, cx: &mut App) {
+    show_translation(
+        Some(text),
+        Some((launcher.window_handle(), WindowHost::previous(launcher, cx))),
+        cx,
+    );
+}
+
+fn show_translation(text: Option<String>, launcher: Option<LauncherHandoff>, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(TranslationWindow(handle, view)) = cx.try_global::<TranslationWindow>() {
             let (handle, view) = (*handle, view.clone());
@@ -900,6 +969,7 @@ pub(crate) fn open_translation(text: Option<String>, cx: &mut App) {
                 })
                 .is_ok()
             {
+                WindowHost::finish_launcher_handoff(launcher, handle, cx);
                 return;
             }
         }
@@ -909,6 +979,7 @@ pub(crate) fn open_translation(text: Option<String>, cx: &mut App) {
                 size(px(760.), px(460.)),
                 cx,
             ))),
+            window_min_size: Some(size(px(560.), px(340.))),
             titlebar: None,
             kind: WindowKind::PopUp,
             show: true,
@@ -923,7 +994,10 @@ pub(crate) fn open_translation(text: Option<String>, cx: &mut App) {
                 view
             })
         }) {
-            Ok((handle, view)) => cx.set_global(TranslationWindow(handle, view.downgrade())),
+            Ok((handle, view)) => {
+                cx.set_global(TranslationWindow(handle, view.downgrade()));
+                WindowHost::finish_launcher_handoff(launcher, handle, cx);
+            }
             Err(error) => platform::startup_error(error, cx).detach(),
         }
     });
@@ -998,9 +1072,10 @@ fn show_file_search(query: String, dialog: Option<crate::file_panel::DialogTarge
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(680.), px(420.)),
+                size(px(880.), px(580.)),
                 cx,
             ))),
+            window_min_size: Some(size(px(640.), px(420.))),
             titlebar: None,
             kind: WindowKind::PopUp,
             show: false,
@@ -1024,17 +1099,9 @@ fn show_file_search(query: String, dialog: Option<crate::file_panel::DialogTarge
     });
 }
 
-struct TimerWindow(AnyWindowHandle, WeakEntity<TimerPanel>);
-
-impl Global for TimerWindow {}
-
 struct ScreenshotWindow(AnyWindowHandle, WeakEntity<ScreenshotPanel>);
 
 impl Global for ScreenshotWindow {}
-
-struct TrayTimer(Rc<RefCell<Option<Schedule>>>);
-
-impl Global for TrayTimer {}
 
 struct Traffic(Entity<TrafficMonitor>);
 
@@ -1048,7 +1115,7 @@ pub fn run(
     let restored_on_exit = Rc::new(RefCell::new(None));
     let after_exit = restored_on_exit.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::bind_keys(cx);
@@ -1081,28 +1148,14 @@ pub fn run(
             desktop_cards_view::install(cx);
             note_cards::install(cx);
             plugin_views::install(cx);
-            let launcher_spec = if window_probe {
-                crate::settings::HotkeySpec::new(
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL
-                        | windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_ALT
-                        | windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT,
-                    u32::from(b'R'),
-                )
-            } else {
-                initial_host.hotkeys.launcher
-            };
             let started = (|| {
-                let launcher = start_launcher(launcher_spec, cx)?;
+                let launcher = start_launcher(cx)?;
                 card_workspace::install(launcher.0, cx)?;
                 let clipboard = start_clipboard(window_probe, cx)?;
                 cx.set_global(ClipboardWindow(clipboard.0, clipboard.1.clone()));
-                if initial_host.module_enabled(crate::settings::ModuleId::Clipboard) {
-                    bind_clipboard_hotkey(initial_host.hotkeys.clipboard, true, cx)?;
-                }
                 let notes = start_notes(cx)?;
                 note_reminders::install(notes.0, cx)?;
                 note_capsules::install(cx)?;
-                start_timer(window_probe, cx)?;
                 start_traffic(cx);
                 if !window_probe
                     && initial_host.module_enabled(crate::settings::ModuleId::Traffic)
@@ -1119,39 +1172,13 @@ pub fn run(
                 if window_probe {
                     ensure_words_window(cx)?;
                     ensure_screenshots_window(cx)?;
-                    ensure_super_window(cx)?;
                     start_card_probe(cx)?;
                 }
-                bind_words_hotkey(
-                    initial_host.hotkeys.words,
-                    initial_host.module_enabled(crate::settings::ModuleId::Words),
-                    cx,
-                )?;
-                bind_screenshots_hotkey(
-                    initial_host.hotkeys.screenshots,
-                    initial_host.module_enabled(crate::settings::ModuleId::Screenshots),
-                    cx,
-                )?;
-                bind_super_hotkey(
-                    initial_host.hotkeys.super_panel,
-                    initial_host.module_enabled(crate::settings::ModuleId::SuperPanel),
-                    cx,
-                )?;
-                start_mouse_hook(launcher.0, cx);
+                // Windows can refuse an occupied shortcut. Keep the other modules usable
+                // and report failed registrations after startup so the user can rebind them.
+                let warnings = bind_host_hotkeys(&initial_host, cx);
                 folder_jump_view::install(launcher.0, cx)?;
-                bind_aux_hotkeys(
-                    &initial_host.hotkeys,
-                    initial_host.module_enabled(crate::settings::ModuleId::Gestures),
-                    cx,
-                );
                 if let Err(error) = plugin_views::restore_hotkeys(cx) {
-                    platform::startup_error(error, cx).detach();
-                }
-                if let Err(error) = bind_screenshot_history_hotkey(
-                    initial_host.hotkeys.screenshot_history,
-                    initial_host.module_enabled(crate::settings::ModuleId::Screenshots),
-                    cx,
-                ) {
                     platform::startup_error(error, cx).detach();
                 }
                 start_tray(
@@ -1190,10 +1217,17 @@ pub fn run(
                     launcher
                         .0
                         .update(cx, |_, window, cx| {
-                            WindowHost::show(window, cx);
-                            let _ = launcher.1.update(cx, |view, cx| view.focus(window, cx));
+                            show_launcher(window, &launcher.1, true, cx);
                         })
                         .map_err(|error| error.to_string())?;
+                }
+                if !warnings.is_empty() {
+                    let message = crate::i18n::tr("以下热键注册失败。其他功能可以正常使用，请在设置的热键页面修改冲突的组合键。", "The following hotkeys could not be registered. Other features remain available. Change conflicting shortcuts in Settings > Hotkeys & Modules.");
+                    platform::startup_error(
+                        format!("{message}\n\n{}", warnings.join("\n")),
+                        cx,
+                    )
+                    .detach();
                 }
                 Ok::<_, String>(())
             })();
@@ -1374,10 +1408,7 @@ fn request_quit_after_plugins(
     .detach();
 }
 
-fn start_launcher(
-    spec: crate::settings::HotkeySpec,
-    cx: &mut App,
-) -> Result<(AnyWindowHandle, WeakEntity<ui::Launcher>), String> {
+fn start_launcher(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<ui::Launcher>), String> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -1404,6 +1435,32 @@ fn start_launcher(
     });
     let tray_view = view.downgrade();
     cx.set_global(LauncherWindow(window, tray_view.clone()));
+    let moves = window
+        .update(cx, |_, window, cx| {
+            let size = view.read(cx).placement_size(window, cx);
+            WindowHost::track_launcher(window, size, cx)
+        })
+        .map_err(|error| error.to_string())?;
+    if let Ok(events) = moves {
+        let watch = cx.spawn(async move |cx| {
+            while let Ok(event) = events.recv().await {
+                if window
+                    .update(cx, |_, window, cx| {
+                        if let Err(error) = WindowHost::update_launcher_position(window, event, cx)
+                        {
+                            eprintln!("Could not update launcher position: {error}");
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        WindowHost::hold(window, watch, cx);
+    } else if let Err(error) = moves {
+        eprintln!("Could not initialize launcher positioning: {error}");
+    }
     let load = cx.spawn({
         let view = view.downgrade();
         async move |cx| {
@@ -1414,10 +1471,12 @@ fn start_launcher(
             });
         }
     });
-    WindowHost::own(window, None, vec![load], cx);
-    let enabled = host_settings(cx).module_enabled(crate::settings::ModuleId::Launcher);
-    bind_launcher_hotkey(spec, enabled, cx)?;
+    WindowHost::hold(window, load, cx);
     Ok((window, tray_view))
+}
+
+pub(crate) fn fit_launcher(window: &Window, size: (f32, f32), cx: &mut App) -> std::io::Result<()> {
+    WindowHost::fit_launcher(window, size, cx)
 }
 
 fn start_tray(
@@ -1427,8 +1486,6 @@ fn start_tray(
     show: bool,
     cx: &mut App,
 ) -> Result<(), String> {
-    let label = Rc::new(RefCell::new(None));
-    cx.set_global(TrayTimer(label));
     cx.set_global(TrayState {
         owner: launcher,
         clipboard,
@@ -1465,7 +1522,7 @@ fn sync_tray_visibility(show: bool, cx: &mut App) {
     }
 }
 
-pub(crate) fn notify_from_plugin(title: &str, text: &str, cx: &mut App) -> Result<(), String> {
+pub(crate) fn notify_tray(title: &str, text: &str, cx: &mut App) -> Result<(), String> {
     let owner = cx
         .try_global::<TrayState>()
         .filter(|state| state.installed)
@@ -1481,15 +1538,11 @@ pub(crate) fn notify_from_plugin(title: &str, text: &str, cx: &mut App) -> Resul
 
 fn install_tray_icon(cx: &mut App) -> Result<(), String> {
     use platform::tray::Command as Tray;
-    let label = cx.global::<TrayTimer>().0.clone();
-    let (launcher, clipboard, notes) = {
-        let st = cx.global::<TrayState>();
-        (st.owner, st.clipboard.clone(), st.notes.clone())
-    };
+    let launcher = cx.global::<TrayState>().owner;
     let events =
         launcher
             .update(cx, |_, window, _| {
-                platform::tray::install(window, label, || {
+                platform::tray::install(window, || {
                     match clipboard::data_directory()
                         .map_err(Into::into)
                         .and_then(|dir| crate::plugins::list(&dir))
@@ -1525,76 +1578,59 @@ fn install_tray_icon(cx: &mut App) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     let listener = cx.spawn(async move |cx| {
         while let Ok(command) = events.recv().await {
-            cx.update(|cx| match command {
-                Tray::Launcher => {
-                    run_builtin_action(launcher::commands::PaneBuiltinAction::OpenLauncher, cx)
-                }
-                Tray::Clipboard | Tray::Notes => {
-                    let handle = if matches!(command, Tray::Clipboard) {
-                        clipboard.0
-                    } else {
-                        notes.0
-                    };
-                    let _ = handle.update(cx, |_, window, cx| {
-                        if !platform::visible(window) {
-                            WindowHost::show(window, cx);
-                        } else if matches!(command, Tray::Notes) {
-                            platform::show(window, true);
-                        }
-                    });
-                }
-                Tray::Words => {
-                    if let Ok((handle, view)) = ensure_words_window(cx) {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                view.load(WordsSource::Clipboard, window, cx)
-                            });
-                        });
-                    }
-                }
-                Tray::Timer | Tray::CancelTimer => {
-                    let TimerWindow(handle, view) = cx.global::<TimerWindow>();
-                    let (handle, view) = (*handle, view.clone());
-                    let action = if matches!(command, Tray::Timer) {
-                        LauncherAction::Open
-                    } else {
-                        LauncherAction::Cancel
-                    };
-                    let _ = handle.update(cx, |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| view.command(action, window, cx));
-                    });
-                }
-                Tray::Traffic => show_traffic(cx),
-                Tray::Screenshots => open_screenshot_history(cx),
-                Tray::FolderJump => folder_jump_view::show_settings(cx),
-                Tray::Dictionary => open_dictionary(None, cx),
-                Tray::Ai => open_ai(None, cx),
-                Tray::Translate => open_translation(None, cx),
-                Tray::NoteCapsules => note_capsules::toggle_bar(cx),
-                Tray::DesktopCards => desktop_cards_view::open_overview(cx),
-                Tray::CardDesktop => card_workspace::open(cx),
-                Tray::ToggleDesktopCards => desktop_cards_view::toggle_cards(cx),
-                Tray::Gestures => gesture_views::open_editor(cx),
-                Tray::SuperSettings => super_settings_view::open(cx),
-                Tray::Settings => open_settings(cx),
-                Tray::PluginPanel { plugin_id, panel } => {
-                    plugin_views::open_by_id(
-                        &plugin_id,
-                        crate::plugins::ViewKind::Panel,
-                        &panel,
-                        cx,
-                    );
-                }
-                Tray::Quit => {
-                    request_quit(clipboard.clone(), notes.clone(), cx);
-                }
-            });
+            cx.update(|cx| dispatch_tray_command(command, cx));
         }
     });
     let st = cx.global_mut::<TrayState>();
     st.installed = true;
     st.listener = Some(listener);
     Ok(())
+}
+
+pub(super) fn dispatch_tray_command(command: platform::tray::Command, cx: &mut App) {
+    use platform::tray::Command as Tray;
+    let (clipboard, notes) = {
+        let st = cx.global::<TrayState>();
+        (st.clipboard.clone(), st.notes.clone())
+    };
+    match command {
+        Tray::OpenMenu(x, y) => tray_menu::show(x, y, cx),
+        Tray::Launcher => {
+            run_builtin_action(launcher::commands::PaneBuiltinAction::OpenLauncher, cx)
+        }
+        Tray::Clipboard | Tray::Notes => {
+            let handle = if matches!(command, Tray::Clipboard) {
+                clipboard.0
+            } else {
+                notes.0
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                if !platform::visible(window) {
+                    WindowHost::show(window, cx);
+                } else if matches!(command, Tray::Notes) {
+                    platform::show(window, true);
+                }
+            });
+        }
+        Tray::Words => {
+            if let Ok((handle, view)) = ensure_words_window(cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ =
+                        view.update(cx, |view, cx| view.load(WordsSource::Clipboard, window, cx));
+                });
+            }
+        }
+        Tray::Traffic => show_traffic(cx),
+        Tray::Screenshots => open_screenshot_history(cx),
+        Tray::Translate => open_translation(None, cx),
+        Tray::Settings => open_settings(cx),
+        Tray::PluginPanel { plugin_id, panel } => {
+            plugin_views::open_by_id(&plugin_id, crate::plugins::ViewKind::Panel, &panel, cx);
+        }
+        Tray::Quit => {
+            request_quit(clipboard, notes, cx);
+        }
+    }
 }
 
 pub(crate) fn show_screenshot_window(window: &mut Window, cx: &mut App) {
@@ -1661,12 +1697,31 @@ fn ensure_screenshots_window(
     if let Some(ScreenshotWindow(handle, view)) = cx.try_global::<ScreenshotWindow>() {
         return Ok((*handle, view.clone()));
     }
+    let display = platform::host::cursor_monitor()
+        .and_then(|monitor| {
+            cx.displays()
+                .into_iter()
+                .find(|display| display.id() == monitor.display)
+        })
+        .or_else(|| cx.primary_display());
+    let preferred = size(px(620.), px(430.));
+    let bounds = display.as_ref().map_or_else(
+        || Bounds::centered(None, preferred, cx),
+        |display| {
+            let work = display.visible_bounds();
+            Bounds::new(
+                point(
+                    work.left() + (work.size.width - preferred.width) / 2.,
+                    work.top() + (work.size.height - preferred.height) / 4.,
+                ),
+                preferred,
+            )
+        },
+    );
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(630.), px(420.)),
-            cx,
-        ))),
+        display_id: display.map(|display| display.id()),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(480.), px(320.))),
         titlebar: None,
         kind: WindowKind::PopUp,
         show: false,
@@ -1680,177 +1735,6 @@ fn ensure_screenshots_window(
     let weak = view.downgrade();
     cx.set_global(ScreenshotWindow(handle, weak.clone()));
     Ok((handle, weak))
-}
-
-pub(crate) fn show_super(window: &mut Window, cx: &mut App) {
-    WindowHost::show(window, cx);
-}
-
-pub(crate) fn launcher_files(paths: Vec<std::path::PathBuf>, cx: &mut App) {
-    let LauncherWindow(handle, view) = cx.global::<LauncherWindow>();
-    let (handle, view) = (*handle, view.clone());
-    cx.defer(move |cx| {
-        let _ = handle.update(cx, |_, window, cx| {
-            if !platform::visible(window) {
-                WindowHost::show(window, cx);
-            }
-            let _ = view.update(cx, |view, cx| view.attach_files(paths, window, cx));
-        });
-    });
-}
-
-fn ensure_super_window(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<SuperPanel>), String> {
-    if let Some(SuperWindow(handle, view)) = cx.try_global::<SuperWindow>() {
-        return Ok((*handle, view.clone()));
-    }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(360.), px(140.)),
-            cx,
-        ))),
-        titlebar: None,
-        kind: WindowKind::PopUp,
-        show: false,
-        window_background: WindowBackgroundAppearance::Opaque,
-        ..Default::default()
-    };
-    let (handle, view) = WindowHost::open(options, Mode::Passive, cx, |window, cx| {
-        window.set_window_title("spark233 Super Panel");
-        cx.new(SuperPanel::new)
-    })?;
-    handle
-        .update(cx, |_, window, _| platform::keep_mouse_passive(window))
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    let weak = view.downgrade();
-    cx.set_global(SuperWindow(handle, weak.clone()));
-    Ok((handle, weak))
-}
-
-fn start_mouse_hook(owner: AnyWindowHandle, cx: &mut App) {
-    #[derive(Default)]
-    struct Lifetime {
-        hook: Option<platform::mouse::MouseHook>,
-        exiting: bool,
-    }
-    // Stop and join the native worker before the DLL's process-detach handlers run.
-    let lifetime = std::sync::Arc::new(std::sync::Mutex::new(Lifetime::default()));
-    let quitting = lifetime.clone();
-    cx.on_app_quit(move |_| {
-        let mut state = quitting.lock().unwrap();
-        state.exiting = true;
-        drop(state.hook.take());
-        std::future::ready(())
-    })
-    .detach();
-    let starting = lifetime.clone();
-    let mouse = cx.background_spawn(async move {
-        let mut state = starting.lock().unwrap();
-        if state.exiting {
-            return Ok(None);
-        }
-        let (hook, events) = platform::mouse::MouseHook::start()?;
-        let control = hook.control.clone();
-        state.hook = Some(hook);
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((control, events)))
-    });
-    let side = cx.spawn(async move |cx| {
-        let (control, events) = match mouse.await {
-            Ok(Some(worker)) => worker,
-            Ok(None) => return,
-            Err(error) => {
-                let message = error.to_string();
-                cx.update(|cx| {
-                    if let Some(SuperWindow(_, view)) = cx.try_global::<SuperWindow>() {
-                        let view = view.clone();
-                        let _ = view.update(cx, |view, cx| view.mouse_error(message, cx));
-                    }
-                });
-                return;
-            }
-        };
-        cx.update(|cx| {
-            let settings = if let Some(state) = cx.try_global::<MouseSettings>() {
-                state.settings.clone()
-            } else {
-                control.settings()
-            };
-            cx.set_global(MouseSettings {
-                settings: settings.clone(),
-                control: Some(control.clone()),
-            });
-            let host = host_settings(cx);
-            let _ = control.set_module_gates(
-                host.module_enabled(crate::settings::ModuleId::SuperPanel),
-                host.module_enabled(crate::settings::ModuleId::Gestures),
-            );
-            if let Err(error) = control.configure(settings)
-                && let Some(SuperWindow(_, view)) = cx.try_global::<SuperWindow>()
-            {
-                let view = view.clone();
-                let _ = view.update(cx, |view, cx| view.mouse_error(error.to_string(), cx));
-            }
-        });
-        while let Ok(event) = events.recv().await {
-            cx.update(|cx| match event {
-                Ok(platform::mouse::Event::SuperPanel { x, y, source }) => {
-                    if source.matches_foreground()
-                        && host_settings(cx).module_enabled(crate::settings::ModuleId::SuperPanel)
-                        && let Ok((handle, view)) = ensure_super_window(cx)
-                    {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                if platform::visible(window) {
-                                    view.close(window, cx);
-                                } else if let Err(error) = platform::place_near_mouse(window, x, y)
-                                {
-                                    view.mouse_error(error.to_string(), cx);
-                                } else {
-                                    view.show_selection(source, window, cx);
-                                }
-                            });
-                        });
-                    }
-                }
-                Ok(platform::mouse::Event::GesturePoint { x, y, color }) => {
-                    gesture_views::push_point(x, y, color, cx)
-                }
-                Ok(platform::mouse::Event::GestureHint {
-                    arrows,
-                    action,
-                    x,
-                    y,
-                }) => gesture_views::show_hint(arrows, action, x, y, cx),
-                Ok(platform::mouse::Event::GestureEnd) => gesture_views::hide_hint(cx, true),
-                Ok(platform::mouse::Event::GestureReleased { fade_trail }) => {
-                    gesture_views::finish_hint(fade_trail, cx)
-                }
-                Ok(platform::mouse::Event::GesturePauseRequested) => toggle_gesture_pause(cx),
-                Ok(platform::mouse::Event::GestureActionFailed(message)) => {
-                    gesture_views::show_notice(message, cx);
-                }
-                Err(error) => {
-                    if let Some(SuperWindow(_, view)) = cx.try_global::<SuperWindow>() {
-                        let view = view.clone();
-                        let _ = view.update(cx, |view, cx| view.mouse_error(error.to_string(), cx));
-                    }
-                }
-            });
-        }
-        drop(lifetime.lock().unwrap().hook.take());
-        cx.update(|cx| {
-            gesture_views::hide_hint(cx, true);
-            cx.global_mut::<MouseSettings>().control = None;
-        });
-    });
-    WindowHost::hold(owner, side, cx);
-}
-
-pub(crate) fn set_tray_timer(schedule: Option<Schedule>, cx: &App) {
-    if let Some(tray) = cx.try_global::<TrayTimer>() {
-        *tray.0.borrow_mut() = schedule;
-    }
 }
 
 fn start_traffic(cx: &mut App) {
@@ -1880,7 +1764,7 @@ fn start_traffic(cx: &mut App) {
 pub(crate) fn show_traffic(cx: &mut App) {
     let monitor = cx.global::<Traffic>().0.clone();
     if let Some(handle) = monitor.read(cx).detail {
-        let _ = handle.update(cx, |_, window, _| platform::show(window, true));
+        let _ = handle.update(cx, |_, window, cx| WindowHost::show(window, cx));
         return;
     }
     if let Err(error) = open_traffic(monitor, false, cx) {
@@ -1916,15 +1800,30 @@ fn open_traffic(monitor: Entity<TrafficMonitor>, card: bool, cx: &mut App) -> Re
     } else {
         None
     };
+    let detail_bounds = if card {
+        None
+    } else {
+        monitor.read(cx).detail_bounds
+    };
+    let display = (!card)
+        .then(platform::host::cursor_monitor)
+        .flatten()
+        .map(|monitor| monitor.display);
+    let detail_bounds =
+        detail_bounds.filter(|(id, _)| cx.displays().iter().any(|display| display.id() == *id));
+    let display = detail_bounds.map(|(id, _)| id).or(display);
     let mut bounds = Bounds::centered(
-        None,
+        display,
         if card {
-            size(px(305.), px(146.))
+            size(px(248.), px(44.))
         } else {
-            size(px(550.), px(324.))
+            size(px(780.), px(540.))
         },
         cx,
     );
+    if let Some((_, saved)) = detail_bounds {
+        bounds = saved;
+    }
     if card && let Some(display) = cx.primary_display() {
         let work = display.visible_bounds();
         bounds.origin = point(
@@ -1933,9 +1832,15 @@ fn open_traffic(monitor: Entity<TrafficMonitor>, card: bool, cx: &mut App) -> Re
         );
     }
     let options = WindowOptions {
+        display_id: display,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: (!card).then_some(size(px(640.), px(380.))),
         titlebar: None,
-        kind: WindowKind::PopUp,
+        kind: if card {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
         show: !card,
         is_resizable: !card,
         window_background: WindowBackgroundAppearance::Blurred,
@@ -1948,8 +1853,31 @@ fn open_traffic(monitor: Entity<TrafficMonitor>, card: bool, cx: &mut App) -> Re
         } else {
             "spark233 Traffic"
         });
-        cx.new(|cx| TrafficPanel::new(monitor.clone(), card, cx))
+        cx.new(|cx| {
+            let panel = TrafficPanel::new(monitor.clone(), card, window, cx);
+            if !card {
+                panel.focus(window, cx);
+            }
+            panel
+        })
     })?;
+    if !card {
+        let monitor = monitor.clone();
+        let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |_, cx| {
+                cx.observe_window_bounds(window, move |_, window, cx| {
+                    if let WindowBounds::Windowed(bounds) = window.window_bounds()
+                        && let Some(display) = window.display(cx)
+                    {
+                        monitor.update(cx, |monitor, _| {
+                            monitor.detail_bounds = Some((display.id(), bounds));
+                        });
+                    }
+                })
+                .detach();
+            });
+        });
+    }
     if card {
         let placed = handle.update(cx, |_, window, cx| {
             if let Some(bounds) = saved {
@@ -2054,103 +1982,11 @@ fn ensure_words_window(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<Word
     };
     let (handle, view) = WindowHost::open(options, Mode::Activate, cx, |window, cx| {
         window.set_window_title("spark233 Words");
-        cx.new(|_| WordsPanel::new())
+        cx.new(WordsPanel::new)
     })?;
     let weak = view.downgrade();
     cx.set_global(WordsWindow(handle, weak.clone()));
     Ok((handle, weak))
-}
-
-pub(crate) fn run_timer_action(action: LauncherAction, window: &Window, cx: &mut App) {
-    WindowHost::hide(window, cx, true);
-    let TimerWindow(handle, view) = cx.global::<TimerWindow>();
-    let (handle, view) = (*handle, view.clone());
-    cx.defer(move |cx| {
-        let _ = handle.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |view, cx| view.command(action, window, cx));
-        });
-    });
-}
-
-pub(crate) fn show_timer_window(window: &mut Window, cx: &mut App) {
-    if !platform::visible(window) {
-        WindowHost::show(window, cx);
-    }
-}
-
-fn start_timer(probe: bool, cx: &mut App) -> Result<(), String> {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(410.), px(212.)),
-            cx,
-        ))),
-        titlebar: None,
-        kind: WindowKind::PopUp,
-        show: false,
-        window_background: WindowBackgroundAppearance::Blurred,
-        ..Default::default()
-    };
-    let (handle, view) = WindowHost::open(options, Mode::Activate, cx, |window, cx| {
-        window.set_window_title("spark233 Power Timer");
-        cx.new(|cx| TimerPanel::new(window, probe, cx))
-    })?;
-    cx.set_global(TimerWindow(handle, view.downgrade()));
-    let events = handle
-        .update(cx, |_, window, _| platform::power::listen(window))
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    let watch = cx.spawn(async move |cx| {
-        while events.recv().await.is_ok() {
-            if handle
-                .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.clock_changed(window, cx));
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    WindowHost::own(handle, None, vec![watch], cx);
-    Ok(())
-}
-
-pub(crate) fn open_power_reminder(
-    schedule: Schedule,
-    window: AnyWindowHandle,
-    timer: WeakEntity<TimerPanel>,
-    cx: &mut App,
-) -> Result<AnyWindowHandle, String> {
-    let mut bounds = Bounds::centered(None, size(px(305.), px(110.)), cx);
-    if let Some(display) = cx.primary_display() {
-        let work = display.visible_bounds();
-        bounds.origin = point(
-            work.origin.x + work.size.width - bounds.size.width - px(16.),
-            work.origin.y + work.size.height - bounds.size.height - px(16.),
-        );
-    }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: None,
-        kind: WindowKind::PopUp,
-        is_resizable: false,
-        show: false,
-        window_background: WindowBackgroundAppearance::Blurred,
-        ..Default::default()
-    };
-    let (handle, _) = WindowHost::open(options, Mode::Passive, cx, |popup, cx| {
-        popup.set_window_title("spark233 Power Reminder");
-        cx.new(|_| PowerReminder {
-            schedule,
-            window,
-            timer,
-        })
-    })?;
-    handle
-        .update(cx, |_, window, cx| WindowHost::show(window, cx))
-        .map_err(|error| error.to_string())?;
-    Ok(handle)
 }
 
 pub(crate) fn begin_clipboard_paste(
@@ -2159,6 +1995,33 @@ pub(crate) fn begin_clipboard_paste(
     cx: &mut App,
 ) -> std::io::Result<platform::PasteTarget> {
     WindowHost::begin_paste(window, content, cx)
+}
+
+pub(crate) fn clipboard_has_paste_focus(window: &Window, cx: &mut App) -> bool {
+    platform::has_foreground(window)
+        || (WindowHost::panel_keys(window, cx).is_some_and(|keys| keys.owns_route())
+            && clipboard_target_is_foreground(window, cx))
+}
+
+pub(crate) fn clipboard_target_is_foreground(window: &Window, cx: &App) -> bool {
+    WindowHost::previous(window, cx) == Some(platform::foreground())
+}
+
+pub(crate) fn engage_clipboard(window: &mut Window, cx: &mut App, replay: bool) {
+    if !WindowHost::panel_keys(window, cx).is_some_and(|keys| keys.owns_route()) {
+        return;
+    }
+    let activated = platform::engage_popup(window);
+    if let Some(keys) = WindowHost::panel_keys(window, cx) {
+        if replay && activated {
+            keys.replay();
+        } else {
+            keys.end();
+        }
+    }
+    if !activated {
+        window.activate_window();
+    }
 }
 
 pub(crate) fn close_probe(window: &mut Window, cx: &mut App) {
@@ -2221,7 +2084,7 @@ fn start_clipboard(
         } else {
             "spark233 Clipboard"
         });
-        cx.new(|cx| {
+        let panel = cx.new(|cx| {
             HistoryPanel::new(
                 window,
                 commands.clone(),
@@ -2229,8 +2092,61 @@ fn start_clipboard(
                 probe,
                 cx,
             )
-        })
+        });
+        if !probe {
+            let view = panel.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                if platform::visible(window) {
+                    toggle_clipboard_hotkey(window, &view, cx);
+                }
+                false
+            });
+        }
+        panel
     })?;
+    let panel_key_task = if probe {
+        None
+    } else {
+        match window.update(cx, |_, window, cx| {
+            WindowHost::listen_panel_keys(window, cx)
+        }) {
+            Ok(Ok(presses)) => {
+                let view = view.downgrade();
+                Some(cx.spawn(async move |cx| {
+                    while let Ok(press) = presses.recv().await {
+                        if window
+                            .update(cx, |_, window, cx| {
+                                if !platform::visible(window) {
+                                    return;
+                                }
+                                let Some((action, number)) = WindowHost::panel_keys(window, cx)
+                                    .and_then(|keys| keys.code(press))
+                                else {
+                                    return;
+                                };
+                                if clipboard_target_is_foreground(window, cx) {
+                                    let _ = view.update(cx, |view, cx| {
+                                        view.handle_routed_key(action, number, window, cx);
+                                    });
+                                } else if action == 8 {
+                                    let _ = view.update(cx, |view, cx| view.flush_draft(cx));
+                                    WindowHost::hide(window, cx, false);
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }))
+            }
+            Ok(Err(error)) => {
+                eprintln!("Could not initialize clipboard keyboard routing: {error}");
+                None
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     let clipboard_events = window
         .update(cx, |_, window, _| platform::clipboard::listen(window))
         .map_err(|error| error.to_string())?
@@ -2240,7 +2156,11 @@ fn start_clipboard(
         while let Ok(event) = clipboard_events.recv().await {
             match event {
                 platform::clipboard::Event::Changed(sequence) => {
-                    if commands.send(Command::Capture(sequence)).await.is_err() {
+                    if commands
+                        .send(Command::Capture(sequence, std::time::Instant::now()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -2276,6 +2196,21 @@ fn start_clipboard(
             })
             .await;
         let _ = window.update(cx, |_, window, cx| {
+            if let Ok(entries) = &initial.0
+                && let Some(entry) = entries
+                    .iter()
+                    .filter(|entry| !entry.archived)
+                    .max_by_key(|entry| entry.copied_at)
+                && let Some(stamp) = entry.copied_at
+                && let Ok(age) = u64::try_from(chrono::Utc::now().timestamp() - stamp)
+                && let Some(at) =
+                    std::time::Instant::now().checked_sub(std::time::Duration::from_secs(age))
+            {
+                cx.global_mut::<RecentClipboardSlot>().0 = Some(RecentClipboard {
+                    entry: entry.clone(),
+                    at,
+                });
+            }
             view.update(cx, |view, cx| {
                 view.update_exclusions(initial.1, cx);
                 view.update_entries(initial.0, window, cx);
@@ -2370,7 +2305,7 @@ fn start_clipboard(
             let editing_details = matches!(&command, Command::SetDetails(..));
             let saving_copy = matches!(&command, Command::SaveCopy(..));
             let merging = matches!(&command, Command::Merge(..));
-            if matches!(&command, Command::Capture(_)) {
+            if matches!(&command, Command::Capture(..)) {
                 let enabled = cx.update(|cx| {
                     host_settings(cx).module_enabled(crate::settings::ModuleId::Clipboard)
                 });
@@ -2381,30 +2316,24 @@ fn start_clipboard(
             let result = cx
                 .background_spawn(async move {
                     let mut preferred = None;
-                    let mut recent_capture: Option<(Option<String>, Vec<std::path::PathBuf>)> =
-                        None;
+                    let mut recent_capture = None;
                     match command {
-                        Command::Capture(sequence) => {
+                        Command::Capture(sequence, at) => {
                             if let Some((content, program)) =
                                 platform::clipboard::read(sequence, &history.exclusions()?)?
                             {
-                                history.record(
-                                    &content,
-                                    program.as_deref(),
-                                    clipboard::RecordMode::History,
-                                )?;
+                                recent_capture = history
+                                    .record(
+                                        &content,
+                                        program.as_deref(),
+                                        clipboard::RecordMode::History,
+                                    )?
+                                    .map(|id| (id, at));
                                 let (sync_kind, sync_text, sync_image_hash) = match &content {
                                     clipboard::Content::Text { plain, .. } => {
-                                        recent_capture = Some((Some(plain.clone()), Vec::new()));
                                         ("text", Some(plain.clone()), None)
                                     }
                                     clipboard::Content::Files { display, .. } => {
-                                        let files: Vec<std::path::PathBuf> = display
-                                            .lines()
-                                            .filter(|s| !s.is_empty())
-                                            .map(std::path::PathBuf::from)
-                                            .collect();
-                                        recent_capture = Some((None, files));
                                         ("files", Some(display.clone()), None)
                                     }
                                     clipboard::Content::Image(png) => {
@@ -2488,15 +2417,12 @@ fn start_clipboard(
                 Ok(Some((entries, preferred, recent))) => (Ok(entries), preferred, recent),
                 Err(error) => (Err(error), None, None),
             };
-            if let Some((text, files)) = recent_capture {
+            if let Some((id, at)) = recent_capture
+                && let Ok(entries) = &result
+                && let Some(entry) = entries.iter().find(|entry| entry.id == id).cloned()
+            {
                 cx.update(|cx| {
-                    if cx.has_global::<RecentClipboardSlot>() {
-                        cx.global_mut::<RecentClipboardSlot>().0 = Some(RecentClipboard {
-                            text,
-                            files,
-                            at: std::time::Instant::now(),
-                        });
-                    }
+                    cx.global_mut::<RecentClipboardSlot>().0 = Some(RecentClipboard { entry, at });
                 });
             }
             if window
@@ -2521,6 +2447,7 @@ fn start_clipboard(
         }
     });
     let mut tasks = vec![capture, storage];
+    tasks.extend(panel_key_task);
     tasks.extend(replacement);
     WindowHost::own(window, None, tasks, cx);
     Ok((window, quit_view))
@@ -2536,15 +2463,7 @@ fn watch_clipboard_hotkey(
         while presses.recv().await.is_ok() {
             if window
                 .update(cx, |_, window, cx| {
-                    if platform::visible(window) {
-                        let _ = view.update(cx, |view, cx| {
-                            view.cancel_paste(cx);
-                            view.flush_draft(cx);
-                        });
-                        WindowHost::hide(window, cx, true);
-                    } else {
-                        WindowHost::show(window, cx);
-                    }
+                    toggle_clipboard_hotkey(window, &view, cx)
                 })
                 .is_err()
             {
@@ -2552,6 +2471,18 @@ fn watch_clipboard_hotkey(
             }
         }
     })
+}
+
+fn toggle_clipboard_hotkey(window: &mut Window, view: &WeakEntity<HistoryPanel>, cx: &mut App) {
+    if platform::visible(window) {
+        let _ = view.update(cx, |view, cx| {
+            view.cancel_paste(cx);
+            view.flush_draft(cx);
+        });
+        WindowHost::hide(window, cx, true);
+    } else {
+        WindowHost::show(window, cx);
+    }
 }
 
 fn start_win_v(
@@ -2647,9 +2578,10 @@ fn start_notes(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(680.), px(440.)),
+            size(px(840.), px(580.)),
             cx,
         ))),
+        window_min_size: Some(size(px(600.), px(360.))),
         titlebar: None,
         kind: WindowKind::PopUp,
         show: false,
@@ -2773,9 +2705,8 @@ fn start_notes(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>)
                                 notes::set_card(&db, *id, *bounds)?;
                                 Ok(NoteResponse::LayoutSaved)
                             }
-                            NoteCommand::CreateWorkspaceNote(_) => {
-                                let id =
-                                    notes::save(&mut db, None, &notes::Draft::default(), false)?;
+                            NoteCommand::CreateNote(draft, _) => {
+                                let id = notes::save(&mut db, None, draft, false)?;
                                 enqueue_note_sync(&directory, &db, id, false);
                                 Ok(NoteResponse::Saved(id, notes::list(&db, false)?))
                             }
@@ -2852,11 +2783,5 @@ fn start_notes(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>)
         }
     });
     WindowHost::own(window, None, vec![storage], cx);
-    let cfg = host_settings(cx);
-    bind_notes_hotkey(
-        cfg.hotkeys.notes,
-        cfg.module_enabled(crate::settings::ModuleId::Notes),
-        cx,
-    )?;
     Ok((window, quit_view))
 }

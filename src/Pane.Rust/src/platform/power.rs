@@ -1,4 +1,3 @@
-use crate::power_timer::PowerAction;
 use gpui_kit::Window;
 use std::{
     io,
@@ -13,8 +12,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Power::{IsPwrHibernateAllowed, SetSuspendState};
 use windows_sys::Win32::System::Shutdown::{
-    EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
-    SHTDN_REASON_MAJOR_APPLICATION,
+    EWX_LOGOFF, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -54,16 +52,6 @@ pub fn listen(window: &Window) -> io::Result<async_channel::Receiver<()>> {
         }
     }
     Ok(receiver)
-}
-
-pub fn execute(action: PowerAction) -> io::Result<()> {
-    match action {
-        PowerAction::Shutdown => with_shutdown_privilege(|| end_session(EWX_POWEROFF)),
-        PowerAction::Restart => with_shutdown_privilege(|| end_session(EWX_REBOOT)),
-        PowerAction::Sleep => {
-            with_shutdown_privilege(|| unsafe { SetSuspendState(false, false, false) })
-        }
-    }
 }
 
 pub fn sign_out() -> io::Result<()> {

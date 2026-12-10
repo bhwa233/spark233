@@ -167,7 +167,8 @@ pub(crate) fn display(
         cx.new(|cx| {
             let body = shared.unwrap_or_else(|| {
                 cx.new(|cx| {
-                    let mut editor = TextareaState::new(window, cx).placeholder("Note");
+                    let mut editor =
+                        TextareaState::new(window, cx).placeholder(crate::i18n::tr("便签", "Note"));
                     editor.set_value(note.draft.body.clone(), window, cx);
                     editor
                 })
@@ -183,7 +184,7 @@ pub(crate) fn display(
                 draft_id: (id < 0).then(|| Arc::new(AtomicI64::new(0))),
                 bounds: None,
                 title: if id < 0 {
-                    "New note".into()
+                    crate::i18n::tr("新建便签", "New note").into()
                 } else {
                     note.draft.title
                 },
@@ -424,7 +425,7 @@ impl Card {
         }
         if let Some(bounds) = bounds {
             let title = if self.title.is_empty() {
-                format!("Note #{}", self.id)
+                crate::i18n::tr_format!("便签 #{}", "Note #{}", self.id)
             } else {
                 self.title.clone()
             };
@@ -515,14 +516,14 @@ impl Render for Card {
                             })
                             .ghost()
                             .tooltip(if editing {
-                                "Finish editing"
+                                crate::i18n::tr("完成编辑", "Finish editing")
                             } else {
-                                "Edit note"
+                                crate::i18n::tr("编辑便签", "Edit note")
                             })
                             .accessibility_label(if editing {
-                                "Finish editing"
+                                crate::i18n::tr("完成编辑", "Finish editing")
                             } else {
-                                "Edit note"
+                                crate::i18n::tr("编辑便签", "Edit note")
                             })
                             .on_click(cx.listener(move |card, _, window, cx| {
                                 if editing {
@@ -548,8 +549,11 @@ impl Render for Card {
                             .icon(IconName::ChevronRight)
                             .ghost()
                             .disabled(self.draft_id.is_some() || self.closing)
-                            .tooltip("Fold to edge capsule")
-                            .accessibility_label("Fold to edge capsule")
+                            .tooltip(crate::i18n::tr("折叠为边缘胶囊", "Fold to edge capsule"))
+                            .accessibility_label(crate::i18n::tr(
+                                "折叠为边缘胶囊",
+                                "Fold to edge capsule",
+                            ))
                             .on_click(cx.listener(|card, _, _, cx| {
                                 let id = card.id;
                                 card.unpin(cx);
@@ -560,8 +564,8 @@ impl Render for Card {
                         Button::new("unpin-desktop-note")
                             .icon(IconName::X)
                             .ghost()
-                            .tooltip("Unpin note")
-                            .accessibility_label("Unpin note")
+                            .tooltip(crate::i18n::tr("取消固定便签", "Unpin note"))
+                            .accessibility_label(crate::i18n::tr("取消固定便签", "Unpin note"))
                             .on_click(cx.listener(|card, _, _, cx| card.unpin(cx))),
                     ),
             )

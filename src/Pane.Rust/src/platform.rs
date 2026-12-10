@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT,
     MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
@@ -25,8 +26,11 @@ pub mod clipboard;
 pub mod credentials;
 pub mod desktop_trigger;
 pub mod host;
+pub mod hotkey_recorder;
 pub mod http;
-pub mod mouse;
+pub mod launcher_position;
+pub mod modifier_hotkeys;
+pub mod panel_keys;
 pub mod power;
 pub mod selection;
 pub mod tray;
@@ -42,14 +46,18 @@ impl Hotkey {
     pub fn register_spec(
         spec: crate::settings::HotkeySpec,
     ) -> io::Result<(Self, async_channel::Receiver<()>)> {
-        Self::with_modifiers(spec.vk, spec.modifiers)
+        Self::with_modifiers(spec.vk, spec.modifiers, 1)
     }
 
     pub fn win_v() -> io::Result<(Self, async_channel::Receiver<()>)> {
-        Self::with_modifiers(u32::from(VK_V), MOD_WIN)
+        Self::with_modifiers(u32::from(VK_V), MOD_WIN, 1)
     }
 
-    fn with_modifiers(key: u32, modifiers: u32) -> io::Result<(Self, async_channel::Receiver<()>)> {
+    fn with_modifiers(
+        key: u32,
+        modifiers: u32,
+        id: i32,
+    ) -> io::Result<(Self, async_channel::Receiver<()>)> {
         let (ready, registration) = mpsc::sync_channel(0);
         let (sender, receiver) = async_channel::unbounded();
         let worker = thread::Builder::new()
@@ -58,18 +66,21 @@ impl Hotkey {
                 let mut message = MSG::default();
                 // Create the message queue before publishing the thread ID used for shutdown.
                 PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
-                if RegisterHotKey(null_mut(), 1, modifiers | MOD_NOREPEAT, key) == 0 {
+                if RegisterHotKey(null_mut(), id, modifiers | MOD_NOREPEAT, key) == 0 {
                     let _ = ready.send(Err(io::Error::last_os_error()));
                     return;
                 }
                 if ready.send(Ok(GetCurrentThreadId())).is_ok() {
                     while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-                        if message.message == WM_HOTKEY && sender.send_blocking(()).is_err() {
+                        if message.message == WM_HOTKEY
+                            && message.wParam == id as usize
+                            && sender.send_blocking(()).is_err()
+                        {
                             break;
                         }
                     }
                 }
-                UnregisterHotKey(null_mut(), 1);
+                UnregisterHotKey(null_mut(), id);
             })?;
         let thread_id = registration.recv().map_err(io::Error::other)??;
         Ok((
@@ -126,10 +137,6 @@ pub(crate) fn hwnd(window: &Window) -> HWND {
 
 pub fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
-}
-
-pub fn fullscreen(window: HWND) -> bool {
-    fullscreen_display(window).is_some()
 }
 
 pub fn fullscreen_display(window: HWND) -> Option<gpui_kit::DisplayId> {
@@ -223,6 +230,47 @@ pub fn place_near_mouse(window: &Window, x: i32, y: i32) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+pub fn place_popup_near_mouse(
+    window: &Window,
+    x: i32,
+    y: i32,
+    width: f32,
+    height: f32,
+) -> io::Result<()> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let point = windows_sys::Win32::Foundation::POINT { x, y };
+    let nearest = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetMonitorInfoW(nearest, &mut monitor) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let scale = window.scale_factor();
+    let w = (width * scale).round() as i32;
+    let h = (height * scale).round() as i32;
+    let area = monitor.rcWork;
+    let px_x = (x - w / 2).clamp(area.left + 8, (area.right - w - 8).max(area.left));
+    let px_y = if y - h - 8 >= area.top {
+        y - h - 8
+    } else {
+        (y + 8).min((area.bottom - h - 8).max(area.top))
+    };
+    fit_workspace_client(
+        window,
+        windows_sys::Win32::Foundation::RECT {
+            left: px_x,
+            top: px_y,
+            right: px_x + w,
+            bottom: px_y + h,
+        },
+    )?;
     Ok(())
 }
 
@@ -455,13 +503,18 @@ pub fn restore_foreground(window: &Window, previous: HWND) {
     }
 }
 
+// Cross-thread activation can complete after SetForegroundWindow returns. Use
+// Pane's existing focus budget and polling interval for every paste panel.
+pub(crate) const PASTE_FOCUS_BUDGET: Duration = Duration::from_millis(300);
+pub(crate) const PASTE_FOCUS_POLL: Duration = Duration::from_millis(10);
+
 pub struct PasteTarget {
     target: HWND,
     process: u32,
     sequence: u32,
 }
 
-fn modifiers_held() -> bool {
+pub fn modifiers_held() -> bool {
     [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
         .into_iter()
         .any(|key| unsafe { GetAsyncKeyState(key.into()) < 0 })
@@ -594,7 +647,12 @@ pub fn keep_mouse_passive(window: &Window) -> io::Result<()> {
         _: usize,
     ) -> LRESULT {
         match message {
-            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_MOUSEACTIVATE
+                if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_NOACTIVATE as isize
+                    != 0 =>
+            {
+                MA_NOACTIVATE as LRESULT
+            }
             WM_NCDESTROY => unsafe {
                 RemoveWindowSubclass(hwnd, Some(mouse_activation), id);
                 DefSubclassProc(hwnd, message, wparam, lparam)
@@ -616,6 +674,29 @@ pub fn keep_mouse_passive(window: &Window) -> io::Result<()> {
         SetWindowLongPtrW(handle, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
     }
     Ok(())
+}
+
+pub fn engage_popup(window: &Window) -> bool {
+    let handle = hwnd(window);
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE as isize));
+        SetForegroundWindow(handle);
+        if has_foreground(window) {
+            return true;
+        }
+        // Pane's popup activation joins the foreground input queue when Windows
+        // denies activation from a background shortcut or hook.
+        let ours = GetCurrentThreadId();
+        let theirs = GetWindowThreadProcessId(foreground(), null_mut());
+        let attached = theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, 1) != 0;
+        BringWindowToTop(handle);
+        SetForegroundWindow(handle);
+        if attached {
+            AttachThreadInput(ours, theirs, 0);
+        }
+    }
+    has_foreground(window)
 }
 
 pub fn open(window: &Window, path: &Path) -> io::Result<()> {

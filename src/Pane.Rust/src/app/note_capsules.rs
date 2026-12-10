@@ -260,9 +260,9 @@ impl Render for CapsuleBarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hit_bounds = self.hit_bounds.clone();
         let collapse_label = if self.state.collapsed {
-            "Expand capsules"
+            crate::i18n::tr("展开胶囊", "Expand capsules")
         } else {
-            "Collapse capsules"
+            crate::i18n::tr("收起胶囊", "Collapse capsules")
         };
         div()
             .size_full()
@@ -300,10 +300,16 @@ impl Render for CapsuleBarView {
                                     DockEdge::Left => "L",
                                     DockEdge::Right => "R",
                                 })
-                                .tooltip("Switch screen edge")
+                                .tooltip(crate::i18n::tr("切换屏幕边缘", "Switch screen edge"))
                                 .accessibility_label(match self.state.edge {
-                                    DockEdge::Left => "Move capsules to right edge",
-                                    DockEdge::Right => "Move capsules to left edge",
+                                    DockEdge::Left => crate::i18n::tr(
+                                        "将胶囊移至右侧边缘",
+                                        "Move capsules to right edge",
+                                    ),
+                                    DockEdge::Right => crate::i18n::tr(
+                                        "将胶囊移至左侧边缘",
+                                        "Move capsules to left edge",
+                                    ),
                                 })
                                 .on_click(cx.listener(|bar, _, _, cx| {
                                     bar.state.edge = match bar.state.edge {

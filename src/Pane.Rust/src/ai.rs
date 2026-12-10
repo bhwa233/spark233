@@ -10,7 +10,6 @@ use std::{fs, io, path::Path};
 use url::Url;
 
 pub mod login;
-pub mod tex;
 
 #[cfg(test)]
 mod tests;
@@ -45,9 +44,11 @@ impl Provider {
             Self::Qwen => "Qwen",
             Self::Glm => "GLM",
             Self::OpenAi => "OpenAI",
-            Self::ChatGptAccount => "ChatGPT Account",
-            Self::CustomOpenAi => "Custom OpenAI-compatible",
-            Self::CustomAnthropic => "Custom Anthropic",
+            Self::ChatGptAccount => crate::i18n::tr("ChatGPT 账户", "ChatGPT Account"),
+            Self::CustomOpenAi => {
+                crate::i18n::tr("自定义 OpenAI 兼容服务", "Custom OpenAI-compatible")
+            }
+            Self::CustomAnthropic => crate::i18n::tr("自定义 Anthropic 服务", "Custom Anthropic"),
         }
     }
 
@@ -86,6 +87,15 @@ impl Reasoning {
             Self::High => "High",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => crate::i18n::tr("默认", "Default"),
+            Self::Low => crate::i18n::tr("低", "Low"),
+            Self::Medium => crate::i18n::tr("中", "Medium"),
+            Self::High => crate::i18n::tr("高", "High"),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +125,15 @@ impl Endpoint {
 
     pub fn has_key(&self) -> bool {
         self.encrypted_key.is_some()
+    }
+
+    pub(crate) fn request_model(&self, translation: bool) -> &str {
+        let translation_model = self.translation_model.trim();
+        if translation && !translation_model.is_empty() {
+            translation_model
+        } else {
+            self.model.trim()
+        }
     }
 
     pub fn change_key(&mut self, key: Option<&str>) -> clipboard::Result<()> {
@@ -255,6 +274,15 @@ impl Preset {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Translate => crate::i18n::tr("翻译", "Translate"),
+            Self::Summarize => crate::i18n::tr("总结", "Summarize"),
+            Self::Polish => crate::i18n::tr("润色", "Polish"),
+            Self::Explain => crate::i18n::tr("解释", "Explain"),
+        }
+    }
+
     pub async fn run(
         self,
         endpoint: &Endpoint,
@@ -292,6 +320,7 @@ pub fn translation_prompt(target: &str) -> String {
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
+    #[cfg_attr(not(test), allow(dead_code))]
     Assistant,
 }
 
@@ -388,11 +417,7 @@ pub async fn stream(
     };
     let bearer = format!("Bearer {secret}");
     let anthropic = endpoint.provider == Provider::CustomAnthropic;
-    let model = if translation && !endpoint.translation_model.trim().is_empty() {
-        endpoint.translation_model.trim()
-    } else {
-        endpoint.model.trim()
-    };
+    let model = endpoint.request_model(translation);
     let fields = if anthropic {
         let mut combined: Vec<Message> = Vec::new();
         for message in messages {

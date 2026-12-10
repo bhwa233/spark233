@@ -319,12 +319,18 @@ impl Item {
 
     fn name(&self) -> String {
         match self {
-            Self::Clipboard => "Clipboard history".into(),
-            Self::Translation => "Translate".into(),
-            Self::Traffic => "Network traffic".into(),
-            Self::Note(note) if note.draft.title.is_empty() => format!("Note #{}", note.id),
+            Self::Clipboard => crate::i18n::tr("剪贴板历史", "Clipboard history").into(),
+            Self::Translation => crate::i18n::tr("翻译", "Translate").into(),
+            Self::Traffic => crate::i18n::tr("网络流量", "Network traffic").into(),
+            Self::Note(note) if note.draft.title.is_empty() => {
+                crate::i18n::tr_format!("便签 #{}", "Note #{}", note.id)
+            }
             Self::Note(note) => note.draft.title.clone(),
-            Self::Screenshot(image) => format!("Screenshot {}", &image.id[..image.id.len().min(8)]),
+            Self::Screenshot(image) => crate::i18n::tr_format!(
+                "截图 {}",
+                "Screenshot {}",
+                &image.id[..image.id.len().min(8)]
+            ),
         }
     }
 
@@ -443,7 +449,8 @@ impl Workspace {
                     Item::Translation => cx.new(|cx| TranslationPanel::embedded(window, cx)).into(),
                     Item::Traffic => {
                         let monitor = cx.global::<super::Traffic>().0.clone();
-                        cx.new(|cx| TrafficPanel::embedded(monitor, cx)).into()
+                        cx.new(|cx| TrafficPanel::embedded(monitor, window, cx))
+                            .into()
                     }
                     Item::Note(note) => {
                         let editor = cx.new(|cx| WorkspaceNote::new(note, window, cx));
@@ -497,7 +504,7 @@ impl Workspace {
         };
         let commands = panel.read(cx).card_commands();
         let (reply, response) = async_channel::bounded(1);
-        if let Err(error) = commands.try_send(Command::CreateWorkspaceNote(reply)) {
+        if let Err(error) = commands.try_send(Command::CreateNote(Default::default(), reply)) {
             self.error = Some(error.to_string());
             cx.notify();
             return;
@@ -575,7 +582,8 @@ impl WorkspaceNote {
     fn new(note: &notes::Note, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let body = super::note_cards::editor(note.id, cx).unwrap_or_else(|| {
             cx.new(|cx| {
-                let mut editor = TextareaState::new(window, cx).placeholder("Note");
+                let mut editor =
+                    TextareaState::new(window, cx).placeholder(crate::i18n::tr("便签", "Note"));
                 editor.set_value(note.draft.body.clone(), window, cx);
                 editor
             })
@@ -784,7 +792,7 @@ impl Render for Workspace {
                         let name = item.name();
                         let drag_key = key.clone();
                         let fold_key = key.clone();
-                        let fold = if folded { "Expand" } else { "Fold" };
+                        let fold = if folded { crate::i18n::tr("展开", "Expand") } else { crate::i18n::tr("折叠", "Fold") };
                         let outside = item.clone();
                         div()
                             .id(SharedString::from(format!("workspace-card:{key}")))
@@ -862,8 +870,8 @@ impl Render for Workspace {
                                         Button::new("workspace-open-window")
                                             .icon(IconName::ExternalLink)
                                             .ghost()
-                                            .tooltip(format!("Open {name} in a window"))
-                                            .accessibility_label(format!("Open {name} in a window"))
+                                            .tooltip(crate::i18n::tr_format!("在窗口中打开 {name}", "Open {name} in a window"))
+                                            .accessibility_label(crate::i18n::tr_format!("在窗口中打开 {name}", "Open {name} in a window"))
                                             .on_click(move |_, window, cx| {
                                                 close(window, cx);
                                                 let outside = outside.clone();
@@ -880,8 +888,8 @@ impl Render for Workspace {
                                         Button::new("remove-workspace-tool")
                                             .icon(IconName::X)
                                             .ghost()
-                                            .tooltip(format!("Remove {name}"))
-                                            .accessibility_label(format!("Remove {name}"))
+                                            .tooltip(crate::i18n::tr_format!("移除 {name}", "Remove {name}"))
+                                            .accessibility_label(crate::i18n::tr_format!("移除 {name}", "Remove {name}"))
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 view.layout.0.remove(&key);
                                                 view.order.retain(|entry| entry != &key);
@@ -921,9 +929,9 @@ impl Render for Workspace {
                                 Button::new("workspace-toggle")
                                     .ghost()
                                     .label(if self.hidden {
-                                        "Show cards"
+                                        crate::i18n::tr("显示卡片", "Show cards")
                                     } else {
-                                        "Hide cards"
+                                        crate::i18n::tr("隐藏卡片", "Hide cards")
                                     })
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.hidden = !view.hidden;
@@ -941,7 +949,7 @@ impl Render for Workspace {
                             .when(cfg.module_enabled(ModuleId::Notes), |toolbar| toolbar.child(
                                 Button::new("workspace-new-note")
                                     .icon(IconName::Plus)
-                                    .label("New note")
+                                    .label(crate::i18n::tr("新建便签", "New note"))
                                     .disabled(self.creating_note)
                                     .on_click(cx.listener(|view, _, window, cx| view.create_note(window, cx)))
                             ))
@@ -949,7 +957,7 @@ impl Render for Workspace {
                                 toolbar.child(
                                     Button::new("workspace-catalog")
                                         .icon(IconName::Plus)
-                                        .label("Add card")
+                                        .label(crate::i18n::tr("添加卡片", "Add card"))
                                         .dropdown_menu(move |menu, _, _| {
                                             available.iter().fold(menu, |menu, (key, name)| {
                                                 let workspace = workspace.clone();
@@ -972,8 +980,8 @@ impl Render for Workspace {
                                 Button::new("workspace-settings")
                                     .icon(IconName::Settings)
                                     .ghost()
-                                    .tooltip("Settings")
-                                    .accessibility_label("Settings")
+                                    .tooltip(crate::i18n::tr("设置", "Settings"))
+                                    .accessibility_label(crate::i18n::tr("设置", "Settings"))
                                     .on_click(|_, window, cx| {
                                         close(window, cx);
                                         cx.defer(super::open_settings);
@@ -983,8 +991,8 @@ impl Render for Workspace {
                                 Button::new("workspace-close")
                                     .icon(IconName::X)
                                     .ghost()
-                                    .tooltip("Close card desktop")
-                                    .accessibility_label("Close card desktop")
+                                    .tooltip(crate::i18n::tr("关闭桌面卡片", "Close card desktop"))
+                                    .accessibility_label(crate::i18n::tr("关闭桌面卡片", "Close card desktop"))
                                     .on_click(|_, window, cx| close(window, cx)),
                             ),
                     ),

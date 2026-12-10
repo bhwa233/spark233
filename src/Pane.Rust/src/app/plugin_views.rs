@@ -7,6 +7,7 @@ use crate::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -196,12 +197,19 @@ pub(crate) fn register_hotkeys(plugin: &Plugin, cx: &mut App) -> Result<(), Stri
     }
     let mut bindings = Vec::new();
     for binding in &plugin.manifest.hotkeys {
-        let spec = crate::settings::HotkeySpec::parse(&binding.key)
-            .ok_or_else(|| format!("Invalid plugin hotkey: {}", binding.key))?;
+        let spec = crate::settings::HotkeySpec::parse(&binding.key).ok_or_else(|| {
+            crate::i18n::tr_format!(
+                "插件快捷键无效：{}",
+                "Invalid plugin hotkey: {}",
+                binding.key
+            )
+        })?;
         let (hotkey, presses) = platform::Hotkey::register_spec(spec).map_err(|error| {
-            format!(
+            crate::i18n::tr_format!(
+                "无法为 {} 注册 {}：{error}",
                 "Could not register {} for {}: {error}",
-                binding.key, plugin.manifest.name
+                binding.key,
+                plugin.manifest.name
             )
         })?;
         let plugin_id = plugin.manifest.id.clone();
@@ -308,7 +316,7 @@ fn host_request(
                 .as_str()
                 .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
                 .ok_or("Missing or invalid notification text")?;
-            super::notify_from_plugin(&plugin.manifest.name, text, cx)?;
+            super::notify_tray(&plugin.manifest.name, text, cx)?;
             return Ok(serde_json::json!(true));
         }
         "host/config/get" | "host/config/set" => {
@@ -388,10 +396,18 @@ fn host_request(
                         cx.update(|cx| {
                             let message = match owner.stop_session() {
                                 Ok(()) => {
-                                    format!("{} is no longer authorized", owner.manifest.name)
+                                    crate::i18n::tr_format!(
+                                        "{} 已取消授权",
+                                        "{} is no longer authorized",
+                                        owner.manifest.name
+                                    )
                                 }
                                 Err(error) => {
-                                    format!("Could not stop {}: {error}", owner.manifest.name)
+                                    crate::i18n::tr_format!(
+                                        "无法停止 {}：{error}",
+                                        "Could not stop {}: {error}",
+                                        owner.manifest.name
+                                    )
                                 }
                             };
                             release_hotkeys(&owner.manifest.id, cx);
@@ -444,7 +460,12 @@ pub(crate) fn open_by_id(plugin_id: &str, kind: ViewKind, view_id: &str, cx: &mu
         .and_then(|list| {
             list.into_iter()
                 .find(|p| p.manifest.id == plugin_id)
-                .ok_or_else(|| format!("Plugin {plugin_id} is no longer installed"))
+                .ok_or_else(|| {
+                    crate::i18n::tr_format!(
+                        "插件 {plugin_id} 已卸载",
+                        "Plugin {plugin_id} is no longer installed"
+                    )
+                })
         });
     if let Err(error) = plugin.and_then(|plugin| open(plugin, kind, view_id.to_owned(), cx)) {
         platform::startup_error(error, cx).detach();
@@ -647,38 +668,35 @@ impl Render for View {
             .unwrap_or(&self.plugin.manifest.name)
             .clone();
         let busy = self.request.is_some();
+        let close = Button::new("close-plugin-view")
+            .icon(IconName::X)
+            .ghost()
+            .tooltip(crate::i18n::tr("关闭", "Close"))
+            .accessibility_label(crate::i18n::tr("关闭", "Close"))
+            .on_click(|_, window, _| window.remove_window());
         div()
             .size_full()
-            .p_3()
+            .when(self.kind == ViewKind::Card, |view| view.p_3().gap_2())
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
+            .child(if self.kind == ViewKind::Card {
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .when(self.kind == ViewKind::Card, |bar| {
-                        bar.on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.start_window_move()
-                        })
-                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
                     .child(title)
-                    .child(
-                        Button::new("close-plugin-view")
-                            .icon(IconName::X)
-                            .ghost()
-                            .tooltip("Close")
-                            .accessibility_label("Close")
-                            .on_click(|_, window, _| window.remove_window()),
-                    ),
-            )
+                    .child(close)
+            } else {
+                super::chrome::secondary_header(IconName::LayoutDashboard, title, cx).child(close)
+            })
             .child(
                 div()
                     .id("plugin-content")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(self.kind == ViewKind::Panel, |body| body.px(px(18.)).py_3())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -708,8 +726,9 @@ impl Render for View {
                         .id("plugin-view-status")
                         .role(Role::Status)
                         .aria_label(notice.clone())
-                        .text_sm()
-                        .child(notice),
+                        .px_3()
+                        .pb_2()
+                        .child(Alert::info("plugin-view-status-alert", notice)),
                 )
             })
     }

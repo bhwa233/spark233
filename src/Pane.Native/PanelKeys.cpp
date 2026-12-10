@@ -1,17 +1,22 @@
 #define NOMINMAX
 #include <windows.h>
 #include <atomic>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 #include "Capture.h"
+#include "IdentityCache.h"
 #include "PanelKeys.h"
 #define API extern "C" __declspec(dllexport)
 namespace panelkeys {
 constexpr UINT Begin=WM_APP+1,End=WM_APP+2,Replay=WM_APP+3,Stop=WM_APP+4,Drain=WM_APP+5,Arm=WM_APP+6;
 std::thread worker;
 HWND commandWindow=nullptr,recipient=nullptr;
+HWND foregroundTarget=nullptr;
 UINT notification=0;WPARAM generation=0;
 HHOOK hook=nullptr;
+HWINEVENTHOOK foregroundEvents=nullptr;
 std::atomic<bool> installed=false,taking=false;
 std::atomic<bool> wordsEnabled=false;
 pane::PanelKeys state;
@@ -30,6 +35,7 @@ INPUT input(pane::PanelEvent e){
 }
 void retire(){
  taking=state.active;
+ if(!state.active&&foregroundEvents){UnhookWinEvent(foregroundEvents);foregroundEvents=nullptr;}
  if(!state.active&&!state.pending()&&hook){UnhookWindowsHookEx(hook);hook=nullptr;installed=false;}
 }
 void drain(bool end){
@@ -55,6 +61,24 @@ void drain(bool end){
  retire();
 }
 void schedule(){if(!drainPosted){drainPosted=true;PostMessageW(commandWindow,Drain,++drainGeneration,0);}}
+bool leavesSourceApplication(HWND foreground){
+ if(!foreground||foreground==foregroundTarget)return false;
+ const auto root=GetAncestor(foreground,GA_ROOTOWNER);
+ if(root&&root==GetAncestor(foregroundTarget,GA_ROOTOWNER))return false;
+ DWORD foregroundPid=0,sourcePid=0;
+ GetWindowThreadProcessId(foreground,&foregroundPid);
+ GetWindowThreadProcessId(foregroundTarget,&sourcePid);
+ return foregroundPid&&foregroundPid!=GetCurrentProcessId()&&foregroundPid!=sourcePid;
+}
+void dismissAfterForegroundChange(HWND foreground){
+ if(!state.active||!foregroundTarget||!leavesSourceApplication(foreground))return;
+ state.end();
+ retire();
+ PostMessageW(recipient,notification,generation,pane::PanelEscape);
+}
+void CALLBACK foregroundChanged(HWINEVENTHOOK event,DWORD,HWND,LONG,LONG,DWORD,DWORD){
+ if(event==foregroundEvents)dismissAfterForegroundChange(GetForegroundWindow());
+}
 LRESULT CALLBACK keyboard(int code,WPARAM kind,LPARAM data){
  if(code<0)return CallNextHookEx(nullptr,code,kind,data);
  const auto& k=*reinterpret_cast<KBDLLHOOKSTRUCT*>(data);
@@ -62,13 +86,19 @@ LRESULT CALLBACK keyboard(int code,WPARAM kind,LPARAM data){
  if(!down&&kind!=WM_KEYUP&&kind!=WM_SYSKEYUP)return CallNextHookEx(nullptr,code,kind,data);
  bool own=pane::ownInput(k.dwExtraInfo)||pane::simulatingInput.load()!=0;
  if(own)return CallNextHookEx(nullptr,code,kind,data);
+ const auto foreground=foregroundTarget?GetForegroundWindow():nullptr;
+ dismissAfterForegroundChange(foreground);
  if(down&&k.vkCode<256)releasedMask[k.vkCode]=false;
  pane::PanelModifiers mods{held(VK_LCONTROL)||held(VK_RCONTROL),held(VK_LMENU)||held(VK_RMENU),held(VK_LWIN)||held(VK_RWIN),held(VK_LSHIFT)||held(VK_RSHIFT)};
  mods.altSides=(held(VK_LMENU)?1u:0u)|(held(VK_RMENU)?2u:0u);
  auto e=pane::PanelEvent{k.vkCode,k.scanCode,down,(k.flags&LLKHF_EXTENDED)!=0,false};
  const bool wasTyping=state.typing;
  state.wordsEnabled=wordsEnabled.load();
+ // Related windows keep the panel open but get their own keyboard input.
+ const bool active=state.active;
+ if(foregroundTarget&&foreground!=foregroundTarget)state.active=false;
  auto r=state.feed(e,mods,GetTickCount64());
+ state.active=active;
  if(r.mask)releasedMask[k.vkCode]=true;
  if(r.action!=pane::PanelNone)PostMessageW(recipient,notification,generation,static_cast<LPARAM>(r.action|(r.number<<8)));
  if(!wasTyping&&state.typing){
@@ -86,18 +116,23 @@ LRESULT CALLBACK keyboard(int code,WPARAM kind,LPARAM data){
  if(r.swallow&&down)pane::panelKeySerial++;
  return r.swallow?1:CallNextHookEx(nullptr,code,kind,data);
 }
-struct Request {HWND recipient;UINT message;WPARAM generation;pane::PanelMode mode;};
+struct Request {HWND recipient;UINT message;WPARAM generation;pane::PanelMode mode;HWND target;};
 LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l){
  if(m==Begin){
   if(state.count)drain(true);state.end();
+  if(foregroundEvents){UnhookWinEvent(foregroundEvents);foregroundEvents=nullptr;}
   drainPosted=false;drainGeneration++;
   releasedMask.fill(false);
-  auto& r=*reinterpret_cast<Request*>(l);recipient=r.recipient;notification=r.message;generation=r.generation;
+  auto& r=*reinterpret_cast<Request*>(l);recipient=r.recipient;notification=r.message;generation=r.generation;foregroundTarget=r.target;
   if(!hook){
    HMODULE module=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(&keyboard),&module);
    hook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboard,module,0);
    if(!hook){retire();return 0;}
    installed=true;
+  }
+  if(foregroundTarget){
+   foregroundEvents=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foregroundChanged,0,0,WINEVENT_OUTOFCONTEXT);
+   if(!foregroundEvents){retire();return 0;}
   }
   std::array<bool,256> pressed{};for(unsigned k:{VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN})pressed[k]=held(k);
   state.begin(r.mode,pressed);taking=true;return 1;
@@ -115,6 +150,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l){
  if(m==WM_TIMER&&w==1){if(state.expired(GetTickCount64()))drain(true);return 0;}
  if(m==Stop){
   state.end();if(state.count)drain(true);
+  retire();
   // 退出不能再等物理松开；仍持有修饰键时先完成屏蔽，不伪造用户的松键。
   bool mask=false;for(unsigned k:{VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN})mask=mask||(state.maskRelease[k]&&held(k));
   if(mask){INPUT pair[]={input({0xE8,0,true}),input({0xE8,0,false})};SendInput(2,pair,sizeof(INPUT));}
@@ -139,8 +175,25 @@ bool ensure(){
 }
 }
 // 宿主 UI 线程串行调用；同步等待仅在控制路径，回调不获取锁。
+API int PanePanelKeysBeginForWindow(HWND recipient,UINT message,WPARAM generation,int mode,HWND target){
+ using namespace panelkeys;
+ if(target){
+  if(target!=GetForegroundWindow())return 0;
+  DWORD processId=0;
+  GetWindowThreadProcessId(target,&processId);
+  if(!processId||processId==GetCurrentProcessId())return 0;
+  HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,processId);
+  if(!process)return 0;
+  const auto level=processIntegrity(process);
+  CloseHandle(process);
+  if(!level||level>processIntegrity(GetCurrentProcess()))return 0;
+ }
+ if(!ensure())return 0;
+ Request r{recipient,message,generation,static_cast<pane::PanelMode>(mode),target};
+ return static_cast<int>(SendMessageW(commandWindow,Begin,0,reinterpret_cast<LPARAM>(&r)));
+}
 API int PanePanelKeysBegin(HWND recipient,UINT message,WPARAM generation,int mode){
- using namespace panelkeys;if(!ensure())return 0;Request r{recipient,message,generation,static_cast<pane::PanelMode>(mode)};return static_cast<int>(SendMessageW(commandWindow,Begin,0,reinterpret_cast<LPARAM>(&r)));
+ return PanePanelKeysBeginForWindow(recipient,message,generation,mode,nullptr);
 }
 API void PanePanelKeysEnd(){using namespace panelkeys;if(commandWindow)SendMessageW(commandWindow,End,0,0);}
 API void PanePanelKeysReplay(){using namespace panelkeys;if(commandWindow)SendMessageW(commandWindow,Replay,0,0);}

@@ -1,14 +1,12 @@
 use crate::{
-    app, clipboard,
+    ai, app, clipboard,
     launcher::{
         self, LauncherState,
         commands::{self, CommandTarget, SystemCommand},
-        state::{IconStyle, QuickLinkHit, QuickLinkKind, WebSearchHit},
+        state::{IconStyle, KeepInput, QuickLinkHit, QuickLinkKind, WebSearchHit},
     },
     notes, platform, plugins,
-    power_timer::{self, LauncherAction},
     settings::HotkeySpec,
-    super_panel,
 };
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -20,6 +18,7 @@ use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+mod launcher_ai;
 mod launcher_layout;
 
 actions!(
@@ -27,7 +26,6 @@ actions!(
     [
         LauncherOpenSecondary,
         LauncherTranslate,
-        LauncherChat,
         FormFocusNext,
         FormFocusPrevious,
     ]
@@ -39,7 +37,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", LauncherOpenSecondary, context),
         KeyBinding::new("shift-tab", LauncherTranslate, context),
-        KeyBinding::new("ctrl-tab", LauncherChat, context),
         KeyBinding::new("tab", FormFocusNext, Some("PaneForm > Input")),
         KeyBinding::new("shift-tab", FormFocusPrevious, Some("PaneForm > Input")),
     ]);
@@ -54,7 +51,6 @@ pub(crate) fn form_with_tab_navigation() -> Div {
 
 #[derive(Clone)]
 enum Row {
-    Power(LauncherAction),
     Calculator(String),
     Terminal(String),
     QuickLink(QuickLinkHit),
@@ -73,7 +69,107 @@ enum Row {
     App(usize),
     File(crate::files::Hit),
     MoreFiles(i32),
+    Image(ImageAction),
+    AttachedFile(FileAttachmentAction),
+    TextTarget(TextTargetAction),
+    TextAttachment(TextAction),
+    AttachmentAi(ai::Preset),
     Plugin(Box<plugins::Plugin>, plugins::Hit),
+}
+
+#[derive(Clone, Copy)]
+enum ImageAction {
+    Save,
+    Copy,
+}
+
+impl ImageAction {
+    fn title(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::Save => tr("另存为…", "Save as…"),
+            Self::Copy => tr("复制图片", "Copy image"),
+        }
+    }
+}
+
+struct ImageAttachment {
+    path: PathBuf,
+    label: String,
+    copied_at: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum FileAttachmentAction {
+    Open,
+    Reveal,
+    CopyPaths,
+}
+
+impl FileAttachmentAction {
+    fn title(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::Open => tr("打开", "Open"),
+            Self::Reveal => tr("打开所在文件夹", "Open containing folder"),
+            Self::CopyPaths => tr("复制路径", "Copy path"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TextTargetAction {
+    Open,
+    Reveal,
+}
+
+impl TextTargetAction {
+    fn title(self, target: &TextTarget) -> String {
+        use crate::i18n::tr;
+        match self {
+            Self::Open => target.path.to_string_lossy().into_owned(),
+            Self::Reveal => tr("在资源管理器中显示", "Show in File Explorer").to_owned(),
+        }
+    }
+}
+
+struct TextTarget {
+    path: PathBuf,
+    kind: TextTargetKind,
+}
+
+enum TextTargetKind {
+    Web,
+    Folder,
+    File,
+}
+
+#[derive(Clone, Copy)]
+enum TextAction {
+    AskAi,
+    Web,
+    Files,
+    SaveNote,
+    DesktopNote,
+}
+
+impl TextAction {
+    fn title(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::AskAi => tr("问 AI", "Ask AI"),
+            Self::Web => tr("网页搜索", "Web search"),
+            Self::Files => tr("搜索文件", "Search files"),
+            Self::SaveNote => tr("保存为便签", "Save as note"),
+            Self::DesktopNote => tr("新建桌面便签", "New desktop note"),
+        }
+    }
+}
+
+struct TextAttachment {
+    text: String,
+    ai_enabled: bool,
+    notes_enabled: bool,
 }
 
 struct Apps {
@@ -81,6 +177,10 @@ struct Apps {
     icons: HashMap<String, PathBuf>,
     state: LauncherState,
     rows: Vec<Row>,
+    image_attachment: Option<ImageAttachment>,
+    attached_files: Vec<PathBuf>,
+    text_target: Option<TextTarget>,
+    attached_text: Option<TextAttachment>,
     query: String,
     plugins: Vec<plugins::Plugin>,
     plugin_hits: Vec<(plugins::Plugin, plugins::Hit)>,
@@ -105,8 +205,82 @@ impl Apps {
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
         let trimmed = self.query.trim();
-        if let Some(power) = power_timer::launcher_action(trimmed, chrono::Local::now()) {
-            rows.push(Row::Power(power));
+        if self.image_attachment.is_some() {
+            let query = trimmed.to_lowercase();
+            self.rows = [ImageAction::Save, ImageAction::Copy]
+                .into_iter()
+                .filter(|action| action.title().to_lowercase().contains(&query))
+                .map(Row::Image)
+                .collect();
+            return;
+        }
+        if !self.attached_files.is_empty() {
+            let query = trimmed.to_lowercase();
+            rows.extend(
+                [
+                    FileAttachmentAction::Open,
+                    FileAttachmentAction::Reveal,
+                    FileAttachmentAction::CopyPaths,
+                ]
+                .into_iter()
+                .filter(|action| action.title().to_lowercase().contains(&query))
+                .map(Row::AttachedFile),
+            );
+            // Preserve spark233's plugin actions that receive the ordered file attachment.
+            rows.extend(
+                self.plugin_hits
+                    .iter()
+                    .map(|(plugin, hit)| Row::Plugin(Box::new(plugin.clone()), hit.clone())),
+            );
+            self.rows = rows;
+            return;
+        }
+        if let Some(target) = &self.text_target {
+            let query = trimmed.to_lowercase();
+            rows.extend(
+                [TextTargetAction::Open, TextTargetAction::Reveal]
+                    .into_iter()
+                    .filter(|action| {
+                        matches!(action, TextTargetAction::Open)
+                            || matches!(target.kind, TextTargetKind::File)
+                    })
+                    .filter(|action| action.title(target).to_lowercase().contains(&query))
+                    .map(Row::TextTarget),
+            );
+        }
+        if let Some(attachment) = &self.attached_text {
+            let query = trimmed.to_lowercase();
+            if attachment.ai_enabled {
+                rows.extend(
+                    ai::Preset::ALL
+                        .into_iter()
+                        .filter(|preset| preset.name().to_lowercase().contains(&query))
+                        .map(Row::AttachmentAi),
+                );
+                if !trimmed.is_empty() {
+                    rows.push(Row::TextAttachment(TextAction::AskAi));
+                }
+            }
+            rows.extend(
+                [
+                    (TextAction::Web, true),
+                    (TextAction::Files, true),
+                    (TextAction::SaveNote, attachment.notes_enabled),
+                    (TextAction::DesktopNote, attachment.notes_enabled),
+                ]
+                .into_iter()
+                .filter(|(action, enabled)| {
+                    *enabled && action.title().to_lowercase().contains(&query)
+                })
+                .map(|(action, _)| Row::TextAttachment(action)),
+            );
+            rows.extend(
+                self.plugin_hits
+                    .iter()
+                    .map(|(plugin, hit)| Row::Plugin(Box::new(plugin.clone()), hit.clone())),
+            );
+            self.rows = rows;
+            return;
         }
         if let Some(value) = launcher::calculate(trimmed) {
             rows.push(Row::Calculator(value));
@@ -270,7 +444,7 @@ impl Apps {
         cx.notify();
 
         let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || self.image_attachment.is_some() {
             return Task::ready(());
         }
         if !trimmed.starts_with('>')
@@ -378,7 +552,149 @@ impl Apps {
             return;
         };
         match row {
-            Row::Power(power) => app::run_timer_action(power, window, cx),
+            Row::TextAttachment(action) => {
+                let Some(attachment) = &self.attached_text else {
+                    return;
+                };
+                let text = attachment.text.clone();
+                let result = match action {
+                    TextAction::AskAi => return,
+                    TextAction::Files => {
+                        // Pane searches with the first nonempty line, up to 100 UTF-16 units.
+                        let line = text
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or_default();
+                        let mut remaining = 100;
+                        let query: String = line
+                            .chars()
+                            .take_while(|ch| {
+                                let length = ch.len_utf16();
+                                if length > remaining {
+                                    return false;
+                                }
+                                remaining -= length;
+                                true
+                            })
+                            .collect();
+                        app::open_file_search(query, window, cx);
+                        return;
+                    }
+                    TextAction::Web => {
+                        let Some(hit) = self.state.default_web_search(&text) else {
+                            return;
+                        };
+                        platform::host::open_target(&hit.url, None, false)
+                            .map_err(|error| error.to_string())
+                            .map(|()| {
+                                self.state.record_web_search(&text);
+                                self.persist_state(cx);
+                            })
+                    }
+                    TextAction::SaveNote | TextAction::DesktopNote => app::save_attachment_note(
+                        text,
+                        matches!(action, TextAction::DesktopNote),
+                        cx,
+                    ),
+                };
+                match result {
+                    Ok(()) => app::dismiss(window, cx, false),
+                    Err(error) => {
+                        self.error = Some(format!("{}: {error}", action.title()));
+                        cx.notify();
+                    }
+                }
+            }
+            Row::AttachmentAi(_) => {}
+            Row::TextTarget(action) => {
+                let Some(target) = &self.text_target else {
+                    return;
+                };
+                let result = match action {
+                    TextTargetAction::Open => {
+                        platform::host::open_target(&target.path.to_string_lossy(), None, false)
+                    }
+                    TextTargetAction::Reveal => platform::host::reveal_in_explorer(&target.path),
+                };
+                match result {
+                    Ok(()) => app::dismiss(window, cx, false),
+                    Err(error) => {
+                        self.error = Some(format!("{}: {error}", action.title(target)));
+                        cx.notify();
+                    }
+                }
+            }
+            Row::AttachedFile(action) => {
+                let result = match action {
+                    FileAttachmentAction::Open => self.attached_files.iter().try_for_each(|path| {
+                        platform::host::open_target(&path.to_string_lossy(), None, false)
+                    }),
+                    FileAttachmentAction::Reveal => self
+                        .attached_files
+                        .iter()
+                        .try_for_each(|path| platform::host::reveal_in_explorer(path)),
+                    FileAttachmentAction::CopyPaths => platform::clipboard::write_text(
+                        window,
+                        platform::selection::file_text(&self.attached_files, false),
+                    ),
+                };
+                match result {
+                    Ok(()) => app::dismiss(
+                        window,
+                        cx,
+                        matches!(action, FileAttachmentAction::CopyPaths),
+                    ),
+                    Err(error) => {
+                        self.error = Some(format!("{}: {error}", action.title()));
+                        cx.notify();
+                    }
+                }
+            }
+            Row::Image(action) => {
+                let Some(image) = self.image_attachment.take() else {
+                    return;
+                };
+                self.rebuild_rows();
+                self.selected = (!self.rows.is_empty()).then_some(0);
+                app::dismiss(window, cx, true);
+                let job = cx.background_spawn(async move {
+                    match action {
+                        ImageAction::Save => {
+                            let date = image
+                                .copied_at
+                                .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
+                                .map_or_else(chrono::Local::now, |date| {
+                                    date.with_timezone(&chrono::Local)
+                                });
+                            let prefix = crate::i18n::tr("截图", "Screenshot");
+                            let name = format!("{prefix} {}.png", date.format("%Y-%m-%d %H-%M-%S"));
+                            platform::clipboard::save_image_dialog(&image.path, &name)?;
+                            Ok(None)
+                        }
+                        ImageAction::Copy => {
+                            let bytes = std::fs::read(image.path)?;
+                            platform::clipboard::prepare(clipboard::Content::Image(bytes)).map(Some)
+                        }
+                    }
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let result = job.await;
+                    let _ = cx.update(|window, cx| {
+                        let result = result.and_then(|payload| {
+                            if let Some(payload) = payload {
+                                platform::clipboard::write(window, payload)?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = result {
+                            platform::startup_error(format!("{}: {error}", action.title()), cx)
+                                .detach();
+                        }
+                    });
+                })
+                .detach();
+            }
             Row::File(hit) => {
                 match platform::host::open_target(&hit.path.to_string_lossy(), None, false) {
                     Ok(()) => app::dismiss(window, cx, false),
@@ -445,9 +761,12 @@ impl Apps {
                 let prompt = matches!(cmd.target, CommandTarget::SignOut).then(|| {
                     window.prompt(
                         PromptLevel::Warning,
-                        "Sign out of Windows?",
+                        crate::i18n::tr("退出 Windows 登录？", "Sign out of Windows?"),
                         None,
-                        &["Cancel", "Sign out"],
+                        &[
+                            crate::i18n::tr("取消", "Cancel"),
+                            crate::i18n::tr("退出登录", "Sign out"),
+                        ],
                         cx,
                     )
                 });
@@ -486,6 +805,9 @@ impl Apps {
             Row::System(cmd) => match commands::execute_system_command(cmd) {
                 Ok(Some(commands::PaneBuiltinAction::CardDesktop)) => {
                     app::card_workspace::open_from_launcher(window, cx);
+                }
+                Ok(Some(commands::PaneBuiltinAction::OpenClipboard)) => {
+                    app::open_clipboard_from_launcher(window, cx);
                 }
                 Ok(Some(action)) => {
                     app::dismiss(window, cx, false);
@@ -539,8 +861,8 @@ impl Apps {
 
 pub(crate) struct Launcher {
     apps: Entity<Apps>,
-    files: Vec<std::path::PathBuf>,
-    attached_text: Option<String>,
+    text_target_probe: Option<Task<()>>,
+    ai_card: Option<launcher_ai::Card>,
     portable_dirs: Vec<std::path::PathBuf>,
     editing_app: Option<(String, String)>,
     query_input: Entity<InputState>,
@@ -551,6 +873,7 @@ pub(crate) struct Launcher {
     window_size: Option<(f32, f32)>,
     _query_changed: Subscription,
     _escape: Subscription,
+    _activation: Subscription,
     alias_input: Entity<InputState>,
     hotkey_input: Entity<InputState>,
     managing_plugins: bool,
@@ -570,6 +893,10 @@ impl Launcher {
             icons: HashMap::new(),
             state: initial_state.clone(),
             rows: Vec::new(),
+            image_attachment: None,
+            attached_files: Vec::new(),
+            text_target: None,
+            attached_text: None,
             query: String::new(),
             plugins: Vec::new(),
             plugin_hits: Vec::new(),
@@ -594,9 +921,16 @@ impl Launcher {
         });
         let query_changed = cx.subscribe_in(&query_input, window, Self::on_query_input);
         query_input.read(cx).focus_handle(cx).focus(window, cx);
-        let alias_input = cx.new(|cx| InputState::new(window, cx).placeholder("Alias e.g. wx"));
-        let hotkey_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Hotkey e.g. Ctrl+Alt+1"));
+        let alias_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("别名，例如 wx", "Alias e.g. wx"))
+        });
+        let hotkey_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "快捷键，例如 Ctrl+Alt+1",
+                "Hotkey e.g. Ctrl+Alt+1",
+            ))
+        });
         let window_id = window.window_handle().window_id();
         let launcher_view = cx.weak_entity();
         let escape = cx.intercept_keystrokes(move |event, window, cx| {
@@ -614,6 +948,9 @@ impl Launcher {
                 cx.stop_propagation();
             }
         });
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            view.dismiss_if_blurred(window, cx);
+        });
         let mut launcher = Self {
             _apps_changed: cx.observe(&apps, |_, _, cx| cx.notify()),
             apps,
@@ -625,8 +962,9 @@ impl Launcher {
             window_size: None,
             _query_changed: query_changed,
             _escape: escape,
-            files: Vec::new(),
-            attached_text: None,
+            _activation: activation,
+            text_target_probe: None,
+            ai_card: None,
             portable_dirs: Vec::new(),
             editing_app: None,
             alias_input,
@@ -642,23 +980,215 @@ impl Launcher {
         self.query_input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    pub(crate) fn prepare_open(
+        &mut self,
+        hidden_at: Option<std::time::Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_card = None;
+        let keep = match self.apps.read(cx).state.keep_input {
+            KeepInput::Clear => false,
+            // Pane measures its one-minute setting from when the launcher was hidden.
+            KeepInput::OneMinute => hidden_at
+                .is_some_and(|hidden| hidden.elapsed() < std::time::Duration::from_secs(60)),
+            KeepInput::Always => true,
+        };
+        self.text_target_probe = None;
+        let had_attachment_rows = self.apps.update(cx, |model, _| {
+            let had_image = model.image_attachment.take().is_some();
+            let had_files = !model.attached_files.is_empty();
+            model.attached_files.clear();
+            let had_target = model.text_target.take().is_some();
+            let had_text = model.attached_text.take().is_some();
+            had_image || had_files || had_target || had_text
+        });
+        let had_query = !self.query_input.read(cx).value().is_empty();
+        if !keep && had_query {
+            self.query_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if had_attachment_rows || !keep && had_query {
+            self.refresh_attachment_query(window, cx);
+        }
+        self.focus(window, cx);
+        if keep && had_query {
+            self.query_input
+                .update(cx, |input, cx| input.select_all(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_if_blurred(&self, window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            && platform::visible(window)
+            && !platform::has_foreground(window)
+            && self.apps.read(cx).state.hide_on_blur
+            && !app::clipboard_over_launcher(cx)
+            && !self
+                .ai_card
+                .as_ref()
+                .is_some_and(launcher_ai::Card::pasting)
+        {
+            app::dismiss(window, cx, false);
+        }
+    }
+
+    pub(crate) fn auto_attach_seconds(&self, cx: &App) -> u64 {
+        self.apps.read(cx).state.auto_attach_seconds
+    }
+
+    pub(crate) fn use_clipboard_entry(
+        &mut self,
+        entry: clipboard::Entry,
+        fill_short_query: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.files {
+            self.attach_files(
+                entry
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect(),
+                window,
+                cx,
+            );
+        } else if let Some(image) = entry.image {
+            match image::image_dimensions(&image) {
+                Ok((width, height)) => {
+                    self.text_target_probe = None;
+                    let label = crate::i18n::tr("图片", "Image");
+                    self.apps.update(cx, |model, _| {
+                        model.attached_files.clear();
+                        model.text_target = None;
+                        model.attached_text = None;
+                        model.image_attachment = Some(ImageAttachment {
+                            path: image,
+                            label: format!("{label} {width}×{height}"),
+                            copied_at: entry.copied_at,
+                        });
+                    });
+                    self.refresh_attachment_query(window, cx);
+                    self.focus(window, cx);
+                }
+                Err(error) => {
+                    self.apps.update(cx, |model, cx| {
+                        model.error = Some(format!("Could not read clipboard image: {error}"));
+                        cx.notify();
+                    });
+                }
+            }
+        } else {
+            let text = entry.text.trim();
+            // Pane fills the query only for nonempty single-line text up to 100 UTF-16 units.
+            if fill_short_query
+                && !text.is_empty()
+                && text.encode_utf16().count() <= 100
+                && !text.contains(['\r', '\n'])
+            {
+                self.text_target_probe = None;
+                self.apps.update(cx, |model, _| {
+                    model.attached_files.clear();
+                    model.image_attachment = None;
+                    model.text_target = None;
+                    model.attached_text = None;
+                });
+                let input = self.query_input.clone();
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+                self.on_query_input(&input, &InputEvent::Change, window, cx);
+                self.focus(window, cx);
+                cx.notify();
+            } else {
+                self.attach_text(entry.text, window, cx);
+            }
+        }
+    }
+
     pub fn attach_files(
         &mut self,
         files: Vec<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.files = files;
-        self.attached_text = None;
+        self.apps.update(cx, |model, _| {
+            model.attached_files = files;
+            model.image_attachment = None;
+            model.text_target = None;
+            model.attached_text = None;
+        });
+        self.text_target_probe = None;
+        self.refresh_attachment_query(window, cx);
         self.focus(window, cx);
         cx.notify();
     }
 
     pub fn attach_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.attached_text = Some(text);
-        self.files.clear();
+        self.clear_attachment(window, cx);
+        let probe_text = text.clone();
+        let detect = cx.background_spawn(async move {
+            let path = platform::selection::selection_open_target(&probe_text)?;
+            let kind = if path
+                .to_str()
+                .is_some_and(|path| path.starts_with("http://") || path.starts_with("https://"))
+            {
+                TextTargetKind::Web
+            } else if path.is_dir() {
+                TextTargetKind::Folder
+            } else {
+                TextTargetKind::File
+            };
+            Some(TextTarget { path, kind })
+        });
+        let settings = app::host_settings(cx);
+        self.apps.update(cx, |model, _| {
+            model.attached_text = Some(TextAttachment {
+                text,
+                ai_enabled: settings.module_enabled(crate::settings::ModuleId::Ai),
+                notes_enabled: settings.module_enabled(crate::settings::ModuleId::Notes),
+            });
+        });
+        self.refresh_attachment_query(window, cx);
+        self.text_target_probe = Some(cx.spawn(async move |view, cx| {
+            if let Some(target) = detect.await {
+                let _ = view.update(cx, |view, cx| {
+                    view.apps.update(cx, |model, cx| {
+                        model.text_target = Some(target);
+                        model.rebuild_rows();
+                        model.selected = (!model.rows.is_empty()).then_some(0);
+                        cx.notify();
+                    });
+                });
+            }
+        }));
         self.focus(window, cx);
         cx.notify();
+    }
+
+    fn refresh_attachment_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.query_input.clone();
+        self.on_query_input(&input, &InputEvent::Change, window, cx);
+        cx.notify();
+    }
+
+    fn clear_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.text_target_probe = None;
+        let had_rows = self.apps.update(cx, |model, _| {
+            let had_image = model.image_attachment.take().is_some();
+            let had_files = !model.attached_files.is_empty();
+            model.attached_files.clear();
+            let had_target = model.text_target.take().is_some();
+            let had_text = model.attached_text.take().is_some();
+            had_image || had_files || had_target || had_text
+        });
+        if had_rows {
+            self.refresh_attachment_query(window, cx);
+        }
+        cx.notify();
+        had_rows
     }
 
     pub fn reload_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,6 +1213,10 @@ impl Launcher {
 
     pub(crate) fn shortcuts<'a>(&self, cx: &'a App) -> &'a [launcher::Shortcut] {
         &self.apps.read(cx).shortcuts
+    }
+
+    pub(crate) fn shortcut_icon<'a>(&self, id: &str, cx: &'a App) -> Option<&'a PathBuf> {
+        self.apps.read(cx).icons.get(id)
     }
 
     pub fn set_index(
@@ -742,10 +1276,10 @@ impl Launcher {
     }
 
     fn effective_text(&self, cx: &App) -> Option<String> {
-        if let Some(text) = &self.attached_text
-            && !text.trim().is_empty()
+        if let Some(text) = &self.apps.read(cx).attached_text
+            && !text.text.trim().is_empty()
         {
-            return Some(text.clone());
+            return Some(text.text.clone());
         }
         let q = self.apps.read(cx).query.trim().to_owned();
         (!q.is_empty()).then_some(q)
@@ -757,10 +1291,6 @@ impl Launcher {
             1 => {
                 app::dismiss(window, cx, true);
                 app::open_translation(text, cx);
-            }
-            2 => {
-                app::dismiss(window, cx, true);
-                app::open_ai(text, cx);
             }
             3 => {
                 let query = text.unwrap_or_default();
@@ -797,7 +1327,9 @@ impl Launcher {
                 directories: true,
                 files: false,
                 multiple: false,
-                prompt: Some("Add portable apps folder".into()),
+                prompt: Some(
+                    crate::i18n::tr("添加便携应用文件夹", "Add portable apps folder").into(),
+                ),
             })
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -868,7 +1400,13 @@ impl Launcher {
                 directories: true,
                 files: false,
                 multiple: false,
-                prompt: Some("Select a folder containing a plugin manifest".into()),
+                prompt: Some(
+                    crate::i18n::tr(
+                        "选择包含插件清单的文件夹",
+                        "Select a folder containing a plugin manifest",
+                    )
+                    .into(),
+                ),
             })
         });
         let completed_change = change.clone();
@@ -903,7 +1441,10 @@ impl Launcher {
                 {
                     let message = match plugins::enable(plugin, false) {
                         Ok(()) => error,
-                        Err(rollback) => format!("{error}; could not disable plugin: {rollback}"),
+                        Err(rollback) => crate::i18n::tr_format!(
+                            "{error}，无法停用插件：{rollback}",
+                            "{error}; could not disable plugin: {rollback}"
+                        ),
                     };
                     result = Err(std::io::Error::other(message).into());
                 }
@@ -955,23 +1496,37 @@ pub(crate) fn apply_appearance(window: &mut Window, cx: &mut App) {
     } else {
         settings.glass_light
     };
-    let alpha = ((glass.tint_opacity.clamp(0.1, 1.0)) * 255.0) as u32;
-    let tint = if dark {
-        0x1C1C2000 | alpha
-    } else {
-        0xF6F6F800 | alpha
-    };
     if matches!(settings.theme, crate::settings::ThemeMode::System) {
         Theme::sync_system_appearance(Some(window), cx);
+        crate::app::window_host::apply_pane_tokens(&settings, cx);
     }
-    Theme::update(cx, |theme| {
-        theme.tokens.background = Hsla::from(rgba(tint)).into();
-    });
     platform::host::apply_glass(window, dark, glass.backdrop, settings.panel_radius > 0.0);
 }
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::refresh_placeholder!(
+            self.alias_input,
+            crate::i18n::tr("别名，例如 wx", "Alias e.g. wx"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.hotkey_input,
+            crate::i18n::tr("快捷键，例如 Ctrl+Alt+1", "Hotkey e.g. Ctrl+Alt+1",),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.query_input,
+            launcher_layout::search_placeholder(),
+            window,
+            cx
+        );
+
+        if self.ai_card.is_some() {
+            return self.render_ai_card(window, cx);
+        }
         self.result_bands = launcher_layout::bands(self.apps.read(cx));
         let model = self.apps.read(cx);
         let loading = model.loading;
@@ -1031,12 +1586,6 @@ impl Render for Launcher {
                 {
                     app::dismiss(window, cx, true);
                     app::open_translation(Some(rest.trim().to_owned()), cx);
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("ai ")
-                    .or_else(|| trimmed.strip_prefix('?'))
-                {
-                    app::dismiss(window, cx, true);
-                    app::open_ai(Some(rest.trim().to_owned()), cx);
                 } else {
                     let mut matches = model
                         .plugins
@@ -1064,10 +1613,6 @@ impl Render for Launcher {
             .on_action(cx.listener(|view, _: &LauncherTranslate, window, cx| {
                 app::dismiss(window, cx, true);
                 app::open_translation(view.effective_text(cx), cx);
-            }))
-            .on_action(cx.listener(|view, _: &LauncherChat, window, cx| {
-                app::dismiss(window, cx, true);
-                app::open_ai(view.effective_text(cx), cx);
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
@@ -1118,15 +1663,15 @@ impl Render for Launcher {
                             .gap_1()
                             .when_some(selected_plugin.filter(|(_, hit)| !hit.actions.is_empty()), |bar, (plugin, hit)| {
                                 let launcher = launcher.clone();
-                                let has_text = self.attached_text.is_some();
-                                let has_files = !self.files.is_empty();
+                                let has_text = self.apps.read(cx).attached_text.is_some();
+                                let has_files = !self.apps.read(cx).attached_files.is_empty();
                                 bar.child(
                                     Button::new("plugin-hit-actions")
                                         .icon(IconName::Ellipsis)
                                         .ghost()
                                         .disabled(plugin_busy)
-                                        .tooltip("Plugin result actions")
-                                        .accessibility_label("Plugin result actions")
+                                        .tooltip(crate::i18n::tr("插件结果操作", "Plugin result actions"))
+                                        .accessibility_label(crate::i18n::tr("插件结果操作", "Plugin result actions"))
                                         .dropdown_menu(move |menu, _, _| {
                                             hit.actions.iter().fold(menu, |menu, action| {
                                                 let kind = action.attachment;
@@ -1144,12 +1689,13 @@ impl Render for Launcher {
                                                         let _ = launcher.update(cx, |view, cx| {
                                                             let attachment = match kind {
                                                                 Some(plugins::AttachmentKind::Text) => {
-                                                                    let Some(text) = view.attached_text.clone() else { return };
-                                                                    Some(plugins::LauncherAttachment::Text { text })
+                                                                    let Some(text) = view.apps.read(cx).attached_text.as_ref() else { return };
+                                                                    Some(plugins::LauncherAttachment::Text { text: text.text.clone() })
                                                                 }
                                                                 Some(plugins::AttachmentKind::Files) => {
-                                                                    if view.files.is_empty() { return; }
-                                                                    Some(plugins::LauncherAttachment::Files { paths: view.files.clone() })
+                                                                    let paths = &view.apps.read(cx).attached_files;
+                                                                    if paths.is_empty() { return; }
+                                                                    Some(plugins::LauncherAttachment::Files { paths: paths.clone() })
                                                                 }
                                                                 None => None,
                                                             };
@@ -1191,9 +1737,9 @@ impl Render for Launcher {
                                             let admin_path = admin_path.clone();
                                             menu.item(
                                                 PopupMenuItem::new(if pinned {
-                                                    "Unpin from home (Ctrl+P)"
+                                                    crate::i18n::tr("取消固定到首页（Ctrl+P）", "Unpin from home (Ctrl+P)")
                                                 } else {
-                                                    "Pin to home (Ctrl+P)"
+                                                    crate::i18n::tr("固定到首页（Ctrl+P）", "Pin to home (Ctrl+P)")
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     apps_pin.update(cx, |list, cx| {
@@ -1205,14 +1751,14 @@ impl Render for Launcher {
                                                 }),
                                             )
                                             .item(
-                                                PopupMenuItem::new("Open containing folder").on_click(
+                                                PopupMenuItem::new(crate::i18n::tr("打开所在文件夹", "Open containing folder")).on_click(
                                                     move |_, _, _| {
                                                         let _ = platform::host::reveal_in_explorer(&open_path);
                                                     },
                                                 ),
                                             )
                                             .item(
-                                                PopupMenuItem::new("Run as administrator (Ctrl+Enter)")
+                                                PopupMenuItem::new(crate::i18n::tr("以管理员身份运行（Ctrl+Enter）", "Run as administrator (Ctrl+Enter)"))
                                                     .on_click(move |_, window, cx| {
                                                         if platform::host::open_target(
                                                             &admin_path.to_string_lossy(),
@@ -1225,7 +1771,7 @@ impl Render for Launcher {
                                                         }
                                                     }),
                                             )
-                                            .item(PopupMenuItem::new("Set alias / hotkey...").on_click(
+                                            .item(PopupMenuItem::new(crate::i18n::tr("设置别名或快捷键…", "Set alias / hotkey...")).on_click(
                                                 {
                                                     let launcher = launcher_for_app.clone();
                                                     let app_id = app_id.clone();
@@ -1239,7 +1785,7 @@ impl Render for Launcher {
                                                     }
                                                 },
                                             ))
-                                            .item(PopupMenuItem::new("Hide from launcher").on_click(
+                                            .item(PopupMenuItem::new(crate::i18n::tr("从启动器隐藏", "Hide from launcher")).on_click(
                                                 move |_, _, cx| {
                                                     apps_hide.update(cx, |list, cx| {
                                                         list.state.hide(&hide_id);
@@ -1262,12 +1808,12 @@ impl Render for Launcher {
                                     .icon(IconName::LayoutDashboard)
                                     .ghost()
                                     .disabled(self.managing_plugins)
-                                    .tooltip("Manage plugins")
-                                    .accessibility_label("Manage plugins")
+                                    .tooltip(crate::i18n::tr("管理插件", "Manage plugins"))
+                                    .accessibility_label(crate::i18n::tr("管理插件", "Manage plugins"))
                                     .dropdown_menu(move |menu, _, _| {
                                         let install = plugin_launcher.clone();
                                         let menu = menu
-                                            .item(PopupMenuItem::new("Install plugin folder").on_click(
+                                            .item(PopupMenuItem::new(crate::i18n::tr("安装插件文件夹", "Install plugin folder")).on_click(
                                                 move |_, window, cx| {
                                                     let _ = install.update(cx, |launcher, cx| {
                                                         launcher.manage_plugins(
@@ -1278,7 +1824,7 @@ impl Render for Launcher {
                                                     });
                                                 },
                                             ))
-                                            .item(PopupMenuItem::new("Reload plugins").on_click(
+                                            .item(PopupMenuItem::new(crate::i18n::tr("重新加载插件", "Reload plugins")).on_click(
                                                 move |_, window, cx| {
                                                     app::dismiss(window, cx, false);
                                                     app::settings_view::reload_from_launcher(cx);
@@ -1288,21 +1834,20 @@ impl Render for Launcher {
                                             let enable = plugin_launcher.clone();
                                             let enabled = plugin.enabled();
                                             let permissions = if plugin.manifest.permissions.is_empty() {
-                                                "no host permissions".to_owned()
+                                                crate::i18n::tr("无宿主权限", "no host permissions").to_owned()
                                             } else {
                                                 plugin.manifest.permissions.join(", ")
                                             };
                                             let label = if enabled {
-                                                format!("Disable {}", plugin.manifest.name)
+                                                crate::i18n::tr_format!("停用 {}", "Disable {}", plugin.manifest.name)
                                             } else {
-                                                format!(
-                                                    "Enable {} ({permissions}, runs as your user)",
+                                                crate::i18n::tr_format!("启用 {}（{permissions}，以当前用户身份运行）", "Enable {} ({permissions}, runs as your user)",
                                                     plugin.manifest.name
                                                 )
                                             };
                                             let remove = plugin.clone();
                                             let remove_label =
-                                                format!("Uninstall {}", remove.manifest.name);
+                                                crate::i18n::tr_format!("卸载 {}", "Uninstall {}", remove.manifest.name);
                                             let toggle = plugin.clone();
                                             let menu = menu
                                                 .item(PopupMenuItem::new(label).on_click(
@@ -1382,11 +1927,11 @@ impl Render for Launcher {
                                     .icon(IconName::FolderOpen)
                                     .ghost()
                                     .disabled(loading)
-                                    .tooltip("Manage portable apps folders")
-                                    .accessibility_label("Manage portable apps folders")
+                                    .tooltip(crate::i18n::tr("管理便携应用目录", "Manage portable apps folders"))
+                                    .accessibility_label(crate::i18n::tr("管理便携应用目录", "Manage portable apps folders"))
                                     .dropdown_menu(move |menu, _, _| {
                                         let add = launcher.clone();
-                                        let menu = menu.item(PopupMenuItem::new("Add folder").on_click(
+                                        let menu = menu.item(PopupMenuItem::new(crate::i18n::tr("添加文件夹", "Add folder")).on_click(
                                             move |_, window, cx| {
                                                 let _ = add.update(cx, |launcher, cx| {
                                                     launcher.change_portable_directory(None, window, cx)
@@ -1397,7 +1942,7 @@ impl Render for Launcher {
                                             let launcher = launcher.clone();
                                             let path = path.clone();
                                             menu.item(
-                                                PopupMenuItem::new(format!("Remove {}", path.display()))
+                                                PopupMenuItem::new(crate::i18n::tr_format!("移除 {}", "Remove {}", path.display()))
                                                     .on_click(move |_, window, cx| {
                                                         let _ = launcher.update(cx, |launcher, cx| {
                                                             launcher.change_portable_directory(
@@ -1413,55 +1958,6 @@ impl Render for Launcher {
                             ),
                     ),
                 )))
-            .when(self.attached_text.is_some(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .px_1()
-                        .child(
-                            Button::new("action-translate")
-                                .ghost()
-                                .label("Alt+1 Translate")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.run_text_action(1, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("action-ai")
-                                .ghost()
-                                .label("Alt+2 Ask AI")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.run_text_action(2, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("action-files")
-                                .ghost()
-                                .label("Alt+3 Files")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.run_text_action(3, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("action-web")
-                                .ghost()
-                                .label("Alt+4 Web")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.run_text_action(4, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("action-dict")
-                                .ghost()
-                                .label("Alt+5 Dict")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.run_text_action(5, window, cx)
-                                })),
-                        ),
-                )
-            })
             .when_some(plugin_preview, |panel, preview| {
                 panel.child(
                     div()
@@ -1475,44 +1971,6 @@ impl Render for Launcher {
                         .child(preview),
                 )
             })
-            .when(!self.files.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("copy-attachment-paths")
-                                        .icon(IconName::Copy)
-                                        .ghost()
-                                        .tooltip("Copy file paths")
-                                        .accessibility_label("Copy file paths")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                super_panel::file_text(&view.files, false),
-                                            ));
-                                        })),
-                                )
-                                .child(
-                                    Button::new("copy-attachment-names")
-                                        .icon(IconName::FileText)
-                                        .ghost()
-                                        .tooltip("Copy file names")
-                                        .accessibility_label("Copy file names")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                super_panel::file_text(&view.files, true),
-                                            ));
-                                        })),
-                                )
-                        ),
-                )
-            })
             .when_some(self.editing_app.clone(), |panel, (app_id, app_name)| {
                 panel.child(
                     div()
@@ -1523,7 +1981,7 @@ impl Render for Launcher {
                         .child(div().text_xs().child(format!("{app_name}:")))
                         .child(div().w(px(110.)).child(Input::new(&self.alias_input)))
                         .child(div().w(px(125.)).child(Input::new(&self.hotkey_input)))
-                        .child(Button::new("save-app-meta").label("Save").on_click(
+                        .child(Button::new("save-app-meta").label(crate::i18n::tr("保存", "Save")).on_click(
                             cx.listener(move |view, _, _, cx| {
                                 let alias = view.alias_input.read(cx).value().trim().to_owned();
                                 let hk_text = view.hotkey_input.read(cx).value().trim().to_owned();
@@ -1559,7 +2017,15 @@ impl Render for Launcher {
             })
             )
             .when_some(error, |panel, error| {
-                panel.child(div().px_3().text_sm().child(error))
+                panel.child(
+                    div()
+                        .id("launcher-status")
+                        .role(Role::Status)
+                        .aria_label(error.clone())
+                        .px_3()
+                        .text_sm()
+                        .child(error),
+                )
             })
             .when_some(plugin_error, |panel, message| {
                 panel.child(div().id("launcher-plugin-status").role(Role::Status)
@@ -1577,13 +2043,16 @@ impl Render for CardProbe {
                 .flex()
                 .justify_between()
                 .items_center()
-                .child("spark233 Desktop Card Preview")
+                .child(crate::i18n::tr(
+                    "spark233 桌面卡片预览",
+                    "spark233 Desktop Card Preview",
+                ))
                 .child(
                     Button::new("close")
                         .icon(IconName::Close)
                         .ghost()
-                        .accessibility_label("Close")
-                        .tooltip("Close")
+                        .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                        .tooltip(crate::i18n::tr("关闭", "Close"))
                         .on_click(|_, window, cx| app::close_probe(window, cx)),
                 ),
         )

@@ -46,6 +46,7 @@ pub struct Dialog {
     pub save: bool,
     pub folders_only: bool,
     pub extensions: Option<Vec<String>>,
+    pub app_name: String,
 }
 
 pub struct Entry {
@@ -285,15 +286,23 @@ unsafe extern "system" fn dialog_changed(
     bounds: RECT,
     flags: i32,
     content: *const u16,
-    _: *const u16,
+    app: *const u16,
 ) {
-    if window.is_null() {
-        send_event(Event::Dialog(None));
-        return;
-    }
+    let dialog = (!window.is_null()).then(|| describe_dialog(window, bounds, flags, content, app));
+    send_event(Event::Dialog(dialog));
+}
+
+fn describe_dialog(
+    window: HWND,
+    bounds: RECT,
+    flags: i32,
+    content: *const u16,
+    app: *const u16,
+) -> Dialog {
     let wide = PCWSTR(content);
+    let app = PCWSTR(app);
     let filter = String::from_utf16_lossy(unsafe { wide.as_wide() });
-    let dialog = Dialog {
+    Dialog {
         window: window as usize,
         bounds,
         foreground: flags & 1 != 0,
@@ -301,8 +310,8 @@ unsafe extern "system" fn dialog_changed(
         save: flags & 4 != 0,
         folders_only: flags & 8 != 0,
         extensions: extensions(&filter),
-    };
-    send_event(Event::Dialog(Some(dialog)));
+        app_name: String::from_utf16_lossy(unsafe { app.as_wide() }),
+    }
 }
 
 fn extensions(filter: &str) -> Option<Vec<String>> {

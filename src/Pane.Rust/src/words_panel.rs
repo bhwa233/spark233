@@ -3,9 +3,14 @@ use crate::{
     words::{self, Join, Split},
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::BTreeSet;
@@ -17,6 +22,12 @@ pub enum Source {
 }
 
 pub struct WordsPanel {
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    cursor: usize,
+    anchor: Option<usize>,
+    shift_base: Option<BTreeSet<usize>>,
+    keyboard: bool,
     split: Option<Split>,
     selected: BTreeSet<usize>,
     drag: Option<(usize, bool, BTreeSet<usize>)>,
@@ -28,8 +39,14 @@ pub struct WordsPanel {
 }
 
 impl WordsPanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            cursor: 0,
+            anchor: None,
+            shift_base: None,
+            keyboard: false,
             split: None,
             selected: BTreeSet::new(),
             drag: None,
@@ -54,6 +71,11 @@ impl WordsPanel {
         self.drag = None;
         self.selected.clear();
         self.split = None;
+        self.cursor = 0;
+        self.anchor = None;
+        self.shift_base = None;
+        self.keyboard = false;
+        self.scroll.set_offset(point(px(0.), px(0.)));
         let read = cx.background_spawn(async move {
             let text = match source {
                 Source::ForegroundSelection => match platform::selection::selected_text() {
@@ -81,6 +103,7 @@ impl WordsPanel {
                     if !platform::visible(window) {
                         app::show_words_window(window, cx);
                     }
+                    view.focus.focus(window, cx);
                     cx.notify();
                 });
             });
@@ -89,21 +112,84 @@ impl WordsPanel {
     }
 
     fn select_range(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some((anchor, include, base)) = &self.drag
-            && let Some(split) = &self.split
-        {
-            self.selected.clone_from(base);
-            let (first, last) = ((*anchor).min(index), (*anchor).max(index));
-            for (index, piece) in (first..=last).zip(&split.pieces[first..=last]) {
-                if first != last && !self.punctuation && piece.punctuation {
-                    self.selected.remove(&index);
-                } else if *include {
-                    self.selected.insert(index);
-                } else {
-                    self.selected.remove(&index);
-                }
-            }
+        if let Some((anchor, include, base)) = self.drag.clone() {
+            self.cursor = index;
+            self.set_range(anchor, index, include, base, anchor == index);
             cx.notify();
+        }
+    }
+
+    fn set_range(
+        &mut self,
+        anchor: usize,
+        index: usize,
+        include: bool,
+        base: BTreeSet<usize>,
+        single: bool,
+    ) {
+        let Some(split) = &self.split else { return };
+        self.selected = base;
+        let (first, last) = (anchor.min(index), anchor.max(index));
+        for (index, piece) in (first..=last).zip(&split.pieces[first..=last]) {
+            if include && (single || self.punctuation || !piece.punctuation) {
+                self.selected.insert(index);
+            } else {
+                self.selected.remove(&index);
+            }
+        }
+    }
+
+    fn move_cursor(&mut self, key: &str, extend: bool) {
+        let Some(split) = &self.split else { return };
+        let count = split.pieces.len();
+        if count == 0 {
+            return;
+        }
+        let next = match key {
+            "left" => self.cursor.saturating_sub(1),
+            "right" => (self.cursor + 1).min(count - 1),
+            _ => {
+                let Some(origin) = self.scroll.bounds_for_item(self.cursor) else {
+                    return;
+                };
+                let center = origin.center();
+                (0..count)
+                    .filter_map(|index| {
+                        let bounds = self.scroll.bounds_for_item(index)?;
+                        let dy = bounds.top() - origin.top();
+                        if (key == "down" && dy <= px(4.)) || (key == "up" && dy >= px(-4.)) {
+                            return None;
+                        }
+                        let distance = f32::from(dy).abs() * 4.
+                            + f32::from(bounds.center().x - center.x).abs();
+                        Some((index, distance))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(self.cursor, |(index, _)| index)
+            }
+        };
+        if extend {
+            let anchor = *self.anchor.get_or_insert(self.cursor);
+            let base = self
+                .shift_base
+                .get_or_insert_with(|| self.selected.clone())
+                .clone();
+            self.set_range(anchor, next, true, base, false);
+        } else {
+            self.shift_base = None;
+        }
+        self.cursor = next;
+        self.keyboard = true;
+        self.scroll.scroll_to_item(next);
+    }
+
+    fn send(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(split) = &self.split {
+            let text = split.joined(&self.selected, self.join);
+            if !text.is_empty() {
+                self.hide(window, cx);
+                app::launcher_text(text, cx);
+            }
         }
     }
 
@@ -111,6 +197,28 @@ impl WordsPanel {
         self.loading = None;
         self.drag = None;
         app::dismiss(window, cx, true);
+    }
+
+    fn copy(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(split) = self.split.as_ref() else {
+            return;
+        };
+        let plain = split.joined(&self.selected, self.join);
+        if plain.is_empty() {
+            return;
+        }
+        let result = platform::clipboard::prepare(clipboard::Content::Text {
+            plain,
+            html: None,
+            rtf: None,
+        })
+        .and_then(|content| platform::clipboard::write(window, content));
+        match result {
+            Ok(()) if self.close_after_copy => self.hide(window, cx),
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
     }
 }
 
@@ -127,11 +235,65 @@ impl Render for WordsPanel {
             .is_some_and(|split| !split.pieces.is_empty());
         div()
             .id("words-panel")
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.alt || key.modifiers.platform {
+                    return;
+                }
+                match (key.key.as_str(), key.modifiers.control) {
+                    ("left" | "right" | "up" | "down", false) => {
+                        this.move_cursor(&key.key, key.modifiers.shift)
+                    }
+                    ("space", false)
+                        if this
+                            .split
+                            .as_ref()
+                            .is_some_and(|split| !split.pieces.is_empty()) =>
+                    {
+                        this.keyboard = true;
+                        this.anchor = Some(this.cursor);
+                        this.shift_base = None;
+                        if !this.selected.remove(&this.cursor) {
+                            this.selected.insert(this.cursor);
+                        }
+                    }
+                    ("tab", false)
+                        if app::host_settings(cx)
+                            .module_enabled(crate::settings::ModuleId::Launcher) =>
+                    {
+                        this.send(window, cx)
+                    }
+                    ("escape", false) if !this.selected.is_empty() => {
+                        this.selected.clear();
+                        this.drag = None;
+                        this.anchor = None;
+                        this.shift_base = None;
+                    }
+                    ("escape", false) | ("w", true) => this.hide(window, cx),
+                    ("a", true) => {
+                        if let Some(split) = &this.split {
+                            this.selected = (0..split.pieces.len()).collect();
+                            this.anchor = Some(0);
+                            this.shift_base = None;
+                        }
+                    }
+                    ("enter", false) | ("c", true) => this.copy(window, cx),
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                if !event.modifiers.shift {
+                    this.shift_base = None;
+                }
+            }))
             .size_full()
+            .bg(cx.theme().background)
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
@@ -141,11 +303,7 @@ impl Render for WordsPanel {
                 cx.listener(|this, _, _, _| this.drag = None),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child("Words")
+                app::chrome::secondary_header(IconName::Type, crate::i18n::tr("分词", "Words"), cx)
                     .child(
                         div()
                             .flex()
@@ -154,8 +312,11 @@ impl Render for WordsPanel {
                                 Button::new("load-clipboard")
                                     .icon(IconName::Clipboard)
                                     .ghost()
-                                    .tooltip("Load clipboard")
-                                    .accessibility_label("Load clipboard")
+                                    .tooltip(crate::i18n::tr("读取剪贴板", "Load clipboard"))
+                                    .accessibility_label(crate::i18n::tr(
+                                        "读取剪贴板",
+                                        "Load clipboard",
+                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load(Source::Clipboard, window, cx)
                                     })),
@@ -164,8 +325,8 @@ impl Render for WordsPanel {
                                 Button::new("close-words")
                                     .icon(IconName::X)
                                     .ghost()
-                                    .tooltip("Close")
-                                    .accessibility_label("Close words")
+                                    .tooltip(crate::i18n::tr("关闭", "Close"))
+                                    .accessibility_label(crate::i18n::tr("关闭分词", "Close words"))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.hide(window, cx)),
                                     ),
@@ -174,62 +335,123 @@ impl Render for WordsPanel {
             )
             .child(
                 div()
-                    .id("word-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
                     .child(
-                        div().flex().flex_wrap().gap_1().children(
-                            self.split
-                                .iter()
-                                .flat_map(|split| {
-                                    split.pieces.iter().enumerate().map(move |(index, piece)| {
-                                        (index, &split.source[piece.range.clone()])
-                                    })
-                                })
-                                .map(|(index, text)| {
-                                    let selected = self.selected.contains(&index);
-                                    Button::new(("word", index))
-                                        .label(text.to_owned())
-                                        .when(!selected, |button| button.ghost())
-                                        .toggled(selected)
-                                        .on_click(cx.listener(move |this, event, _, cx| {
-                                            // Mouse selection happens on press so it can extend as the pointer moves.
-                                            if !matches!(event, ClickEvent::Mouse(_)) {
-                                                if !this.selected.remove(&index) {
-                                                    this.selected.insert(index);
-                                                }
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.drag = Some((
-                                                    index,
-                                                    !this.selected.contains(&index),
-                                                    this.selected.clone(),
-                                                ));
-                                                this.select_range(index, cx);
-                                            }),
-                                        )
-                                        .on_mouse_move(cx.listener(
-                                            move |this, event: &MouseMoveEvent, _, cx| {
-                                                if event.pressed_button == Some(MouseButton::Left) {
-                                                    this.select_range(index, cx);
-                                                }
+                        div()
+                            .id("word-list")
+                            .flex_1()
+                            .min_h_0()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().group_box)
+                            .p_4()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_start()
+                            .content_start()
+                            .children(
+                                self.split
+                                    .iter()
+                                    .flat_map(|split| {
+                                        split.pieces.iter().enumerate().map(
+                                            move |(index, piece)| {
+                                                (index, &split.source[piece.range.clone()])
                                             },
+                                        )
+                                    })
+                                    .map(|(index, text)| {
+                                        let selected = self.selected.contains(&index);
+                                        Button::new(("word", index))
+                                            .label(text.to_owned())
+                                            .when(selected, |button| button.primary())
+                                            .when(!selected, |button| button.ghost())
+                                            .when(self.keyboard && self.cursor == index, |button| {
+                                                button.border_1().border_color(cx.theme().primary)
+                                            })
+                                            .toggled(selected)
+                                            .on_click(cx.listener(move |this, event, _, cx| {
+                                                // Mouse selection happens on press so it can extend as the pointer moves.
+                                                if !matches!(event, ClickEvent::Mouse(_)) {
+                                                    this.cursor = index;
+                                                    this.anchor = Some(index);
+                                                    this.shift_base = None;
+                                                    if !this.selected.remove(&index) {
+                                                        this.selected.insert(index);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, event: &MouseDownEvent, _, cx| {
+                                                        this.cursor = index;
+                                                        this.keyboard = false;
+                                                        this.shift_base = None;
+                                                        if event.modifiers.shift
+                                                            && let Some(anchor) = this.anchor
+                                                        {
+                                                            this.set_range(
+                                                                anchor,
+                                                                index,
+                                                                true,
+                                                                this.selected.clone(),
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        this.anchor = Some(index);
+                                                        this.drag = Some((
+                                                            index,
+                                                            !this.selected.contains(&index),
+                                                            this.selected.clone(),
+                                                        ));
+                                                        this.select_range(index, cx);
+                                                    },
+                                                ),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                move |this, event: &MouseMoveEvent, _, cx| {
+                                                    if event.pressed_button
+                                                        == Some(MouseButton::Left)
+                                                    {
+                                                        this.select_range(index, cx);
+                                                    }
+                                                },
+                                            ))
+                                    }),
+                            )
+                            .when(!has_words, |area| {
+                                area.child(if self.loading.is_some() {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Spinner::new().small())
+                                        .child(crate::i18n::tr("正在分词", "Loading words"))
+                                        .into_any_element()
+                                } else {
+                                    Empty::new()
+                                        .header(EmptyHeader::new().description(
+                                            EmptyDescription::new().child(crate::i18n::tr(
+                                                "未选择文本",
+                                                "No text selected",
+                                            )),
                                         ))
-                                }),
-                        ),
-                    )
-                    .when(!has_words, |area| {
-                        area.child(if self.loading.is_some() {
-                            "Loading words"
-                        } else {
-                            "No text selected"
-                        })
-                    }),
+                                        .into_any_element()
+                                })
+                            }),
+                    ),
             )
             .when(!joined.is_empty(), |pane| {
                 pane.child(
@@ -237,32 +459,50 @@ impl Render for WordsPanel {
                         .id("words-preview")
                         .role(Role::Group)
                         .aria_label(joined.clone())
+                        .mx_4()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().group_box)
                         .max_h(px(86.))
                         .overflow_y_scroll()
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_sm()
                         .child(joined.clone()),
                 )
             })
             .child(
                 div()
+                    .px_4()
+                    .pt_2()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
-                        div().flex().gap_1().children(
+                        ButtonGroup::new("words-join-mode").small().children(
                             [
-                                (Join::Smart, "Smart"),
-                                (Join::Space, "Space"),
-                                (Join::Line, "Line"),
+                                (Join::Smart, crate::i18n::tr("智能拼接", "Smart")),
+                                (Join::Space, crate::i18n::tr("空格拼接", "Space")),
+                                (Join::Line, crate::i18n::tr("换行拼接", "Line")),
                             ]
                             .into_iter()
                             .map(|(join, label)| {
                                 Button::new(label)
                                     .label(label)
-                                    .when(self.join != join, |button| button.ghost())
+                                    .selected(self.join == join)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.join = join;
+                                        let mut settings = app::host_settings(cx);
+                                        settings.words.join = match join {
+                                            Join::Smart => crate::settings::WordsJoinMode::Smart,
+                                            Join::Space => crate::settings::WordsJoinMode::Space,
+                                            Join::Line => crate::settings::WordsJoinMode::None,
+                                        };
+                                        this.error =
+                                            app::apply_host_settings(settings, true, cx).err();
                                         cx.notify();
                                     }))
                             }),
@@ -270,65 +510,98 @@ impl Render for WordsPanel {
                     )
                     .child(
                         Button::new("select-all-words")
-                            .label("Select all")
+                            .label(crate::i18n::tr("全选", "Select all"))
                             .ghost()
                             .disabled(!has_words)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(split) = &this.split {
                                     this.selected = (0..split.pieces.len()).collect();
+                                    this.anchor = Some(0);
+                                    this.shift_base = None;
                                     cx.notify();
                                 }
                             })),
                     )
                     .child(
                         Button::new("copy-words")
-                            .label("Copy")
+                            .primary()
+                            .label(crate::i18n::tr("复制", "Copy"))
                             .icon(IconName::Copy)
                             .disabled(joined.is_empty())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let result =
-                                    platform::clipboard::prepare(clipboard::Content::Text {
-                                        plain: joined.clone(),
-                                        html: None,
-                                        rtf: None,
-                                    })
-                                    .and_then(|content| {
-                                        platform::clipboard::write(window, content)
-                                    });
-                                match result {
-                                    Ok(()) if this.close_after_copy => this.hide(window, cx),
-                                    Ok(()) => this.error = None,
-                                    Err(error) => this.error = Some(error.to_string()),
-                                }
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                    )
+                    .when(
+                        app::host_settings(cx).module_enabled(crate::settings::ModuleId::Launcher),
+                        |bar| {
+                            bar.child(
+                                Button::new("send-words")
+                                    .label(crate::i18n::tr("发送到启动器", "Send to Launcher"))
+                                    .disabled(joined.is_empty())
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                    ),
+                            )
+                        },
                     ),
             )
             .child(
                 div()
+                    .px_4()
+                    .py_2()
                     .flex()
                     .gap_4()
                     .child(
-                        Checkbox::new("words-punctuation")
-                            .label("Include punctuation")
+                        Switch::new("words-punctuation")
+                            .label(crate::i18n::tr("包含标点", "Include punctuation"))
                             .checked(self.punctuation)
-                            .on_change(cx.listener(|this, enabled, _, cx| {
+                            .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                 this.punctuation = *enabled;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Checkbox::new("words-close-copy")
-                            .label("Close after copy")
+                        Switch::new("words-close-copy")
+                            .label(crate::i18n::tr("复制后关闭", "Close after copy"))
                             .checked(self.close_after_copy)
-                            .on_change(cx.listener(|this, enabled, _, cx| {
+                            .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                 this.close_after_copy = *enabled;
                                 cx.notify();
                             })),
                     ),
             )
             .when_some(self.error.clone(), |pane, error| {
-                pane.child(div().text_sm().child(error))
+                pane.child(Alert::error("words-error-alert", error))
             })
+            .child(
+                app::chrome::secondary_footer(cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Kbd::label("Enter"))
+                                    .child(crate::i18n::tr("复制", "Copy")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Kbd::label("Esc"))
+                                    .child(crate::i18n::tr("关闭", "Close")),
+                            ),
+                    )
+                    .child(crate::i18n::tr_format!(
+                        "{} 个词块 · {} 个字符",
+                        "{} pieces · {} chars",
+                        self.selected.len(),
+                        joined.chars().count()
+                    )),
+            )
     }
 }

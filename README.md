@@ -1,6 +1,6 @@
 # spark233
 
-spark233 是基于 Rust 和 GPUI Kit 的 Windows x64 工具箱，集成应用启动器、剪贴板历史、截图与 OCR、便签、离线词典、翻译、鼠标手势和插件。
+spark233 是基于 Rust 和 GPUI Kit 的 Windows x64 工具箱，集成应用启动器、剪贴板历史、截图与 OCR、便签、离线词典、翻译和插件。
 
 本仓库从 Pane 的 Rust 版本独立导入，包含基线提交及导入时工作区中的 spark233 改动。 [导入基线](https://github.com/bhwa233/Pane/tree/583e371b1ddab05f0b9a8ca83c6222b14799ca04) · [Pane 上游](https://github.com/LBEILC/Pane)
 

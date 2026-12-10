@@ -7,15 +7,12 @@ pub enum PaneBuiltinAction {
     NewDesktopNote,
     OpenClipboard,
     OpenLauncher,
-    OpenFiles,
-    OpenSuperSettings,
     OpenSettings,
     DesktopCardsOverview,
     CardDesktop,
     CaptureScreenshot,
     OpenTraffic,
     OpenDictionary,
-    OpenGestures,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +36,39 @@ pub struct SystemCommand {
     pub keywords: &'static [&'static str],
     pub detail: &'static str,
     pub target: CommandTarget,
+}
+
+impl SystemCommand {
+    pub fn display_name(&self) -> &str {
+        let (en, zh) = self
+            .name
+            .split_once(" / ")
+            .unwrap_or((self.name, self.name));
+        crate::i18n::tr(zh, en)
+    }
+
+    pub fn display_detail(&self) -> &str {
+        match self.detail {
+            "System command" => crate::i18n::tr("系统命令", "System command"),
+            "System tool" => crate::i18n::tr("系统工具", "System tool"),
+            "Control Panel" => crate::i18n::tr("控制面板", "Control Panel"),
+            "System Properties" => crate::i18n::tr("系统属性", "System Properties"),
+            "Windows Settings" => crate::i18n::tr("Windows 设置", "Windows Settings"),
+            "spark233 Notes" => crate::i18n::tr("spark233 便签", "spark233 Notes"),
+            "spark233 Clipboard" => crate::i18n::tr("spark233 剪贴板", "spark233 Clipboard"),
+            "spark233 Desktop Cards" => {
+                crate::i18n::tr("spark233 桌面卡片", "spark233 Desktop Cards")
+            }
+            "spark233 Card Desktop" => {
+                crate::i18n::tr("spark233 卡片工作台", "spark233 Card Desktop")
+            }
+            "spark233 Screenshots" => crate::i18n::tr("spark233 截图", "spark233 Screenshots"),
+            "spark233 Traffic" => crate::i18n::tr("spark233 流量监控", "spark233 Traffic"),
+            "spark233 Dictionary" => crate::i18n::tr("spark233 词典", "spark233 Dictionary"),
+            "spark233 Host" => crate::i18n::tr("spark233 设置中心", "spark233 Host"),
+            _ => self.detail,
+        }
+    }
 }
 
 pub const SYSTEM_COMMANDS: &[SystemCommand] = &[
@@ -257,13 +287,6 @@ pub const SYSTEM_COMMANDS: &[SystemCommand] = &[
         keywords: &["dict", "dictionary", "cd", "词典", "查词"],
         detail: "spark233 Dictionary",
         target: CommandTarget::Pane(PaneBuiltinAction::OpenDictionary),
-    },
-    SystemCommand {
-        id: "pane:gestures",
-        name: "Mouse Gesture Editor / 鼠标手势编辑",
-        keywords: &["gesture", "gestures", "ss", "手势"],
-        detail: "spark233 Gestures",
-        target: CommandTarget::Pane(PaneBuiltinAction::OpenGestures),
     },
     SystemCommand {
         id: "pane:settings",

@@ -56,39 +56,11 @@ pub enum Runtime {
 #[serde(rename_all = "camelCase", default)]
 pub struct Extensions {
     pub launcher: Vec<String>,
-    pub super_panel: bool,
-    pub super_panel_kinds: Vec<SuperSelectionKind>,
     pub panels: Vec<String>,
     pub tray_panels: Vec<String>,
     pub tab_panels: BTreeMap<String, String>,
     pub settings: Option<String>,
     pub cards: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SuperSelectionKind {
-    Text,
-    Files,
-    Image,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum SuperSelection<'a> {
-    Text { text: &'a str },
-    Files { paths: &'a [PathBuf] },
-    Image { path: &'a Path },
-}
-
-impl SuperSelection<'_> {
-    fn kind(&self) -> SuperSelectionKind {
-        match self {
-            Self::Text { .. } => SuperSelectionKind::Text,
-            Self::Files { .. } => SuperSelectionKind::Files,
-            Self::Image { .. } => SuperSelectionKind::Image,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -136,14 +108,6 @@ pub enum LauncherAttachment {
 pub enum Effect {
     Message { text: String },
     Copy { text: String },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum SuperEffect {
-    Message { text: String },
-    Copy { text: String },
-    ReplaceSelection { text: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -373,63 +337,6 @@ impl Plugin {
         let effect = self.call("launcher/action", params).await?;
         self.check_effect(&effect)?;
         Ok(effect)
-    }
-
-    pub fn offers_super_actions(&self, kind: SuperSelectionKind) -> bool {
-        let extensions = &self.manifest.extensions;
-        self.granted
-            && extensions.super_panel
-            && self.permits("selection.read")
-            && if extensions.super_panel_kinds.is_empty() {
-                kind == SuperSelectionKind::Text
-            } else {
-                extensions.super_panel_kinds.contains(&kind)
-            }
-    }
-
-    pub async fn super_actions(&self, kind: SuperSelectionKind) -> clipboard::Result<Vec<Hit>> {
-        self.check_super_access(kind)?;
-        self.call("super/actions", json!({"kind": kind})).await
-    }
-
-    pub async fn super_action(
-        &self,
-        id: &str,
-        selection: SuperSelection<'_>,
-        progress: Option<async_channel::Sender<String>>,
-    ) -> clipboard::Result<SuperEffect> {
-        let kind = selection.kind();
-        self.check_super_access(kind)?;
-        let selection = serde_json::to_value(selection)?;
-        let effect = self
-            .call_with_progress(
-                "super/action",
-                json!({"id": id, "selection": selection}),
-                progress,
-            )
-            .await?;
-        match &effect {
-            SuperEffect::Copy { .. } => self.check_authorized("clipboard.write")?,
-            SuperEffect::ReplaceSelection { .. } => {
-                if kind != SuperSelectionKind::Text {
-                    return Err(io::Error::other("Only text selections can be replaced").into());
-                }
-                self.check_authorized("selection.write")?;
-            }
-            SuperEffect::Message { .. } => {}
-        }
-        Ok(effect)
-    }
-
-    fn check_super_access(&self, kind: SuperSelectionKind) -> io::Result<()> {
-        if self.offers_super_actions(kind) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "The plugin is not authorized for this selection type",
-            ))
-        }
     }
 
     pub fn allows_view(&self, kind: ViewKind, view: &str) -> bool {
@@ -1036,63 +943,6 @@ mod tests {
         assert!(
             matches!(effect, Effect::Message { text } if text == r"Files: C:\Fixture\Second file.txt | C:\Fixture\First file.txt")
         );
-        let choices =
-            futures_lite::future::block_on(enabled.super_actions(SuperSelectionKind::Text))
-                .unwrap();
-        let selection = "Line 1\r\nLine 2";
-        let effect = futures_lite::future::block_on(enabled.super_action(
-            &choices[0].id,
-            SuperSelection::Text { text: selection },
-            None,
-        ))
-        .unwrap();
-        assert!(matches!(effect, SuperEffect::Copy { text } if text == selection));
-        let (progress, received) = async_channel::unbounded();
-        let effect = futures_lite::future::block_on(enabled.super_action(
-            &choices[1].id,
-            SuperSelection::Text { text: selection },
-            Some(progress),
-        ))
-        .unwrap();
-        assert_eq!(received.recv_blocking().unwrap(), "Rewritten: ");
-        assert!(received.recv_blocking().is_err());
-        assert!(
-            matches!(effect, SuperEffect::ReplaceSelection { text } if text == format!("Rewritten: {selection}"))
-        );
-        let first = r"C:\Fixture\First.txt";
-        let second = r"C:\Fixture\Second image.png";
-        let paths = [PathBuf::from(first), PathBuf::from(second)];
-        let choices =
-            futures_lite::future::block_on(enabled.super_actions(SuperSelectionKind::Files))
-                .unwrap();
-        let effect = futures_lite::future::block_on(enabled.super_action(
-            &choices[0].id,
-            SuperSelection::Files { paths: &paths },
-            None,
-        ))
-        .unwrap();
-        assert!(
-            matches!(effect, SuperEffect::Message { text } if text == format!("Selected paths:\n{first}\n{second}"))
-        );
-        let choices =
-            futures_lite::future::block_on(enabled.super_actions(SuperSelectionKind::Image))
-                .unwrap();
-        let effect = futures_lite::future::block_on(enabled.super_action(
-            &choices[0].id,
-            SuperSelection::Image { path: &paths[1] },
-            None,
-        ))
-        .unwrap();
-        assert!(
-            matches!(effect, SuperEffect::Message { text } if text == format!("Image path: {second}"))
-        );
-        let error = futures_lite::future::block_on(enabled.super_action(
-            "stream-rewrite",
-            SuperSelection::Files { paths: &paths },
-            None,
-        ))
-        .unwrap_err();
-        assert!(error.to_string().contains("Only text selections"));
         for (kind, title) in [
             (ViewKind::Panel, "Echo panel"),
             (ViewKind::Card, "Echo card"),
@@ -1129,15 +979,6 @@ mod tests {
         let (_session, _events) = unprivileged.start_session().unwrap();
         assert!(unprivileged.check_authorized("hotkey.register").is_err());
         assert!(!unprivileged.allows_view(ViewKind::Card, "Echo card"));
-        assert!(!unprivileged.offers_super_actions(SuperSelectionKind::Text));
-        assert!(
-            futures_lite::future::block_on(unprivileged.super_action(
-                "echo-files",
-                SuperSelection::Files { paths: &paths },
-                None
-            ),)
-            .is_err()
-        );
         let missing_attachment = futures_lite::future::block_on(unprivileged.execute(
             "deny",
             Some("text"),

@@ -1,11 +1,12 @@
 use crate::{ai, app, clipboard, platform};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -18,30 +19,33 @@ pub struct AiPanel {
     translation_model: Entity<InputState>,
     proxy: Entity<InputState>,
     key: Entity<InputState>,
-    input: Entity<TextareaState>,
-    messages: Vec<ai::Message>,
-    partial: String,
-    show_settings: bool,
     auto_translate_selection: bool,
     load: Option<Task<()>>,
-    request: Option<Task<()>>,
     error: Option<String>,
     models: Vec<String>,
 }
 
 impl AiPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("API base URL"));
-        let model = cx.new(|cx| InputState::new(window, cx).placeholder("Chat model"));
-        let translation_model =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Translation model"));
-        let proxy = cx.new(|cx| InputState::new(window, cx).placeholder("Proxy host:port"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("API 基础地址", "API base URL"))
+        });
+        let model = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("聊天模型", "Chat model"))
+        });
+        let translation_model = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("翻译模型", "Translation model"))
+        });
+        let proxy = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("代理主机:端口", "Proxy host:port"))
+        });
         let key = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API key")
+                .placeholder(crate::i18n::tr("API 密钥", "API key"))
                 .masked(true)
         });
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Message"));
         let mut view = Self {
             settings: ai::Settings::default(),
             provider: ai::Provider::default(),
@@ -51,18 +55,18 @@ impl AiPanel {
             translation_model,
             proxy,
             key,
-            input,
-            messages: Vec::new(),
-            partial: String::new(),
-            show_settings: false,
             auto_translate_selection: false,
             load: None,
-            request: None,
             error: None,
             models: Vec::new(),
         };
+        view.reload(window, cx);
+        view
+    }
+
+    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.background_spawn(async { ai::Settings::read(&clipboard::data_directory()?) });
-        view.load = Some(cx.spawn_in(window, async move |entity, cx| {
+        self.load = Some(cx.spawn_in(window, async move |entity, cx| {
             let settings = read.await;
             let _ = cx.update(|window, cx| {
                 let _ = entity.update(cx, |view, cx| {
@@ -73,37 +77,15 @@ impl AiPanel {
                             view.settings = settings;
                             view.provider = view.settings.active;
                             view.load_provider(view.provider, window, cx);
-                            view.show_settings |= !view.settings.endpoint(view.provider).has_key();
                         }
                         Err(error) => {
                             view.error = Some(error.to_string());
-                            view.show_settings = true;
                         }
                     }
                     cx.notify();
                 });
             });
         }));
-        view
-    }
-
-    pub fn show(
-        &mut self,
-        text: Option<String>,
-        settings: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if settings && !self.show_settings {
-            self.show_settings = true;
-            self.load_provider(self.settings.active, window, cx);
-        }
-        self.input.update(cx, |input, cx| {
-            if let Some(text) = text {
-                input.set_value(text, window, cx);
-            }
-            input.focus(window, cx);
-        });
         cx.notify();
     }
 
@@ -186,10 +168,8 @@ impl AiPanel {
                     view.load = None;
                     match result {
                         Ok(settings) => {
-                            view.show_settings = remove_key;
                             view.settings = settings;
                             view.key.update(cx, |key, cx| key.set_value("", window, cx));
-                            view.input.update(cx, |input, cx| input.focus(window, cx));
                         }
                         Err(error) => view.error = Some(error.to_string()),
                     }
@@ -197,68 +177,6 @@ impl AiPanel {
                 });
             });
         }));
-        cx.notify();
-    }
-
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        let endpoint = self.settings.endpoint(self.settings.active);
-        if !endpoint.has_key() {
-            self.show_settings = true;
-            cx.notify();
-            return;
-        }
-        self.error = None;
-        self.messages.push(ai::Message {
-            role: ai::Role::User,
-            text,
-        });
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.partial.clear();
-        let messages = self.messages.clone();
-        let (send, receive) = async_channel::unbounded::<String>();
-        let job = cx.background_spawn(async move {
-            ai::stream(&endpoint, &messages, None, false, |delta| {
-                send.try_send(delta)?;
-                Ok(())
-            })
-            .await
-        });
-        self.request = Some(cx.spawn_in(window, async move |view, cx| {
-            while let Ok(delta) = receive.recv().await {
-                let _ = view.update(cx, |view, cx| {
-                    view.partial.push_str(&delta);
-                    cx.notify();
-                });
-            }
-            let result = job.await;
-            let _ = view.update(cx, |view, cx| {
-                view.request = None;
-                if !view.partial.is_empty() {
-                    view.messages.push(ai::Message {
-                        role: ai::Role::Assistant,
-                        text: std::mem::take(&mut view.partial),
-                    });
-                }
-                view.error = result.err().map(|error| error.to_string());
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        self.request = None;
-        if !self.partial.is_empty() {
-            self.messages.push(ai::Message {
-                role: ai::Role::Assistant,
-                text: std::mem::take(&mut self.partial),
-            });
-        }
         cx.notify();
     }
 
@@ -272,6 +190,7 @@ impl AiPanel {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .bg(cx.theme().background)
             .flex()
             .flex_col()
             .gap_2()
@@ -299,7 +218,11 @@ impl AiPanel {
                     )
                     .child(
                         Button::new("reasoning-effort")
-                            .label(format!("Reasoning: {}", self.reasoning.name()))
+                            .label(crate::i18n::tr_format!(
+                                "推理强度：{}",
+                                "Reasoning: {}",
+                                self.reasoning.label()
+                            ))
                             .ghost()
                             .disabled(busy)
                             .dropdown_menu(move |menu, _, _| {
@@ -307,7 +230,7 @@ impl AiPanel {
                                     .into_iter()
                                     .fold(menu, |menu, selection| {
                                         let reasoning = reasoning.clone();
-                                        menu.item(PopupMenuItem::new(selection.name()).on_click(
+                                        menu.item(PopupMenuItem::new(selection.label()).on_click(
                                             move |_, _, cx| {
                                                 let _ = reasoning.update(cx, |view, cx| {
                                                     view.reasoning = selection;
@@ -341,7 +264,10 @@ impl AiPanel {
             .child(Input::new(&self.key).disabled(busy))
             .child(
                 Checkbox::new("auto-translate-selection")
-                    .label("Automatically translate foreign text in the super panel")
+                    .label(crate::i18n::tr(
+                        "超级面板自动翻译外语文本",
+                        "Automatically translate foreign text in the super panel",
+                    ))
                     .checked(self.auto_translate_selection)
                     .disabled(busy)
                     .on_click(cx.listener(|view, value: &bool, _, cx| {
@@ -355,7 +281,7 @@ impl AiPanel {
                     .gap_2()
                     .child(
                         Button::new("load-models")
-                            .label("Fetch models")
+                            .label(crate::i18n::tr("获取模型", "Fetch models"))
                             .ghost()
                             .disabled(busy)
                             .on_click(
@@ -365,12 +291,12 @@ impl AiPanel {
                     .when(!self.models.is_empty(), |row| {
                         row.child(self.model_menu(
                             "select-chat-model",
-                            "Chat model",
+                            crate::i18n::tr("聊天模型", "Chat model"),
                             self.model.clone(),
                         ))
                         .child(self.model_menu(
                             "select-translation-model",
-                            "Translation model",
+                            crate::i18n::tr("翻译模型", "Translation model"),
                             self.translation_model.clone(),
                         ))
                     }),
@@ -381,7 +307,7 @@ impl AiPanel {
                     .gap_2()
                     .child(
                         Button::new("save-ai-provider")
-                            .label("Save provider")
+                            .label(crate::i18n::tr("保存服务商", "Save provider"))
                             .disabled(busy)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.store(false, window, cx)),
@@ -390,7 +316,7 @@ impl AiPanel {
                     .when(has_key, |row| {
                         row.child(
                             Button::new("remove-ai-key")
-                                .label("Remove key")
+                                .label(crate::i18n::tr("移除密钥", "Remove key"))
                                 .ghost()
                                 .disabled(busy)
                                 .on_click(
@@ -401,7 +327,7 @@ impl AiPanel {
                     .when(self.provider == ai::Provider::ChatGptAccount, |row| {
                         row.child(
                             Button::new("chatgpt-sign-in")
-                                .label("Sign in with ChatGPT")
+                                .label(crate::i18n::tr("使用 ChatGPT 登录", "Sign in with ChatGPT"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.error = None;
@@ -422,7 +348,8 @@ impl AiPanel {
                                             view.load = None;
                                             match result {
                                                 Ok(rec) => {
-                                                    view.error = Some(format!(
+                                                    view.error = Some(crate::i18n::tr_format!(
+                                                        "已登录：{}",
                                                         "Signed in: {}",
                                                         rec.display_summary()
                                                     ))
@@ -437,15 +364,12 @@ impl AiPanel {
                         )
                         .child(
                             Button::new("chatgpt-sign-out")
-                                .label("Sign out")
+                                .label(crate::i18n::tr("退出登录", "Sign out"))
                                 .ghost()
                                 .disabled(busy)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.error = None;
                                     view.models.clear();
-                                    if view.settings.active == ai::Provider::ChatGptAccount {
-                                        view.stop(cx);
-                                    }
                                     let proxy = view.edited_endpoint(cx).proxy;
                                     let job = cx.background_spawn(async move {
                                         let data = clipboard::data_directory()?;
@@ -461,9 +385,11 @@ impl AiPanel {
                                         let _ = this.update(cx, |view, cx| {
                                             view.load = None;
                                             view.error = Some(match result {
-                                                Ok(()) => {
-                                                    "Signed out of ChatGPT account".to_owned()
-                                                }
+                                                Ok(()) => crate::i18n::tr(
+                                                    "已退出 ChatGPT 账户",
+                                                    "Signed out of ChatGPT account",
+                                                )
+                                                .to_owned(),
                                                 Err(error) => error.to_string(),
                                             });
                                             cx.notify();
@@ -502,138 +428,81 @@ impl AiPanel {
 }
 
 impl Render for AiPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.settings.endpoint(self.settings.active);
-        let running = self.request.is_some();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::i18n::refresh_placeholder!(
+            self.url,
+            crate::i18n::tr("API 基础地址", "API base URL"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.model,
+            crate::i18n::tr("聊天模型", "Chat model"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.translation_model,
+            crate::i18n::tr("翻译模型", "Translation model"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.proxy,
+            crate::i18n::tr("代理主机:端口", "Proxy host:port"),
+            window,
+            cx
+        );
+        crate::i18n::refresh_placeholder!(
+            self.key,
+            crate::i18n::tr("API 密钥", "API key"),
+            window,
+            cx
+        );
+
         crate::ui::form_with_tab_navigation()
             .size_full()
-            .p_3()
+            .capture_key_down(|event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if !key.modifiers.alt
+                    && !key.modifiers.platform
+                    && !key.modifiers.shift
+                    && ((key.key == "w" && key.modifiers.control)
+                        || (key.key == "escape" && !key.modifiers.control))
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    app::dismiss(window, cx, true);
+                }
+            })
+            .bg(cx.theme().background)
             .flex()
             .flex_col()
-            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(if self.show_settings {
-                        "AI providers".to_owned()
-                    } else {
-                        format!("{} · {}", active.provider.name(), active.model)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("ai-settings-toggle")
-                                    .icon(IconName::Settings)
-                                    .ghost()
-                                    .tooltip("Provider settings")
-                                    .accessibility_label("Provider settings")
-                                    .disabled(self.load.is_some() || running)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.show_settings = !view.show_settings;
-                                        if view.show_settings {
-                                            view.load_provider(view.settings.active, window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("ai-clear")
-                                    .icon(IconName::Trash)
-                                    .ghost()
-                                    .tooltip("Clear conversation")
-                                    .accessibility_label("Clear conversation")
-                                    .disabled(running || self.messages.is_empty())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.messages.clear();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("ai-close")
-                                    .icon(IconName::X)
-                                    .ghost()
-                                    .tooltip("Close")
-                                    .accessibility_label("Close")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.stop(cx);
-                                        app::dismiss(window, cx, true);
-                                    })),
-                            ),
-                    ),
+                app::chrome::secondary_header(
+                    IconName::Settings,
+                    crate::i18n::tr("AI 服务商", "AI providers"),
+                    cx,
+                )
+                .child(
+                    Button::new("ai-close")
+                        .icon(IconName::X)
+                        .ghost()
+                        .tooltip(crate::i18n::tr("关闭", "Close"))
+                        .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                        .on_click(|_, window, cx| app::dismiss(window, cx, true)),
+                ),
             )
-            .when(self.show_settings, |panel| {
-                panel.child(self.edit_settings(cx))
-            })
-            .when(!self.show_settings, |panel| {
-                panel
-                    .child(
-                        div()
-                            .id("ai-conversation")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .children(self.messages.iter().enumerate().map(|(index, message)| {
-                                let role = if message.role == ai::Role::User {
-                                    "You"
-                                } else {
-                                    "Assistant"
-                                };
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_sm().child(role))
-                                    .child(TextView::markdown(
-                                        ("ai-message", index),
-                                        ai::tex::render_markdown_math(&message.text),
-                                    ))
-                            }))
-                            .when(running, |conversation| {
-                                conversation.child(div().child("Assistant").child(
-                                    TextView::markdown(
-                                        "ai-streaming",
-                                        ai::tex::render_markdown_math(&self.partial),
-                                    ),
-                                ))
-                            }),
-                    )
-                    .child(
-                        div().h(px(90.)).child(
-                            Textarea::new(&self.input)
-                                .aria_label("Chat message")
-                                .size_full(),
-                        ),
-                    )
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("ai-send")
-                                .label(if running { "Stop" } else { "Send" })
-                                .disabled(self.load.is_some())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if running {
-                                        view.stop(cx);
-                                    } else {
-                                        view.send(window, cx);
-                                    }
-                                })),
-                        ),
-                    )
-            })
+            .child(div().flex_1().min_h_0().p_4().child(self.edit_settings(cx)))
             .when_some(self.error.clone(), |panel, error| {
                 panel.child(
                     div()
                         .id("ai-error")
                         .role(Role::Status)
                         .aria_label(error.clone())
-                        .text_sm()
-                        .child(error),
+                        .px(px(18.))
+                        .pb_2()
+                        .child(Alert::error("ai-error-alert", error)),
                 )
             })
     }

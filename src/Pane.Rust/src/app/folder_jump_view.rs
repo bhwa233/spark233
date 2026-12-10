@@ -9,9 +9,15 @@ use crate::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::{path::PathBuf, sync::Arc};
@@ -259,8 +265,13 @@ pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) -> Result<(), String
                 }
                 Event::Occupied(keys) => {
                     cx.update(|cx| {
-                        let msg = (keys != 0)
-                            .then(|| "The file dialog shortcut is already in use".to_owned());
+                        let msg = (keys != 0).then(|| {
+                            crate::i18n::tr(
+                                "文件对话框快捷键已被占用",
+                                "The file dialog shortcut is already in use",
+                            )
+                            .to_owned()
+                        });
                         cx.global_mut::<Runtime>().error = msg.clone();
                         if let Some(Host(_, view)) = cx.try_global::<Host>() {
                             let view = view.clone();
@@ -406,7 +417,10 @@ impl From<Entry> for SearchRow {
 
 impl SearchBar {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Inline dialog search..."));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("对话框内搜索…", "Inline dialog search..."))
+        });
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -733,13 +747,35 @@ impl Render for SearchBar {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(15.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
                     .child(div().flex_1().child(Input::new(&self.input)))
+                    .when_some(
+                        self.target
+                            .as_ref()
+                            .and_then(|DialogTarget(_, d)| d.extensions.as_ref())
+                            .filter(|exts| !exts.is_empty())
+                            .map(|exts| exts.join(", ")),
+                        |bar, filter| {
+                            bar.child(Tag::secondary().outline().rounded_full().child(filter))
+                        },
+                    )
+                    .child(div().h(px(16.)).child(Separator::vertical()))
                     .child(
                         Button::new("inline-current-folder")
                             .icon(IconName::FolderOpen)
                             .ghost()
-                            .tooltip("Jump to current Explorer folder")
-                            .accessibility_label("Jump to current Explorer folder")
+                            .tooltip(crate::i18n::tr(
+                                "跳转到当前资源管理器目录",
+                                "Jump to current Explorer folder",
+                            ))
+                            .accessibility_label(crate::i18n::tr(
+                                "跳转到当前资源管理器目录",
+                                "Jump to current Explorer folder",
+                            ))
                             .disabled(self.target.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.load_folders(true, window, cx);
@@ -749,8 +785,14 @@ impl Render for SearchBar {
                         Button::new("inline-choose-folder")
                             .icon(IconName::Clock)
                             .ghost()
-                            .tooltip("Choose a current or recent folder")
-                            .accessibility_label("Choose a current or recent folder")
+                            .tooltip(crate::i18n::tr(
+                                "选择当前或最近的目录",
+                                "Choose a current or recent folder",
+                            ))
+                            .accessibility_label(crate::i18n::tr(
+                                "选择当前或最近的目录",
+                                "Choose a current or recent folder",
+                            ))
                             .disabled(self.target.is_none())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.input.update(cx, |input, cx| {
@@ -764,14 +806,17 @@ impl Render for SearchBar {
                         Button::new("search-dialog")
                             .icon(IconName::Search)
                             .ghost()
-                            .tooltip("Open full file search")
-                            .accessibility_label("Open full file search")
+                            .tooltip(crate::i18n::tr("打开完整文件搜索", "Open full file search"))
+                            .accessibility_label(crate::i18n::tr(
+                                "打开完整文件搜索",
+                                "Open full file search",
+                            ))
                             .disabled(self.target.is_none())
                             .on_click(cx.listener(|view, _, _, cx| view.show_all(cx))),
                     ),
             )
             .when(!self.hits.is_empty(), |bar| {
-                bar.child(
+                bar.child(Separator::horizontal()).child(
                     div()
                         .id("inline-dialog-hits")
                         .flex_1()
@@ -806,7 +851,11 @@ impl Render for SearchBar {
                                 Button::new("inline-all-results")
                                     .ghost()
                                     .selected(self.selected == self.hits.len())
-                                    .label(format!("View all {} results", self.total))
+                                    .label(crate::i18n::tr_format!(
+                                        "查看全部 {} 条结果",
+                                        "View all {} results",
+                                        self.total
+                                    ))
                                     .on_click(cx.listener(|view, _, _, cx| view.show_all(cx))),
                             )
                         }),
@@ -847,14 +896,31 @@ impl View {
         let menu = HotkeySpec::parse(self.menu_hotkey.read(cx).value().as_ref());
         let mut settings = self.settings;
         self.error = match (jump, menu) {
-            (None, _) => Some("Invalid jump to current folder shortcut".to_owned()),
-            (_, None) => Some("Invalid choose a folder shortcut".to_owned()),
-            (Some(jump), Some(menu)) if jump.modifiers == 0 || menu.modifiers == 0 => {
-                Some("Folder jump shortcuts require a modifier key".to_owned())
-            }
-            (Some(jump), Some(menu)) if jump == menu => {
-                Some("Folder jump shortcuts must be different".to_owned())
-            }
+            (None, _) => Some(
+                crate::i18n::tr(
+                    "跳转到当前目录快捷键无效",
+                    "Invalid jump to current folder shortcut",
+                )
+                .to_owned(),
+            ),
+            (_, None) => Some(
+                crate::i18n::tr("选择目录快捷键无效", "Invalid choose a folder shortcut")
+                    .to_owned(),
+            ),
+            (Some(jump), Some(menu)) if jump.modifiers == 0 || menu.modifiers == 0 => Some(
+                crate::i18n::tr(
+                    "目录跳转快捷键必须包含修饰键",
+                    "Folder jump shortcuts require a modifier key",
+                )
+                .to_owned(),
+            ),
+            (Some(jump), Some(menu)) if jump == menu => Some(
+                crate::i18n::tr(
+                    "目录跳转快捷键不能相同",
+                    "Folder jump shortcuts must be different",
+                )
+                .to_owned(),
+            ),
             (Some(jump), Some(menu)) => {
                 settings.jump_hotkey = jump;
                 settings.menu_hotkey = menu;
@@ -932,63 +998,180 @@ impl Render for View {
         let no_service = self.native.is_none();
         div()
             .size_full()
+            .bg(cx.theme().group_box)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(px(6.))
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
             .child(
                 div()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .bg(cx.theme().secondary)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(if self.target.is_some() {
-                        "Jump to folder"
-                    } else {
-                        "Folder jump"
-                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(px(16.))
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                if self.target.is_some() {
+                                    crate::i18n::tr("跳转到目录", "Jump to folder")
+                                } else {
+                                    crate::i18n::tr("目录跳转", "Folder jump")
+                                },
+                            )),
+                    )
                     .child(
                         Button::new("close-folder-jump")
                             .icon(IconName::X)
                             .ghost()
-                            .tooltip("Close")
-                            .accessibility_label("Close")
+                            .small()
+                            .tooltip(crate::i18n::tr("关闭", "Close"))
+                            .accessibility_label(crate::i18n::tr("关闭", "Close"))
                             .on_click(|_, window, cx| WindowHost::hide(window, cx, true)),
                     ),
             )
             .when(self.target.is_some(), |view| {
-                view.child(
-                    div()
-                        .id("folder-destinations")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .children(self.entries.iter().enumerate().map(|(index, entry)| {
-                            let path = entry.path.clone();
-                            Button::new(("folder-target", index))
-                                .ghost()
-                                .icon(if entry.recent {
-                                    IconName::Clock
+                let muted = cx.theme().muted_foreground;
+                let mut last_recent = None;
+                let mut list = div()
+                    .id("folder-destinations")
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.));
+                for (index, entry) in self.entries.iter().enumerate() {
+                    if last_recent != Some(entry.recent) {
+                        last_recent = Some(entry.recent);
+                        list = list.child(
+                            div()
+                                .px_2()
+                                .pt_2()
+                                .pb_1()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(if entry.recent {
+                                    crate::i18n::tr("最近目录", "Recent folders")
                                 } else {
-                                    IconName::FolderOpen
-                                })
-                                .label(entry.name.clone())
-                                .tooltip(path.to_string_lossy().into_owned())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.choose(path.clone(), window, cx)
-                                }))
-                        }))
-                        .when(self.entries.is_empty(), |view| {
-                            view.child("No current or recent folders")
-                        }),
+                                    crate::i18n::tr(
+                                        "已打开的资源管理器窗口",
+                                        "Open Explorer windows",
+                                    )
+                                }),
+                        );
+                    }
+                    let path = entry.path.clone();
+                    let path_text = path.to_string_lossy().into_owned();
+                    list = list.child(
+                        Button::new(("folder-target", index))
+                            .ghost()
+                            .h(px(40.))
+                            .px_2()
+                            .accessibility_label(entry.name.clone())
+                            .tooltip(path_text.clone())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if entry.recent {
+                                            IconName::Clock
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .size(px(15.))
+                                        .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().child(entry.name.clone()))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(path_text),
+                                            ),
+                                    )
+                                    .when(index < 9, |row| {
+                                        row.child(Kbd::label((index + 1).to_string()))
+                                    }),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.choose(path.clone(), window, cx)
+                            })),
+                    );
+                }
+                view.child(list.when(self.entries.is_empty(), |view| {
+                    view.child(Empty::new().header(EmptyHeader::new().description(
+                        EmptyDescription::new().child(crate::i18n::tr(
+                            "没有当前或最近目录",
+                            "No current or recent folders",
+                        )),
+                    )))
+                }))
+                .child(
+                    div()
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .bg(cx.theme().secondary)
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Kbd::label("1-9"))
+                                .child(crate::i18n::tr("快速跳转", "Jump")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Kbd::label("Esc"))
+                                .child(crate::i18n::tr("关闭", "Close")),
+                        ),
                 )
             })
             .when(self.target.is_none(), |view| {
                 let disabled = no_service || self.busy;
                 view.child(
-                    Checkbox::new("folder-jump-enabled")
-                        .label("Enable folder jump")
+                    Switch::new("folder-jump-enabled")
+                        .label(crate::i18n::tr("启用目录跳转", "Enable folder jump"))
                         .checked(settings.enabled)
                         .disabled(disabled)
                         .on_click(cx.listener(move |view, checked: &bool, window, cx| {
@@ -1003,8 +1186,11 @@ impl Render for View {
                         })),
                 )
                 .child(
-                    Checkbox::new("folder-jump-auto")
-                        .label("Jump automatically when a dialog opens")
+                    Switch::new("folder-jump-auto")
+                        .label(crate::i18n::tr(
+                            "对话框打开时自动跳转",
+                            "Jump automatically when a dialog opens",
+                        ))
                         .checked(settings.automatic)
                         .disabled(disabled || !settings.enabled)
                         .on_click(cx.listener(move |view, checked: &bool, window, cx| {
@@ -1019,8 +1205,8 @@ impl Render for View {
                         })),
                 )
                 .child(
-                    Checkbox::new("folder-jump-recent")
-                        .label("Include recent folders")
+                    Switch::new("folder-jump-recent")
+                        .label(crate::i18n::tr("包含最近目录", "Include recent folders"))
                         .checked(settings.show_recent)
                         .disabled(disabled || !settings.enabled)
                         .on_click(cx.listener(move |view, checked: &bool, window, cx| {
@@ -1038,7 +1224,10 @@ impl Render for View {
                     [
                         (
                             "folder-jump-menu-when-many",
-                            "Choose a folder when multiple Explorer windows are open",
+                            crate::i18n::tr(
+                                "打开多个资源管理器窗口时选择目录",
+                                "Choose a folder when multiple Explorer windows are open",
+                            ),
                             settings.menu_when_many,
                             false,
                             (|s: &mut Settings, value| s.menu_when_many = value)
@@ -1046,21 +1235,24 @@ impl Render for View {
                         ),
                         (
                             "folder-jump-search",
-                            "Show search in file dialogs",
+                            crate::i18n::tr("在文件对话框显示搜索", "Show search in file dialogs"),
                             settings.search,
                             false,
                             |s: &mut Settings, value| s.search = value,
                         ),
                         (
                             "folder-jump-filter",
-                            "Filter by the dialog file type",
+                            crate::i18n::tr(
+                                "按对话框文件类型筛选",
+                                "Filter by the dialog file type",
+                            ),
                             settings.filter_by_type,
                             true,
                             |s: &mut Settings, value| s.filter_by_type = value,
                         ),
                         (
                             "folder-jump-open",
-                            "Open files on Enter",
+                            crate::i18n::tr("按 Enter 打开文件", "Open files on Enter"),
                             settings.open_on_enter,
                             true,
                             |s: &mut Settings, value| s.open_on_enter = value,
@@ -1068,7 +1260,7 @@ impl Render for View {
                     ]
                     .into_iter()
                     .map(|(id, label, checked, needs_search, apply)| {
-                        Checkbox::new(id)
+                        Switch::new(id)
                             .label(label)
                             .checked(checked)
                             .disabled(
@@ -1083,8 +1275,17 @@ impl Render for View {
                 )
                 .children(
                     [
-                        ("Jump to current folder shortcut", &self.jump_hotkey),
-                        ("Choose a folder shortcut", &self.menu_hotkey),
+                        (
+                            crate::i18n::tr(
+                                "跳转到当前目录快捷键",
+                                "Jump to current folder shortcut",
+                            ),
+                            &self.jump_hotkey,
+                        ),
+                        (
+                            crate::i18n::tr("选择目录快捷键", "Choose a folder shortcut"),
+                            &self.menu_hotkey,
+                        ),
                     ]
                     .into_iter()
                     .map(|(label, input)| {
@@ -1104,7 +1305,10 @@ impl Render for View {
                 )
                 .child(
                     Button::new("folder-jump-apply-hotkeys")
-                        .label("Apply folder jump shortcuts")
+                        .label(crate::i18n::tr(
+                            "应用目录跳转快捷键",
+                            "Apply folder jump shortcuts",
+                        ))
                         .disabled(disabled || !settings.enabled)
                         .on_click(
                             cx.listener(|view, _, window, cx| view.apply_hotkeys(window, cx)),

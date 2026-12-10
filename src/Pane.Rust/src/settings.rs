@@ -14,11 +14,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 pub enum ModuleId {
     Launcher,
     Clipboard,
-    Gestures,
-    SuperPanel,
     Ai,
     FolderJump,
-    PowerTimer,
     Words,
     Traffic,
     Notes,
@@ -26,14 +23,11 @@ pub enum ModuleId {
 }
 
 impl ModuleId {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 8] = [
         Self::Launcher,
         Self::Clipboard,
-        Self::Gestures,
-        Self::SuperPanel,
         Self::Ai,
         Self::FolderJump,
-        Self::PowerTimer,
         Self::Words,
         Self::Traffic,
         Self::Notes,
@@ -43,17 +37,14 @@ impl ModuleId {
     pub fn label(self) -> &'static str {
         use crate::i18n::tr;
         match self {
-            Self::Launcher => tr("启动器", "啟動器", "Launcher"),
-            Self::Clipboard => tr("剪贴板", "剪貼簿", "Clipboard"),
-            Self::Gestures => tr("鼠标手势", "滑鼠手勢", "Mouse Gestures"),
-            Self::SuperPanel => tr("超级面板", "超級面板", "Super Panel"),
-            Self::Ai => tr("AI 与翻译", "AI 與翻譯", "AI & Translation"),
-            Self::FolderJump => tr("文件对话框跳转", "檔案對話方塊跳轉", "Folder Jump"),
-            Self::PowerTimer => tr("定时关机", "定時關機", "Power Timer"),
-            Self::Words => tr("分词", "分詞", "Words"),
-            Self::Traffic => tr("流量监控", "流量監控", "Network Traffic"),
-            Self::Notes => tr("便签", "便箋", "Notes"),
-            Self::Screenshots => tr("截图与 OCR", "截圖與 OCR", "Screenshots & OCR"),
+            Self::Launcher => tr("启动器", "Launcher"),
+            Self::Clipboard => tr("剪贴板", "Clipboard"),
+            Self::Ai => tr("AI 与翻译", "AI & Translation"),
+            Self::FolderJump => tr("文件对话框跳转", "Folder Jump"),
+            Self::Words => tr("分词", "Words"),
+            Self::Traffic => tr("流量监控", "Network Traffic"),
+            Self::Notes => tr("便签", "Notes"),
+            Self::Screenshots => tr("截图与 OCR", "Screenshots & OCR"),
         }
     }
 }
@@ -72,9 +63,9 @@ impl ThemeMode {
     pub fn label(self) -> &'static str {
         use crate::i18n::tr;
         match self {
-            Self::System => tr("跟随系统", "跟隨系統", "System"),
-            Self::Light => tr("浅色", "淺色", "Light"),
-            Self::Dark => tr("深色", "深色", "Dark"),
+            Self::System => tr("跟随系统", "System"),
+            Self::Light => tr("浅色", "Light"),
+            Self::Dark => tr("深色", "Dark"),
         }
     }
 }
@@ -93,10 +84,10 @@ impl BackdropKind {
     pub const ALL: [Self; 4] = [Self::Acrylic, Self::Mica, Self::Tabbed, Self::None];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Acrylic => "Acrylic",
-            Self::Mica => "Mica",
-            Self::Tabbed => "Mica Alt",
-            Self::None => "Solid",
+            Self::Acrylic => crate::i18n::tr("亚克力", "Acrylic"),
+            Self::Mica => crate::i18n::tr("云母", "Mica"),
+            Self::Tabbed => crate::i18n::tr("云母变体", "Mica Alt"),
+            Self::None => crate::i18n::tr("纯色", "Solid"),
         }
     }
 }
@@ -134,11 +125,36 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
+    // The six left/right modifier codes accepted by Pane's DoubleTap recognizer.
+    const DOUBLE_TAP_NAMES: [&str; 6] = [
+        "Left Shift",
+        "Right Shift",
+        "Left Ctrl",
+        "Right Ctrl",
+        "Left Alt",
+        "Right Alt",
+    ];
+
     pub fn new(modifiers: u32, vk: u32) -> Self {
         Self { modifiers, vk }
     }
 
+    pub fn double_tap_key(self) -> Option<u32> {
+        (self.modifiers == 0 && (0xA0..=0xA5).contains(&self.vk)).then_some(self.vk)
+    }
+
+    pub fn parse_double_tap(text: &str) -> Option<Self> {
+        let key = text.trim().strip_suffix("×2")?.trim_end();
+        let index = Self::DOUBLE_TAP_NAMES
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(key))?;
+        Some(Self::new(0, 0xA0 + index as u32))
+    }
+
     pub fn format(self) -> String {
+        if let Some(key) = self.double_tap_key() {
+            return format!("{} ×2", Self::DOUBLE_TAP_NAMES[(key - 0xA0) as usize]);
+        }
         let mut parts = Vec::new();
         if self.modifiers & MOD_CONTROL != 0 {
             parts.push("Ctrl".to_owned());
@@ -155,7 +171,7 @@ impl HotkeySpec {
         let key = match self.vk {
             v if v == u32::from(VK_SPACE) => "Space".to_owned(),
             0x30..=0x39 | 0x41..=0x5A => char::from(self.vk as u8).to_string(),
-            0x70..=0x7B => format!("F{}", self.vk - 0x6F),
+            0x70..=0x87 => format!("F{}", self.vk - 0x6F),
             other => format!("VK_{other:#X}"),
         };
         parts.push(key);
@@ -182,11 +198,18 @@ impl HotkeySpec {
                 }
                 other if other.starts_with('f') && other.len() <= 3 => {
                     let n: u32 = other[1..].parse().ok()?;
-                    if (1..=12).contains(&n) {
+                    if (1..=24).contains(&n) {
                         vk = Some(0x6F + n);
                     } else {
                         return None;
                     }
+                }
+                other if other.starts_with("vk_0x") => {
+                    let key = u32::from_str_radix(&other[5..], 16).ok()?;
+                    if !(1..=0xFE).contains(&key) {
+                        return None;
+                    }
+                    vk = Some(key);
                 }
                 _ => return None,
             }
@@ -201,27 +224,24 @@ pub struct HotkeysConfig {
     pub launcher: HotkeySpec,
     pub clipboard: HotkeySpec,
     pub notes: HotkeySpec,
-    pub words: HotkeySpec,
+    pub words: Option<HotkeySpec>,
     pub screenshots: HotkeySpec,
     pub screenshot_history: HotkeySpec,
-    pub super_panel: HotkeySpec,
-    pub gesture_pause: HotkeySpec,
     pub desktop_cards: HotkeySpec,
+    pub pause_double_tap_in_fullscreen: bool,
 }
 
 impl Default for HotkeysConfig {
     fn default() -> Self {
-        let preview = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
         Self {
             launcher: HotkeySpec::new(MOD_ALT, u32::from(VK_SPACE)),
             clipboard: HotkeySpec::new(MOD_ALT, u32::from(b'V')),
             notes: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'N')),
-            words: HotkeySpec::new(preview, u32::from(b'F')),
+            words: None,
             screenshots: HotkeySpec::new(MOD_ALT, u32::from(b'A')),
             screenshot_history: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'A')),
-            super_panel: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'S')),
-            gesture_pause: HotkeySpec::new(preview, u32::from(b'W')),
             desktop_cards: HotkeySpec::new(MOD_CONTROL | MOD_ALT, u32::from(b'D')),
+            pause_double_tap_in_fullscreen: true,
         }
     }
 }
@@ -240,9 +260,9 @@ impl WordsJoinMode {
     pub fn label(self) -> &'static str {
         use crate::i18n::tr;
         match self {
-            Self::Smart => tr("智能拼接", "智慧拼接", "Smart"),
-            Self::Space => tr("空格拼接", "空格拼接", "Space"),
-            Self::None => tr("直接拼接", "直接拼接", "Direct"),
+            Self::Smart => tr("智能拼接", "Smart"),
+            Self::Space => tr("空格拼接", "Space"),
+            Self::None => tr("换行拼接", "Line"),
         }
     }
 }
@@ -301,10 +321,20 @@ pub struct HostSettings {
     pub show_tray_icon: bool,
     pub show_card_desktop_trigger: bool,
     pub large_files_directory: Option<PathBuf>,
+    #[serde(deserialize_with = "deserialize_modules")]
     pub modules: BTreeMap<ModuleId, bool>,
     pub hotkeys: HotkeysConfig,
     pub words: WordsSettings,
     pub update: UpdateSettings,
+}
+
+// Existing settings and cloud snapshots may still contain the removed module.
+fn deserialize_modules<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ModuleId, bool>, D::Error> {
+    let mut modules = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    modules.remove("gestures");
+    serde_json::from_value(serde_json::Value::Object(modules)).map_err(serde::de::Error::custom)
 }
 
 impl Default for HostSettings {
@@ -428,7 +458,7 @@ impl HostSettings {
         }
         if let Some(v) = obj
             .get("modules")
-            .and_then(|v| serde_json::from_value::<BTreeMap<ModuleId, bool>>(v.clone()).ok())
+            .and_then(|v| deserialize_modules(v.clone()).ok())
         {
             for (k, val) in v {
                 self.modules.insert(k, val);
@@ -463,14 +493,14 @@ mod tests {
     fn host_settings_roundtrip_and_sync_allowlist_preserve_local_paths() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = HostSettings::default();
-        settings.language = Language::ZhHant;
+        settings.language = Language::ZhHans;
         settings.theme = ThemeMode::Dark;
         settings.large_files_directory = Some(dir.path().join("assets"));
         settings.set_module_enabled(ModuleId::Traffic, false);
         settings.save(dir.path()).unwrap();
 
         let loaded = HostSettings::read(dir.path()).unwrap();
-        assert_eq!(loaded.language, Language::ZhHant);
+        assert_eq!(loaded.language, Language::ZhHans);
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert!(!loaded.module_enabled(ModuleId::Traffic));
         assert!(loaded.module_enabled(ModuleId::Launcher));
@@ -480,7 +510,7 @@ mod tests {
         let mut other = HostSettings::default();
         other.large_files_directory = Some(PathBuf::from(r"D:\LocalOnly"));
         other.apply_sync_allowlist(&synced);
-        assert_eq!(other.language, Language::ZhHant);
+        assert_eq!(other.language, Language::ZhHans);
         assert_eq!(
             other.large_files_directory,
             Some(PathBuf::from(r"D:\LocalOnly"))

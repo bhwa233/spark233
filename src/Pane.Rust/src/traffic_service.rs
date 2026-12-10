@@ -100,6 +100,7 @@ pub struct ProcessRate {
     pub id: String,
     pub name: String,
     pub pid: u64,
+    pub image_path: Option<String>,
     pub download: Option<f64>,
     pub upload: Option<f64>,
     pub app_run: Option<AppRun>,
@@ -257,6 +258,10 @@ fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
                 _ => None,
             };
             if download.is_some() || upload.is_some() || app_run.is_some() {
+                let image_path = process["imagePath"]
+                    .as_str()
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned);
                 rows.push(ProcessRate {
                     id: if mode == RankingMode::AppRun {
                         process["appRunId"].as_str().unwrap_or(id).to_owned()
@@ -265,6 +270,7 @@ fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
                     },
                     name,
                     pid,
+                    image_path,
                     download,
                     upload,
                     app_run,
@@ -280,6 +286,15 @@ fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApplicationSort {
+    #[default]
+    Total,
+    Download,
+    Upload,
+    Name,
+}
+
 #[derive(Clone)]
 pub struct HistoryQuery {
     pub from: chrono::DateTime<chrono::Utc>,
@@ -287,11 +302,14 @@ pub struct HistoryQuery {
     pub resolution: u32,
     pub instance: Option<String>,
     pub by_application: bool,
+    pub application_keyword: String,
+    pub application_sort: ApplicationSort,
 }
 
 pub struct HistoryRow {
     pub timestamp: Option<String>,
     pub name: String,
+    pub image_path: Option<String>,
     pub received: u64,
     pub sent: u64,
 }
@@ -301,6 +319,18 @@ pub struct HistoryPage {
     pub coverage: String,
     pub next: Option<String>,
     pub totals: Option<(u64, u64)>,
+}
+
+pub fn clear_history() -> io::Result<()> {
+    let mut pipe = connect()?;
+    let response = request(&mut pipe, "clearHistory", json!({ "confirm": true }))?;
+    if response["scope"].as_str() == Some("own") && response["cleared"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "The traffic service did not confirm that history was cleared",
+        ))
+    }
 }
 
 pub fn history(query: &HistoryQuery, cursor: Option<&str>) -> io::Result<HistoryPage> {
@@ -313,6 +343,15 @@ pub fn history(query: &HistoryQuery, cursor: Option<&str>) -> io::Result<History
         options["processInstanceId"] = instance.clone().into();
     } else if query.by_application {
         options["groupBy"] = "application".into();
+        if !query.application_keyword.is_empty() {
+            options["applicationKeyword"] = query.application_keyword.clone().into();
+        }
+        match query.application_sort {
+            ApplicationSort::Total => {}
+            ApplicationSort::Download => options["applicationSort"] = "download".into(),
+            ApplicationSort::Upload => options["applicationSort"] = "upload".into(),
+            ApplicationSort::Name => options["applicationSort"] = "name".into(),
+        }
     }
     if let Some(cursor) = cursor {
         options["cursor"] = cursor.into();
@@ -324,6 +363,15 @@ pub fn history(query: &HistoryQuery, cursor: Option<&str>) -> io::Result<History
     let grouped = page["groupBy"].as_str() == Some("application");
     if grouped != query.by_application {
         return Err(invalid("Unexpected traffic history grouping"));
+    }
+    if grouped
+        && (!query.application_keyword.is_empty()
+            || query.application_sort != ApplicationSort::Total)
+        && page["applicationOptions"].as_bool() != Some(true)
+    {
+        return Err(invalid(
+            "The traffic service does not support application filters and sorting",
+        ));
     }
     let rows = rows
         .iter()
@@ -349,9 +397,14 @@ pub fn history(query: &HistoryQuery, cursor: Option<&str>) -> io::Result<History
             let name = row["name"]
                 .as_str()
                 .ok_or_else(|| invalid("History row has no name"))?;
+            let image_path = row["imagePath"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned);
             Ok(HistoryRow {
                 timestamp,
                 name: name.to_owned(),
+                image_path,
                 received: stored_bytes(row, "rxBytes")?,
                 sent: stored_bytes(row, "txBytes")?,
             })
@@ -383,87 +436,6 @@ fn stored_bytes(value: &Value, name: &str) -> io::Result<u64> {
         .as_str()
         .and_then(|bytes| bytes.parse().ok())
         .ok_or_else(|| invalid("Invalid traffic history byte total"))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    Tcp,
-    Udp,
-}
-
-pub struct Endpoint {
-    pub local: std::net::SocketAddr,
-    pub remote: Option<std::net::SocketAddr>,
-    pub state: Option<String>,
-}
-
-pub struct Connections {
-    pub rows: Vec<Endpoint>,
-    pub truncated: bool,
-}
-
-pub fn connections(instance: &str, pid: u64, protocol: Transport) -> io::Result<Connections> {
-    let mut pipe = connect()?;
-    let kind = if protocol == Transport::Tcp {
-        "tcp"
-    } else {
-        "udp-local"
-    };
-    let result = request(
-        &mut pipe,
-        "connections",
-        json!({
-            "processInstanceId": instance, "kind": kind, "limit": 64,
-        }),
-    )?;
-    if result["scope"].as_str() != Some("own")
-        || result["source"].as_str() != Some("ip-helper")
-        || result["kind"].as_str() != Some(kind)
-        || result["processInstanceId"].as_str() != Some(instance)
-    {
-        return Err(invalid("Unexpected traffic connection response"));
-    }
-    let rows = result["endpoints"]
-        .as_array()
-        .ok_or_else(|| invalid("Traffic connection response omitted its endpoints"))?;
-    let rows = rows
-        .iter()
-        .map(|row| {
-            let tcp = protocol == Transport::Tcp;
-            if row["pid"].as_u64() != Some(pid)
-                || row["protocol"].as_str() != Some(if tcp { "tcp" } else { "udp" })
-            {
-                return Err(invalid("Unexpected endpoint owner or protocol"));
-            }
-            let address = |address: &str, port: &str| {
-                let ip: std::net::IpAddr = row[address]
-                    .as_str()
-                    .and_then(|address| address.parse().ok())
-                    .ok_or_else(|| invalid("Invalid connection address"))?;
-                let port = row[port]
-                    .as_u64()
-                    .and_then(|port| u16::try_from(port).ok())
-                    .ok_or_else(|| invalid("Invalid connection port"))?;
-                Ok::<_, io::Error>(std::net::SocketAddr::new(ip, port))
-            };
-            let state = row["state"].as_str();
-            let local = address("localAddress", "localPort")?;
-            let remote = if tcp && state != Some("Listen") {
-                Some(address("remoteAddress", "remotePort")?)
-            } else {
-                None
-            };
-            Ok(Endpoint {
-                local,
-                remote,
-                state: if tcp { state.map(str::to_owned) } else { None },
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let truncated = result["truncated"]
-        .as_bool()
-        .ok_or_else(|| invalid("Missing endpoint coverage"))?;
-    Ok(Connections { rows, truncated })
 }
 
 fn connect() -> io::Result<File> {
@@ -866,18 +838,13 @@ fn installed_service_own_history() {
         resolution: 60,
         instance: None,
         by_application: true,
+        application_keyword: String::new(),
+        application_sort: ApplicationSort::Total,
     };
     let result = history(&query, None).unwrap();
     println!(
         "History coverage: {}. Rows: {}",
         result.coverage,
         result.rows.len()
-    );
-    let error = connections("pane-test-unavailable-instance", 0, Transport::Tcp)
-        .err()
-        .unwrap();
-    assert!(
-        error.to_string().contains("process-not-visible")
-            || error.to_string().contains("invalid-process")
     );
 }

@@ -4,7 +4,6 @@ use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
@@ -19,7 +18,6 @@ pub struct AiPanel {
     translation_model: Entity<InputState>,
     proxy: Entity<InputState>,
     key: Entity<InputState>,
-    auto_translate_selection: bool,
     load: Option<Task<()>>,
     error: Option<String>,
     models: Vec<String>,
@@ -55,7 +53,6 @@ impl AiPanel {
             translation_model,
             proxy,
             key,
-            auto_translate_selection: false,
             load: None,
             error: None,
             models: Vec::new(),
@@ -73,7 +70,6 @@ impl AiPanel {
                     view.load = None;
                     match settings {
                         Ok(settings) => {
-                            view.auto_translate_selection = settings.auto_translate_selection;
                             view.settings = settings;
                             view.provider = view.settings.active;
                             view.load_provider(view.provider, window, cx);
@@ -149,7 +145,6 @@ impl AiPanel {
     fn store(&mut self, remove_key: bool, window: &Window, cx: &mut Context<Self>) {
         self.error = None;
         let mut settings = self.settings.clone();
-        settings.auto_translate_selection = self.auto_translate_selection;
         let mut endpoint = self.edited_endpoint(cx);
         let key = self.key.read(cx).value().trim().to_owned();
         let job = cx.background_spawn(async move {
@@ -262,19 +257,6 @@ impl AiPanel {
             )
             .child(Input::new(&self.proxy).disabled(busy))
             .child(Input::new(&self.key).disabled(busy))
-            .child(
-                Checkbox::new("auto-translate-selection")
-                    .label(crate::i18n::tr(
-                        "超级面板自动翻译外语文本",
-                        "Automatically translate foreign text in the super panel",
-                    ))
-                    .checked(self.auto_translate_selection)
-                    .disabled(busy)
-                    .on_click(cx.listener(|view, value: &bool, _, cx| {
-                        view.auto_translate_selection = *value;
-                        cx.notify();
-                    })),
-            )
             .child(
                 div()
                     .flex()

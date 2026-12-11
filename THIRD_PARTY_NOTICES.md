@@ -60,6 +60,7 @@ The Windows x64 Rust distribution uses the native `spark233.exe` and `Pane.Nativ
 | --- | --- | --- |
 | GPUI Kit (`gpui-kit`, `gpui-component`, `gpui-kit-assets`) | 0.12.0 | Apache-2.0; [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit/tree/v0.12.0) |
 | GPUI (`gpui-pre`, `gpui-platform`) | 0.3.15 | Apache-2.0; [Zed Industries / GPUI](https://github.com/zed-industries/zed) |
+| AccessKit Windows adapter (`accesskit_windows`, locally patched for UIA offscreen visibility) | 0.35.2 | MIT / Apache-2.0, with Chromium BSD notice; [AccessKit](https://github.com/AccessKit/accesskit). Source and retained notices are in `src/Pane.Rust/vendor/accesskit_windows`; packaged notices are in `ThirdParty/AccessKit/`. |
 | SQLite (`rusqlite`, bundled SQLite) | 0.43 | MIT (`rusqlite`) + Public Domain (SQLite) |
 | Cryptography (`ring`, `sha2`) | `ring` 0.17, `sha2` 0.11 | Apache-2.0 / ISC / OpenSSL (`ring`), MIT / Apache-2.0 (`sha2`) |
 | Windows bindings (`windows`, `windows-sys`) | 0.62 / 0.61 | MIT / Apache-2.0; [microsoft/windows-rs](https://github.com/microsoft/windows-rs) |

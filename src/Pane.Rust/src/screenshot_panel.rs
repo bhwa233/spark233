@@ -364,6 +364,7 @@ impl ScreenshotPanel {
         if self.capture.is_some() || self.recognizing.is_some() || self.operation.is_some() {
             return;
         }
+        let restore_on_cancel = platform::visible(window);
         let (offers, requests) = async_channel::bounded(1);
         let timer = cx.background_executor().clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -431,7 +432,11 @@ impl ScreenshotPanel {
                             cx.notify();
                             return;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            if restore_on_cancel {
+                                app::show_screenshot_window(window, cx);
+                            }
+                        }
                         Err(error) => {
                             view.error = Some(error.to_string());
                             app::show_screenshot_window(window, cx);

@@ -28,7 +28,10 @@ fn open(path: &Path) -> clipboard::Result<Connection> {
     if !path.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "ECDICT is missing. Import the offline dictionary to look up words.",
+            crate::i18n::tr(
+                "尚未安装 ECDICT，请先导入离线词库再查询单词。",
+                "ECDICT is missing. Import the offline dictionary to look up words.",
+            ),
         )
         .into());
     }

@@ -154,7 +154,13 @@ impl Endpoint {
                 )?)?)
             })
             .transpose()?
-            .ok_or_else(|| io::Error::other("Configure an API key for this provider").into())
+            .ok_or_else(|| {
+                io::Error::other(crate::i18n::tr(
+                    "请先为此服务商配置 API 密钥",
+                    "Configure an API key for this provider",
+                ))
+                .into()
+            })
     }
 
     pub fn validate(&self) -> clipboard::Result<()> {
@@ -200,8 +206,6 @@ pub struct CustomPreset {
 pub struct Settings {
     pub active: Provider,
     #[serde(default)]
-    pub auto_translate_selection: bool,
-    #[serde(default)]
     pub global_proxy: String,
     #[serde(default)]
     pub custom_presets: Vec<CustomPreset>,
@@ -212,7 +216,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             active: Provider::default(),
-            auto_translate_selection: false,
             global_proxy: String::new(),
             custom_presets: Vec::new(),
             endpoints: Provider::ALL.into_iter().map(Endpoint::new).collect(),

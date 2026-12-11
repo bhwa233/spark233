@@ -68,7 +68,7 @@ pub fn load(directory: &Path, id: i64) -> clipboard::Result<Saved> {
     let original = ocr::Recognition {
         image: ocr::preview(image)?,
         lines: serde_json::from_str(&lines)?,
-        backend: "Archived OCR result".to_owned(),
+        backend: crate::i18n::tr("OCR 归档结果", "Archived OCR result").to_owned(),
     };
     let revisions = tx
         .prepare("SELECT text FROM revision WHERE recognition = ?1 ORDER BY id DESC")?

@@ -19,9 +19,9 @@ impl IconStyle {
     pub const ALL: [Self; 3] = [Self::System, Self::Rounded, Self::Hidden];
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Rounded => "Rounded",
-            Self::Hidden => "Hidden",
+            Self::System => crate::i18n::tr("系统", "System"),
+            Self::Rounded => crate::i18n::tr("圆角", "Rounded"),
+            Self::Hidden => crate::i18n::tr("隐藏", "Hidden"),
         }
     }
 }

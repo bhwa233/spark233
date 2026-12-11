@@ -63,6 +63,10 @@ $notices = Join-Path $out "ThirdParty"
 New-Item -ItemType Directory -Force -Path $notices | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $root "licenses") -File | Copy-Item -Destination $notices -Force
 
+$accesskitNotices = Join-Path $notices "AccessKit"
+New-Item -ItemType Directory -Force -Path $accesskitNotices | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $crate "vendor/accesskit_windows") -Filter "LICENSE*" -File | Copy-Item -Destination $accesskitNotices -Force
+
 $manifest = Join-Path $out "SHA256SUMS.txt"
 $sums = Get-ChildItem -LiteralPath $out -File -Recurse | Where-Object { $_.FullName -ne $manifest } | Sort-Object FullName | ForEach-Object {
     $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

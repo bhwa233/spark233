@@ -1465,6 +1465,7 @@ impl Render for SettingsView {
                                     .children(Tab::ALL.into_iter().enumerate().map(|(i, tab)| {
                                         let active = self.tab == tab;
                                         Button::new(("settings-tab", i))
+                                            .accessibility_label(tab.label())
                                             .when(active, |b| b.primary())
                                             .when(!active, |b| b.ghost())
                                             .child(
@@ -1553,6 +1554,7 @@ impl Render for SettingsView {
                             .child(
                                 div()
                                     .id("settings-body")
+                                    .role(Role::ScrollView)
                                     .flex_1()
                                     .min_h_0()
                                     .px_6()
@@ -1623,6 +1625,7 @@ impl Render for SettingsView {
                                                     ),
                                                     true,
                                                     Switch::new("set-autostart")
+                                                        .accessibility_label(tr("开机自启动", "Start with Windows"))
                                                         .checked(self.host.start_with_windows)
                                                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
                                                             v.host.start_with_windows = *checked;
@@ -1639,6 +1642,7 @@ impl Render for SettingsView {
                                                     ),
                                                     true,
                                                     Switch::new("set-tray")
+                                                        .accessibility_label(tr("显示系统托盘图标", "Show tray icon"))
                                                         .checked(self.host.show_tray_icon)
                                                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
                                                             v.host.show_tray_icon = *checked;
@@ -1654,6 +1658,7 @@ impl Render for SettingsView {
                                                     ),
                                                     true,
                                                     Switch::new("set-card-desktop-trigger")
+                                                        .accessibility_label(tr("显示桌面卡片入口", "Desktop cards trigger"))
                                                         .checked(self.host.show_card_desktop_trigger)
                                                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
                                                             v.host.show_card_desktop_trigger = *checked;
@@ -2299,7 +2304,7 @@ impl Render for SettingsView {
                                     ))
                                     .child(hk_pair(
                                         (crate::i18n::tr("便签", "Notes"), HotkeyField::Notes),
-                                        ("Words", HotkeyField::Words),
+                                        (crate::i18n::tr("分词", "Words"), HotkeyField::Words),
                                     ))
                                     .child(hk_pair(
                                         (crate::i18n::tr("截图", "Screenshots"), HotkeyField::Screenshots),
@@ -2334,7 +2339,7 @@ impl Render for SettingsView {
                                                     let words = if v.hk_words.read(cx).value().trim().is_empty() {
                                                         None
                                                     } else {
-                                                        Some(parse(&v.hk_words, "Words", true)?)
+                                                        Some(parse(&v.hk_words, crate::i18n::tr("分词", "Words"), true)?)
                                                     };
                                                     Ok(crate::settings::HotkeysConfig {
                                                         launcher: parse(&v.hk_launcher, crate::i18n::tr("启动器", "Launcher"), true)?,

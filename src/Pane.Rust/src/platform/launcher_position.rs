@@ -35,13 +35,13 @@ pub struct LauncherPosition {
     current: Option<(DisplayId, f32, f32)>,
 }
 
-struct Monitor {
-    work: RECT,
-    scale: f32,
+pub(crate) struct Monitor {
+    pub(crate) work: RECT,
+    pub(crate) scale: f32,
 }
 
 impl Monitor {
-    fn read(display: DisplayId) -> io::Result<Self> {
+    pub(crate) fn read(display: DisplayId) -> io::Result<Self> {
         let handle = u64::from(display) as HMONITOR;
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,

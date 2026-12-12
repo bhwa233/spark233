@@ -11,6 +11,7 @@ pub enum PaneBuiltinAction {
     DesktopCardsOverview,
     CardDesktop,
     CaptureScreenshot,
+    ScreenshotHistory,
     OpenTraffic,
     OpenDictionary,
 }
@@ -273,6 +274,13 @@ pub const SYSTEM_COMMANDS: &[SystemCommand] = &[
         keywords: &["screenshot", "capture", "jt", "截图"],
         detail: "spark233 Screenshots",
         target: CommandTarget::Pane(PaneBuiltinAction::CaptureScreenshot),
+    },
+    SystemCommand {
+        id: "pane:screenshot-history",
+        name: "Screenshot History / 截图历史",
+        keywords: &["screenshot history", "jtls", "截图历史"],
+        detail: "spark233 Screenshots",
+        target: CommandTarget::Pane(PaneBuiltinAction::ScreenshotHistory),
     },
     SystemCommand {
         id: "pane:traffic",

@@ -131,30 +131,6 @@ pub(super) fn saved_bounds(kind: &CardKind, cx: &App) -> Option<PinBounds> {
         .map(|entry| entry.bounds)
 }
 
-pub(super) fn restore_plugin_cards(plugins: &[crate::plugins::Plugin], cx: &mut App) {
-    use crate::plugins::ViewKind;
-
-    let cards: Vec<_> = cx
-        .global::<CardsRuntime>()
-        .state
-        .cards
-        .values()
-        .filter_map(|entry| match &entry.kind {
-            CardKind::Plugin { plugin_id, view_id } => Some((plugin_id.clone(), view_id.clone())),
-            _ => None,
-        })
-        .collect();
-    for (plugin_id, view_id) in cards {
-        if let Some(plugin) = plugins.iter().find(|plugin| {
-            plugin.manifest.id == plugin_id && plugin.allows_view(ViewKind::Card, &view_id)
-        }) && let Err(error) =
-            super::plugin_views::open(plugin.clone(), ViewKind::Card, view_id, cx)
-        {
-            platform::startup_error(error, cx).detach();
-        }
-    }
-}
-
 pub(super) fn install(cx: &mut App) {
     let state = clipboard::data_directory()
         .ok()
@@ -327,7 +303,7 @@ pub(crate) fn open_overview(cx: &mut App) {
             kind: WindowKind::PopUp,
             titlebar: None,
             show: true,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
@@ -367,7 +343,14 @@ impl OverviewView {
 
 impl Render for OverviewView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cards: Vec<CardEntry> = self.state.cards.values().cloned().collect();
+        let cards: Vec<CardEntry> = self
+            .state
+            .cards
+            .values()
+            .filter(|card| !matches!(card.kind, CardKind::Plugin { .. }))
+            .cloned()
+            .collect();
+        let empty = cards.is_empty();
         let runtime = cx.global::<CardsRuntime>();
         let hidden = runtime.hidden;
         let can_toggle = hidden || !runtime.windows.is_empty();
@@ -541,14 +524,7 @@ impl Render for OverviewView {
                                                 CardKind::Screenshot { .. } => {
                                                     super::open_screenshot_history(cx)
                                                 }
-                                                CardKind::Plugin { plugin_id, view_id } => {
-                                                    super::plugin_views::open_by_id(
-                                                        plugin_id,
-                                                        crate::plugins::ViewKind::Card,
-                                                        view_id,
-                                                        cx,
-                                                    )
-                                                }
+                                                CardKind::Plugin { .. } => unreachable!(),
                                             }),
                                     )
                                     .child(
@@ -575,7 +551,7 @@ impl Render for OverviewView {
                                     ),
                             )
                     }))
-                    .when(self.state.cards.is_empty(), |list| {
+                    .when(empty, |list| {
                         list.child(div().p_2().text_sm().child(crate::i18n::tr(
                             "暂无固定的桌面卡片",
                             "No pinned desktop cards yet.",

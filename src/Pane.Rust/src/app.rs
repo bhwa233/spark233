@@ -6,7 +6,6 @@ pub(crate) use folder_jump_view::dialog_search_opens_files;
 pub(crate) mod note_capsules;
 pub(crate) mod note_cards;
 pub(crate) mod note_reminders;
-pub(crate) mod plugin_views;
 pub(crate) mod screenshot_cards;
 pub(crate) mod settings_view;
 mod tray_menu;
@@ -70,6 +69,9 @@ impl Global for PendingUpdate {}
 #[derive(Default)]
 struct PendingInstall(Option<(std::path::PathBuf, std::path::PathBuf)>);
 impl Global for PendingInstall {}
+
+struct Quitting(bool);
+impl Global for Quitting {}
 
 type BackupToRestore = tempfile::TempPath;
 
@@ -372,13 +374,7 @@ fn bind_screenshots_hotkey(
     })?;
     let task = cx.spawn(async move |cx| {
         while presses.recv().await.is_ok() {
-            let target = cx.update(|cx| ensure_screenshots_window(cx).ok());
-            let Some((window, view)) = target else {
-                continue;
-            };
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| view.capture(None, window, cx));
-            });
+            cx.update(|cx| with_screenshots(cx, |view, window, cx| view.capture(None, window, cx)));
         }
     });
     cx.global_mut::<AuxHotkeys>().screenshots = Some((hotkey, task));
@@ -692,15 +688,6 @@ pub(crate) fn launcher_catalog(cx: &App) -> Option<Entity<ui::Launcher>> {
     cx.try_global::<LauncherWindow>()?.1.upgrade()
 }
 
-pub(crate) fn reload_launcher_plugins(cx: &mut App) {
-    if let Some(LauncherWindow(handle, view)) = cx.try_global::<LauncherWindow>() {
-        let (handle, view) = (*handle, view.clone());
-        let _ = handle.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |launcher, cx| launcher.reload_plugins(window, cx));
-        });
-    }
-}
-
 pub(crate) fn launcher_text(text: String, cx: &mut App) {
     let Some(LauncherWindow(handle, view)) = cx.try_global::<LauncherWindow>() else {
         return;
@@ -835,7 +822,7 @@ pub(crate) fn run_builtin_action(
             let NotesWindow(_, view) = cx.global::<NotesWindow>();
             if let Some(view) = view.upgrade() {
                 let commands = view.read(cx).card_commands();
-                if let Err(error) = note_cards::new_draft(commands, cx) {
+                if let Err(error) = note_cards::new_draft(commands, None, String::new(), cx) {
                     platform::startup_error(error, cx).detach();
                 }
             }
@@ -854,7 +841,8 @@ pub(crate) fn run_builtin_action(
         }
         A::DesktopCardsOverview => desktop_cards_view::open_overview(cx),
         A::CardDesktop => card_workspace::open(cx),
-        A::CaptureScreenshot => open_screenshot_history(cx),
+        A::CaptureScreenshot => with_screenshots(cx, |view, window, cx| view.capture(None, window, cx)),
+        A::ScreenshotHistory => open_screenshot_history(cx),
         A::OpenTraffic => show_traffic(cx),
         A::OpenDictionary => open_dictionary(None, cx),
     }
@@ -918,7 +906,7 @@ pub(crate) fn open_ai_settings(cx: &mut App) {
                 cx,
             ))),
             window_min_size: Some(size(px(480.), px(420.))),
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
@@ -1147,7 +1135,7 @@ pub fn run(
             WindowHost::apply_appearance(&initial_host, cx);
             desktop_cards_view::install(cx);
             note_cards::install(cx);
-            plugin_views::install(cx);
+            cx.set_global(Quitting(false));
             let started = (|| {
                 let launcher = start_launcher(cx)?;
                 card_workspace::install(launcher.0, cx)?;
@@ -1155,7 +1143,9 @@ pub fn run(
                 cx.set_global(ClipboardWindow(clipboard.0, clipboard.1.clone()));
                 let notes = start_notes(cx)?;
                 note_reminders::install(notes.0, cx)?;
-                note_capsules::install(cx)?;
+                if let Err(error) = note_capsules::install(cx) {
+                    platform::startup_error(error, cx).detach();
+                }
                 start_traffic(cx);
                 if !window_probe
                     && initial_host.module_enabled(crate::settings::ModuleId::Traffic)
@@ -1178,9 +1168,6 @@ pub fn run(
                 // and report failed registrations after startup so the user can rebind them.
                 let warnings = bind_host_hotkeys(&initial_host, cx);
                 folder_jump_view::install(launcher.0, cx)?;
-                if let Err(error) = plugin_views::restore_hotkeys(cx) {
-                    platform::startup_error(error, cx).detach();
-                }
                 start_tray(
                     launcher.0,
                     clipboard.clone(),
@@ -1221,14 +1208,6 @@ pub fn run(
                         })
                         .map_err(|error| error.to_string())?;
                 }
-                if !warnings.is_empty() {
-                    let message = crate::i18n::tr("以下热键注册失败。其他功能可以正常使用，请在设置的热键页面修改冲突的组合键。", "The following hotkeys could not be registered. Other features remain available. Change conflicting shortcuts in Settings > Hotkeys & Modules.");
-                    platform::startup_error(
-                        format!("{message}\n\n{}", warnings.join("\n")),
-                        cx,
-                    )
-                    .detach();
-                }
                 Ok::<_, String>(())
             })();
             if let Err(error) = started {
@@ -1251,52 +1230,22 @@ fn request_quit(
     (notes_window, notes): (AnyWindowHandle, WeakEntity<NotesPanel>),
     cx: &mut App,
 ) -> bool {
-    let plugins = match plugin_views::begin_drain(true, cx) {
-        Ok(plugins) => plugins,
-        Err(error) => {
-            settings_view::show_plugin_status(error, cx);
-            return false;
-        }
-    };
-    let done = move |cx: &mut App| {
-        request_quit_after_plugins((clipboard_window, clipboard), (notes_window, notes), cx)
-    };
-    if plugins.is_empty() {
-        done(cx);
-    } else {
-        settings_view::quit_after_plugins(plugins, Box::new(done), cx);
+    if cx.global::<Quitting>().0 {
+        return false;
     }
+    cx.global_mut::<Quitting>().0 = true;
+    flush_before_quit((clipboard_window, clipboard), (notes_window, notes), cx);
     true
 }
 
 pub(crate) fn recover_after_failed_quit(cx: &mut App) {
-    if !plugin_views::quit_draining(cx) {
+    if !cx.global::<Quitting>().0 {
         return;
     }
+    cx.global_mut::<Quitting>().0 = false;
     cancel_pending_install(cx);
     cx.global_mut::<BackupRestore>().requested = None;
-    plugin_views::end_drain(cx);
-    let result = clipboard::data_directory()
-        .map_err(|error| error.to_string())
-        .and_then(|dir| crate::plugins::list(&dir).map_err(|error| error.to_string()))
-        .and_then(|plugins| plugin_views::restore_missing(&plugins, cx));
-    if let Err(error) = result {
-        settings_view::mark_quit_aborted(
-            format!("Exit cancelled; plugin restoration failed: {error}"),
-            cx,
-        );
-        platform::startup_error(
-            format!("Could not restart plugins after cancelled exit: {error}"),
-            cx,
-        )
-        .detach();
-    } else {
-        settings_view::mark_quit_aborted(
-            "Exit cancelled; eligible plugins were restored".into(),
-            cx,
-        );
-    }
-    reload_launcher_plugins(cx);
+    settings_view::mark_quit_aborted(crate::i18n::tr("已取消退出", "Exit cancelled").into(), cx);
 }
 
 pub(crate) fn cancel_pending_install(cx: &mut App) {
@@ -1310,7 +1259,7 @@ pub(crate) fn request_update_install(
     directory: std::path::PathBuf,
     cx: &mut App,
 ) -> Result<(), String> {
-    if plugin_views::is_draining(cx)
+    if cx.global::<Quitting>().0
         || cx.global::<PendingInstall>().0.is_some()
         || cx.global::<BackupRestore>().requested.is_some()
     {
@@ -1330,7 +1279,7 @@ pub(crate) fn request_update_install(
 }
 
 pub(crate) fn request_backup_restore(backup: BackupToRestore, cx: &mut App) -> Result<(), String> {
-    if plugin_views::is_draining(cx)
+    if cx.global::<Quitting>().0
         || cx.global::<PendingInstall>().0.is_some()
         || cx.global::<BackupRestore>().requested.is_some()
     {
@@ -1363,7 +1312,7 @@ pub(crate) fn finish_quit(cx: &mut App) {
     cx.quit();
 }
 
-fn request_quit_after_plugins(
+fn flush_before_quit(
     (clipboard_window, clipboard): (AnyWindowHandle, WeakEntity<HistoryPanel>),
     (notes_window, notes): (AnyWindowHandle, WeakEntity<NotesPanel>),
     cx: &mut App,
@@ -1522,60 +1471,12 @@ fn sync_tray_visibility(show: bool, cx: &mut App) {
     }
 }
 
-pub(crate) fn notify_tray(title: &str, text: &str, cx: &mut App) -> Result<(), String> {
-    let owner = cx
-        .try_global::<TrayState>()
-        .filter(|state| state.installed)
-        .map(|state| state.owner)
-        .ok_or("The spark233 tray icon must be enabled for notifications")?;
-    owner
-        .update(cx, |_, window, _| {
-            platform::tray::notify(window, title, text)
-        })
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
-}
-
 fn install_tray_icon(cx: &mut App) -> Result<(), String> {
-    use platform::tray::Command as Tray;
     let launcher = cx.global::<TrayState>().owner;
-    let events =
-        launcher
-            .update(cx, |_, window, _| {
-                platform::tray::install(window, || {
-                    match clipboard::data_directory()
-                        .map_err(Into::into)
-                        .and_then(|dir| crate::plugins::list(&dir))
-                    {
-                        Ok(plugins) => plugins
-                            .into_iter()
-                            .filter(|plugin| plugin.enabled())
-                            .flat_map(|plugin| {
-                                let id = plugin.manifest.id;
-                                let name = plugin.manifest.name;
-                                plugin.manifest.extensions.tray_panels.into_iter().map(
-                                    move |panel| {
-                                        let label = format!("{name}: {panel}").replace('&', "&&");
-                                        (
-                                            Tray::PluginPanel {
-                                                plugin_id: id.clone(),
-                                                panel,
-                                            },
-                                            label,
-                                        )
-                                    },
-                                )
-                            })
-                            .collect(),
-                        Err(error) => {
-                            eprintln!("Could not list tray plugin panels: {error}");
-                            Vec::new()
-                        }
-                    }
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+    let events = launcher
+        .update(cx, |_, window, _| platform::tray::install(window))
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let listener = cx.spawn(async move |cx| {
         while let Ok(command) = events.recv().await {
             cx.update(|cx| dispatch_tray_command(command, cx));
@@ -1624,9 +1525,6 @@ pub(super) fn dispatch_tray_command(command: platform::tray::Command, cx: &mut A
         Tray::Screenshots => open_screenshot_history(cx),
         Tray::Translate => open_translation(None, cx),
         Tray::Settings => open_settings(cx),
-        Tray::PluginPanel { plugin_id, panel } => {
-            plugin_views::open_by_id(&plugin_id, crate::plugins::ViewKind::Panel, &panel, cx);
-        }
         Tray::Quit => {
             request_quit(clipboard, notes, cx);
         }
@@ -1640,25 +1538,27 @@ pub(crate) fn show_screenshot_window(window: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn recognize_clipboard_image(path: std::path::PathBuf, window: &Window, cx: &mut App) {
-    WindowHost::hide(window, cx, true);
-    cx.defer(move |cx| {
-        if let Ok((handle, view)) = ensure_screenshots_window(cx) {
-            let _ = handle.update(cx, |_, window, cx| {
-                show_screenshot_window(window, cx);
-                let _ = view.update(cx, |view, cx| view.recognize(path, window, cx));
-            });
-        }
+    let source = window.window_handle();
+    cx.defer(move |cx| with_screenshots(cx, |view, window, cx| {
+        let _ = source.update(cx, |_, source, cx| WindowHost::hide(source, cx, true));
+        show_screenshot_window(window, cx);
+        view.recognize(path, window, cx);
+    }));
+}
+
+fn with_screenshots(cx: &mut App, action: impl FnOnce(&mut ScreenshotPanel, &mut Window, &mut gpui_kit::Context<ScreenshotPanel>)) {
+    let result = ensure_screenshots_window(cx).and_then(|(handle, view)| {
+        handle.update(cx, |_, window, cx| {
+            view.update(cx, |panel, cx| action(panel, window, cx))
+        }).and_then(|result| result).map_err(|error| error.to_string())
     });
+    if let Err(error) = result {
+        platform::startup_error(format!("{}: {error}", crate::i18n::tr("无法打开截图窗口", "Cannot open screenshot window")), cx).detach();
+    }
 }
 
 fn edit_screenshot(id: String, cx: &mut App) {
-    cx.defer(move |cx| {
-        if let Ok((handle, view)) = ensure_screenshots_window(cx) {
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| view.capture(Some(id), window, cx));
-            });
-        }
-    });
+    cx.defer(move |cx| with_screenshots(cx, |view, window, cx| view.capture(Some(id), window, cx)));
 }
 
 fn restore_screenshot_cards(cx: &mut App) {
@@ -1681,14 +1581,12 @@ fn restore_screenshot_cards(cx: &mut App) {
 }
 
 fn open_screenshot_history(cx: &mut App) {
-    if let Ok((handle, view)) = ensure_screenshots_window(cx) {
-        let _ = handle.update(cx, |_, window, cx| {
-            if !platform::has_foreground(window) {
-                WindowHost::show(window, cx);
-            }
-            let _ = view.update(cx, |view, cx| view.reload(cx));
-        });
-    }
+    with_screenshots(cx, |view, window, cx| {
+        if !platform::has_foreground(window) {
+            WindowHost::show(window, cx);
+        }
+        view.reload(cx);
+    });
 }
 
 fn ensure_screenshots_window(
@@ -1725,7 +1623,7 @@ fn ensure_screenshots_window(
         titlebar: None,
         kind: WindowKind::PopUp,
         show: false,
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
         ..Default::default()
     };
     let (handle, view) = WindowHost::open(options, Mode::Activate, cx, |window, cx| {
@@ -1843,7 +1741,7 @@ fn open_traffic(monitor: Entity<TrafficMonitor>, card: bool, cx: &mut App) -> Re
         },
         show: !card,
         is_resizable: !card,
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
         ..Default::default()
     };
     let mode = if card { Mode::Card } else { Mode::Activate };
@@ -2045,7 +1943,7 @@ fn start_card_probe(cx: &mut App) -> Result<(), String> {
             kind: WindowKind::PopUp,
             show: true,
             is_resizable: false,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
             ..Default::default()
         },
         Mode::Card,
@@ -2585,7 +2483,7 @@ fn start_notes(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>)
         titlebar: None,
         kind: WindowKind::PopUp,
         show: false,
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
         ..Default::default()
     };
     let (window, view) = WindowHost::open(options, Mode::Activate, cx, |window, cx| {
@@ -2676,23 +2574,23 @@ fn start_notes(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>)
                                 notes::replace_category(&db, from, to)?;
                                 Ok(NoteResponse::Notes(notes::list(&db, *deleted)?))
                             }
-                            NoteCommand::CardBody(note, body, checkpoint, _) => {
+                            NoteCommand::CardBody(note, title, body, checkpoint, _) => {
                                 use crate::notes_panel::CardNote;
                                 use std::sync::atomic::Ordering;
                                 let id = match note {
                                     CardNote::Saved(id) => {
-                                        notes::save_body(&mut db, *id, body, *checkpoint)?;
+                                        notes::save_body(&mut db, *id, title.as_deref(), body, *checkpoint)?;
                                         *id
                                     }
                                     CardNote::Draft(saved, bounds) => {
                                         let id = saved.load(Ordering::Acquire);
                                         if id != 0 {
-                                            notes::save_body(&mut db, id, body, *checkpoint)?;
+                                            notes::save_body(&mut db, id, title.as_deref(), body, *checkpoint)?;
                                             id
-                                        } else if body.trim().is_empty() {
+                                        } else if body.trim().is_empty() && title.as_ref().is_none_or(|t|t.trim().is_empty()) {
                                             return Ok(NoteResponse::CardSaved(None, Vec::new()));
                                         } else {
-                                            let id = notes::create_card(&mut db, body, *bounds)?;
+                                            let id = notes::create_card(&mut db, title.as_deref().unwrap_or(""), body, *bounds)?;
                                             saved.store(id, Ordering::Release);
                                             id
                                         }

@@ -77,6 +77,7 @@ pub(crate) fn changed(note: i64, next: Option<i64>, cx: &mut App) {
         && Some(due) != next
     {
         cx.global_mut::<Scheduler>().popup = None;
+        super::note_capsules::highlight(None, cx);
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
     reschedule(cx);
@@ -98,6 +99,7 @@ pub(crate) fn next_local_preset(evening: bool) -> Option<i64> {
 
 fn show(reminder: Reminder, cx: &mut App) -> Result<(), String> {
     let note = reminder.note;
+    super::note_capsules::highlight(Some(note), cx);
     let due = reminder.due;
     let mut bounds = Bounds::centered(None, size(px(325.), px(135.)), cx);
     if let Some(display) = cx.primary_display() {
@@ -163,6 +165,7 @@ impl Popup {
                     Ok(note) => {
                         window.remove_window();
                         cx.global_mut::<Scheduler>().popup = None;
+                        super::note_capsules::highlight(None, cx);
                         if open {
                             cx.defer(move |cx| super::open_note(note, cx));
                         }

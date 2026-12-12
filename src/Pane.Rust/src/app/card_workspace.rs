@@ -626,6 +626,7 @@ impl WorkspaceNote {
         let (reply, response) = async_channel::bounded(1);
         if let Err(error) = commands.try_send(Command::CardBody(
             CardNote::Saved(self.id),
+            None,
             body.clone(),
             checkpoint,
             reply,

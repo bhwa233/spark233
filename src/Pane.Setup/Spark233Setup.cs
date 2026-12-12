@@ -85,7 +85,8 @@ internal static partial class Spark233Setup
             {
                 "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 Path.Combine(temporary, "install-spark233.ps1"), "-InstallDir", root,
-                "-DisplayVersion", assembly.GetName().Version!.ToString(3),
+                "-DisplayVersion", assembly.GetName().Version is { Revision: > 0 } version
+                    ? version.ToString(4) : assembly.GetName().Version!.ToString(3),
             })
                 start.ArgumentList.Add(arg);
             if (autostart) start.ArgumentList.Add("-Autostart");

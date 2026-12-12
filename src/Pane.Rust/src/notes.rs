@@ -168,6 +168,7 @@ pub fn versions(db: &Connection, id: i64) -> rusqlite::Result<Vec<Version>> {
 pub fn save_body(
     db: &mut Connection,
     id: i64,
+    new_title: Option<&str>,
     body: &str,
     checkpoint: bool,
 ) -> rusqlite::Result<()> {
@@ -177,13 +178,13 @@ pub fn save_body(
         [id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if previous != body {
+    if previous != body || new_title.is_some_and(|t| t != title) {
         if checkpoint {
             record_version(&tx, id, &title, &previous)?;
         }
         tx.execute(
-            "UPDATE notes SET body=?1,updated=unixepoch() WHERE id=?2",
-            params![body, id],
+            "UPDATE notes SET body=?1,title=coalesce(?3,title),updated=unixepoch() WHERE id=?2",
+            params![body, id, new_title],
         )?;
     }
     tx.commit()
@@ -191,13 +192,14 @@ pub fn save_body(
 
 pub(crate) fn create_card(
     db: &mut Connection,
+    title: &str,
     body: &str,
     bounds: PinBounds,
 ) -> rusqlite::Result<i64> {
     let tx = db.transaction()?;
     let id = tx.query_row(
-        "INSERT INTO notes (title, body, updated) VALUES ('', ?1, unixepoch()) RETURNING id",
-        [body],
+        "INSERT INTO notes (title, body, updated) VALUES (?2, ?1, unixepoch()) RETURNING id",
+        [body, title],
         |row| row.get(0),
     )?;
     set_card(&tx, id, Some(bounds))?;
@@ -280,7 +282,7 @@ mod card_tests {
             }),
         )
         .unwrap();
-        save_body(&mut connection, note, "Second", true).unwrap();
+        save_body(&mut connection, note, None, "Second", true).unwrap();
         let metadata = Draft {
             title: "Updated title".into(),
             category: "Work".into(),

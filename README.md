@@ -1,6 +1,6 @@
 # spark233
 
-spark233 是基于 Rust 和 GPUI Kit 的 Windows x64 工具箱，集成应用启动器、剪贴板历史、截图与 OCR、便签、离线词典、翻译和插件。
+spark233 是基于 Rust 和 GPUI Kit 的 Windows x64 工具箱，集成应用启动器、剪贴板历史、截图与 OCR、便签、离线词典和翻译。
 
 本仓库从 Pane 的 Rust 版本独立导入，包含基线提交及导入时工作区中的 spark233 改动。 [导入基线](https://github.com/bhwa233/Pane/tree/583e371b1ddab05f0b9a8ca83c6222b14799ca04) · [Pane 上游](https://github.com/LBEILC/Pane)
 
@@ -18,7 +18,7 @@ Copy-Item ./out/native-payload/Pane.Native.dll ./src/Pane.Rust/target/release/
 ./src/Pane.Rust/target/release/spark233.exe
 ```
 
-用 `Alt+Space` 打开启动器，`Alt+V` 打开剪贴板历史。托盘菜单提供其他功能入口。 [快捷键、数据目录和插件接口](src/Pane.Rust/README.md)
+用 `Alt+Space` 打开启动器，`Alt+V` 打开剪贴板历史。托盘菜单提供其他功能入口。 [快捷键和数据目录](src/Pane.Rust/README.md)
 
 ## 安装包
 
@@ -28,7 +28,7 @@ Copy-Item ./out/native-payload/Pane.Native.dll ./src/Pane.Rust/target/release/
 ./scripts/package-rust-setup.ps1 -NativePayloadRoot ./out/native-payload
 ```
 
-产物为 `dist/spark233-setup/spark233-setup.exe`。更新器读取本仓库 Releases 的稳定 `spark233-v*` 标签，并校验安装 EXE 的 SHA-256。 [载荷目录、便携包与发布步骤](src/Pane.Rust/README.md#package)
+正式发布使用 `./scripts/package-rust-setup.ps1 -NativePayloadRoot ./out/native-payload -Release`，脚本按香港日期和已有标签计算版本号，并输出 `spark233-setup-<版本>.exe`。一般打包沿用 `src/Pane.Rust/release-version.txt`。更新器读取稳定 `spark233-v*` 标签并校验安装 EXE 的 SHA-256。 [载荷目录、便携包与发布步骤](src/Pane.Rust/README.md#package)
 
 ## 同步和许可
 

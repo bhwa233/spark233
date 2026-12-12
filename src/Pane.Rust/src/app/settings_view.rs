@@ -9,10 +9,8 @@ use crate::{
             AUTO_ATTACH_SECONDS, IconStyle, KeepInput, QuickLink, QuickLinkKind, SearchEngine,
         },
     },
-    platform, plugins,
-    settings::{
-        BackdropKind, HostSettings, HotkeySpec, HotkeysConfig, ModuleId, ThemeMode, WordsJoinMode,
-    },
+    platform,
+    settings::{HostSettings, HotkeySpec, HotkeysConfig, ModuleId, ThemeMode, WordsJoinMode},
     sync, updates,
 };
 use gpui_kit::assets::IconName;
@@ -29,19 +27,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 struct SettingsHost(AnyWindowHandle, WeakEntity<SettingsView>);
 impl Global for SettingsHost {}
-type QuitCompletion = Box<dyn FnOnce(&mut App)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
-    ModulesPlugins,
+    Capabilities,
     Launcher,
     WordsHotkeys,
     CloudSync,
@@ -91,7 +85,7 @@ impl HotkeyField {
 impl Tab {
     const ALL: [Self; 7] = [
         Self::General,
-        Self::ModulesPlugins,
+        Self::Capabilities,
         Self::Launcher,
         Self::WordsHotkeys,
         Self::CloudSync,
@@ -102,7 +96,7 @@ impl Tab {
     fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Settings,
-            Self::ModulesPlugins => IconName::LayoutDashboard,
+            Self::Capabilities => IconName::LayoutDashboard,
             Self::Launcher => IconName::Search,
             Self::WordsHotkeys => IconName::Keyboard,
             Self::CloudSync => IconName::Globe,
@@ -114,12 +108,12 @@ impl Tab {
     fn description(self) -> &'static str {
         match self {
             Self::General => tr(
-                "语言、主题、强调色、圆角与常规行为",
-                "Language, theme, accent color, corners, and startup",
+                "语言、主题、强调色与常规行为",
+                "Language, theme, accent color, and startup",
             ),
-            Self::ModulesPlugins => tr(
-                "启停内置能力与管理外部插件",
-                "Toggle built-in capabilities and manage plugins",
+            Self::Capabilities => tr(
+                "选择要启用的内置功能",
+                "Choose which built-in features to enable",
             ),
             Self::Launcher => tr(
                 "外观尺寸、输入保留策略、快捷链接与搜索引擎",
@@ -147,7 +141,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Self::General => tr("通用与外观", "General & Appearance"),
-            Self::ModulesPlugins => tr("能力与插件", "Capabilities & Plugins"),
+            Self::Capabilities => tr("能力", "Capabilities"),
             Self::Launcher => tr("启动器", "Launcher"),
             Self::WordsHotkeys => tr("热键、分词与模块", "Hotkeys & Modules"),
             Self::CloudSync => tr("云同步", "Cloud Sync"),
@@ -206,7 +200,7 @@ pub(crate) fn open(cx: &mut App) {
             is_minimizable: true,
             titlebar: None,
             show: false,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
@@ -224,79 +218,6 @@ pub(crate) fn open(cx: &mut App) {
                 let _ = handle.update(cx, |_, window, cx| WindowHost::show(window, cx));
             }
             Err(error) => platform::startup_error(error, cx).detach(),
-        }
-    });
-}
-
-pub(crate) fn stop_from_launcher(plugin: plugins::Plugin, uninstall: bool, cx: &mut App) {
-    open(cx);
-    cx.defer(move |cx| {
-        if let Some(SettingsHost(handle, view)) = cx.try_global::<SettingsHost>() {
-            let (handle, view) = (*handle, view.clone());
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.tab = Tab::ModulesPlugins;
-                    if !super::plugin_views::is_draining(cx)
-                        && view.reload_queue.is_none()
-                        && !view.stopping_plugins.contains_key(&plugin.manifest.id)
-                    {
-                        view.stop_plugin(
-                            plugin,
-                            if uninstall {
-                                PluginStop::Uninstall
-                            } else {
-                                PluginStop::Disable
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                });
-            });
-        }
-    });
-}
-
-pub(crate) fn reload_from_launcher(cx: &mut App) {
-    open(cx);
-    cx.defer(|cx| {
-        if let Some(SettingsHost(handle, view)) = cx.try_global::<SettingsHost>() {
-            let (handle, view) = (*handle, view.clone());
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    view.tab = Tab::ModulesPlugins;
-                    if view.reload_queue.is_some() || !view.stopping_plugins.is_empty() {
-                        view.status = Some("A plugin is already stopping".into());
-                        cx.notify();
-                        return;
-                    }
-                    match super::plugin_views::begin_drain(false, cx) {
-                        Ok(plugins) => view.reload_queue = Some(plugins.into()),
-                        Err(error) => {
-                            view.status = Some(error);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    view.reload_next(window, cx);
-                });
-            });
-        }
-    });
-}
-
-pub(crate) fn show_plugin_status(message: String, cx: &mut App) {
-    open(cx);
-    cx.defer(move |cx| {
-        if let Some(SettingsHost(handle, view)) = cx.try_global::<SettingsHost>() {
-            let (handle, view) = (*handle, view.clone());
-            let _ = handle.update(cx, |_, _, cx| {
-                view.update(cx, |view, cx| {
-                    view.tab = Tab::ModulesPlugins;
-                    view.status = Some(message);
-                    cx.notify();
-                })
-            });
         }
     });
 }
@@ -329,54 +250,10 @@ pub(super) fn show_backup_status(message: String, cx: &mut App) {
     });
 }
 
-pub(crate) fn quit_after_plugins(
-    plugins: Vec<plugins::Plugin>,
-    done: QuitCompletion,
-    cx: &mut App,
-) {
-    open(cx);
-    cx.defer(move |cx| {
-        let started = if let Some(SettingsHost(handle, view)) = cx.try_global::<SettingsHost>() {
-            let (handle, view) = (*handle, view.clone());
-            handle
-                .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| {
-                        view.tab = Tab::ModulesPlugins;
-                        view.quit_completion = Some(done);
-                        view.quit_cancelled = false;
-                        view.reload_queue = Some(plugins.into());
-                        view.reload_next(window, cx);
-                    })
-                })
-                .is_ok_and(|result| result.is_ok())
-        } else {
-            false
-        };
-        if !started {
-            super::recover_after_failed_quit(cx);
-            platform::startup_error("Could not open plugin shutdown controls".to_owned(), cx)
-                .detach();
-        }
-    });
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PluginStop {
-    Disable,
-    Uninstall,
-    Reload,
-}
-
 struct SettingsView {
     tab: Tab,
     host: HostSettings,
     launcher: LauncherState,
-    plugins: Vec<plugins::Plugin>,
-    stopping_plugins: HashMap<String, Option<plugins::session::Session>>,
-    reload_queue: Option<VecDeque<plugins::Plugin>>,
-    quit_completion: Option<QuitCompletion>,
-    quit_cancelled: bool,
-    fonts: Vec<String>,
     sync_creds: Option<sync::StoredCredentials>,
     sync_server: Entity<InputState>,
     sync_code: Entity<InputState>,
@@ -418,15 +295,10 @@ impl SettingsView {
             .as_deref()
             .and_then(|d| LauncherState::read(d).ok())
             .unwrap_or_default();
-        let plugin_list = dir
-            .as_deref()
-            .and_then(|d| plugins::list(d).ok())
-            .unwrap_or_default();
         let sync_creds = dir
             .as_deref()
             .and_then(|d| sync::StoredCredentials::read(d).ok())
             .flatten();
-        let fonts = platform::host::installed_fonts();
 
         let sync_server = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
@@ -526,12 +398,6 @@ impl SettingsView {
             tab: Tab::General,
             host,
             launcher,
-            plugins: plugin_list,
-            stopping_plugins: HashMap::new(),
-            reload_queue: None,
-            quit_completion: None,
-            quit_cancelled: false,
-            fonts,
             sync_creds,
             sync_server,
             sync_code,
@@ -556,161 +422,14 @@ impl SettingsView {
             recording_hotkey: None,
             large_files_input,
             mirror_input,
-            backup_scope: TransferScope::all(),
+            backup_scope: TransferScope {
+                plugins: false,
+                ..TransferScope::all()
+            },
             busy: false,
             status: None,
             update_info: super::pending_update(cx),
         }
-    }
-
-    fn stop_plugin(
-        &mut self,
-        plugin: plugins::Plugin,
-        action: PluginStop,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = plugin.manifest.id.clone();
-        let session = plugin.take_session();
-        super::plugin_views::begin_shutdown(&id, cx);
-        let shutdown = match session
-            .as_ref()
-            .map(|session| session.request_shutdown())
-            .transpose()
-        {
-            Ok(shutdown) => shutdown,
-            Err(error) => {
-                super::plugin_views::release_hotkeys(&id, cx);
-                if action == PluginStop::Reload {
-                    self.batch_failed(error, cx);
-                } else {
-                    self.status = Some(error);
-                }
-                cx.notify();
-                return;
-            }
-        };
-        self.stopping_plugins.insert(id.clone(), session.clone());
-        self.status = Some(crate::i18n::tr_format!(
-            "正在停止 {}…",
-            "Stopping {}...",
-            plugin.manifest.name
-        ));
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = async {
-                if let Some(shutdown) = shutdown {
-                    shutdown.recv().await.map_err(|_| {
-                        crate::i18n::tr("插件会话已关闭", "Plugin session closed").to_owned()
-                    })??;
-                }
-                cx.background_spawn(async move {
-                    match action {
-                        PluginStop::Uninstall => plugins::uninstall(&plugin),
-                        PluginStop::Disable => plugins::enable(&plugin, false),
-                        PluginStop::Reload => Ok(()),
-                    }
-                })
-                .await
-                .map_err(|error| error.to_string())
-            }
-            .await;
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    this.stopping_plugins.remove(&id);
-                    super::plugin_views::release_hotkeys(&id, cx);
-                    match result {
-                        Ok(()) if action == PluginStop::Reload => {
-                            this.reload_next(window, cx);
-                            return;
-                        }
-                        Ok(()) if action == PluginStop::Uninstall => {
-                            this.status =
-                                Some(crate::i18n::tr("插件已卸载", "Plugin uninstalled").into())
-                        }
-                        Ok(()) => {
-                            this.status =
-                                Some(crate::i18n::tr("插件已停用", "Plugin disabled").into())
-                        }
-                        Err(error) => {
-                            if action == PluginStop::Reload {
-                                this.batch_failed(error, cx);
-                                return;
-                            }
-                            this.status = Some(error);
-                        }
-                    }
-                    this.refresh(cx);
-                    super::reload_launcher_plugins(cx);
-                })
-            });
-        })
-        .detach();
-    }
-
-    fn reload_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(plugin) = self.reload_queue.as_mut().and_then(VecDeque::pop_front) {
-            self.stop_plugin(plugin, PluginStop::Reload, window, cx);
-            return;
-        }
-        self.reload_queue = None;
-        if let Some(done) = self.quit_completion.take() {
-            self.status =
-                Some(crate::i18n::tr("正在保存数据并退出…", "Saving data and exiting...").into());
-            cx.notify();
-            done(cx);
-            return;
-        }
-        let cancelled = std::mem::take(&mut self.quit_cancelled);
-        super::plugin_views::end_drain(cx);
-        let result = clipboard::data_directory()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| plugins::list(&dir).map_err(|error| error.to_string()))
-            .and_then(|plugins| {
-                if cancelled {
-                    super::plugin_views::restore_missing(&plugins, cx)
-                } else {
-                    super::plugin_views::reload_hotkeys(&plugins, cx)
-                }
-            });
-        self.status = Some(match result {
-            Ok(()) if cancelled => crate::i18n::tr("已取消退出", "Quit cancelled").into(),
-            Ok(()) => crate::i18n::tr("插件已重新加载", "Plugins reloaded").into(),
-            Err(error) => {
-                crate::i18n::tr_format!(
-                    "重新加载失败：{error}。部分插件可能已停止，请重试。",
-                    "Reload failed: {error}. Some plugins may be stopped; retry reload."
-                )
-            }
-        });
-        self.refresh(cx);
-        super::reload_launcher_plugins(cx);
-    }
-
-    fn batch_failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.reload_queue = None;
-        self.quit_completion = None;
-        self.quit_cancelled = false;
-        super::cancel_pending_install(cx);
-        super::plugin_views::end_drain(cx);
-        let recovery = clipboard::data_directory()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| plugins::list(&dir).map_err(|error| error.to_string()))
-            .and_then(|plugins| super::plugin_views::restore_missing(&plugins, cx));
-        self.status = Some(match recovery {
-            Ok(()) => crate::i18n::tr_format!(
-                "插件停止失败：{error}。已恢复可恢复的插件。",
-                "Plugin shutdown failed: {error}. Eligible plugins were restored."
-            ),
-            Err(recovery) => {
-                crate::i18n::tr_format!(
-                    "插件停止失败：{error}，重启插件失败：{recovery}",
-                    "Plugin shutdown failed: {error}; could not restart plugins: {recovery}"
-                )
-            }
-        });
-        self.refresh(cx);
-        super::reload_launcher_plugins(cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -721,9 +440,6 @@ impl SettingsView {
         if let Ok(dir) = clipboard::data_directory() {
             if let Ok(state) = LauncherState::read(&dir) {
                 self.launcher = state;
-            }
-            if let Ok(list) = plugins::list(&dir) {
-                self.plugins = list;
             }
             if let Ok(creds) = sync::StoredCredentials::read(&dir) {
                 self.sync_creds = creds;
@@ -1196,7 +912,7 @@ impl SettingsView {
                         this.status = Some(crate::i18n::tr_format!(
                             "已是最新版本（{}）",
                             "Up to date ({})",
-                            updates::CURRENT_VERSION
+                            updates::DISPLAY_VERSION
                         ));
                     }
                     Err(e) => this.status = Some(e.to_string()),
@@ -1375,7 +1091,6 @@ impl Render for SettingsView {
         );
 
         let weak = cx.weak_entity();
-        let fonts = self.fonts.clone();
         div()
             .size_full()
             .flex()
@@ -1466,7 +1181,7 @@ impl Render for SettingsView {
                                         let active = self.tab == tab;
                                         Button::new(("settings-tab", i))
                                             .accessibility_label(tab.label())
-                                            .when(active, |b| b.primary())
+                                            .when(active, |b| b.bg(cx.theme().list_active))
                                             .when(!active, |b| b.ghost())
                                             .child(
                                                 div()
@@ -1492,9 +1207,10 @@ impl Render for SettingsView {
                                     .border_color(cx.theme().border)
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(tr(
-                                        "更改会自动保存 · v0.1.0",
-                                        "Changes save automatically · v0.1.0",
+                                    .child(crate::i18n::tr_format!(
+                                        "更改会自动保存 · v{}",
+                                        "Changes save automatically · v{}",
+                                        updates::DISPLAY_VERSION
                                     )),
                             ),
                     )
@@ -1564,9 +1280,6 @@ impl Render for SettingsView {
                                     .flex_col()
                                     .gap_4()
                             .when(self.tab == Tab::General, |body| {
-                                let w_bg = weak.clone();
-                                let w_font = weak.clone();
-                                let font_choices: Vec<String> = fonts.iter().take(40).cloned().collect();
                                 let stroke = cx.theme().border;
                                 let card_bg = cx.theme().group_box;
                                 let muted = cx.theme().muted_foreground;
@@ -1735,7 +1448,7 @@ impl Render for SettingsView {
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child(tr("视觉与动效", "Visuals & Motion")),
+                                                .child(tr("外观", "Appearance")),
                                         )
                                         .child(
                                             div()
@@ -1758,6 +1471,7 @@ impl Render for SettingsView {
                                                         .gap_2()
                                                         .children(
                                                             [
+                                                                ("system", tr("跟随系统", "System"), platform::host::system_accent()),
                                                                 ("#fafafa", tr("极简白", "Monochrome"), 0xfafafaffu32),
                                                                 ("#34d399", tr("薄荷绿", "Emerald"), 0x34d399ff),
                                                                 ("#fbbf24", tr("琥珀黄", "Amber"), 0xfbbf24ff),
@@ -1797,315 +1511,49 @@ impl Render for SettingsView {
                                                             }),
                                                         )
                                                         .into_any_element(),
-                                                ))
-                                                .child(setting_row(
-                                                    tr("窗口圆角", "Corner radius"),
-                                                    tr(
-                                                        "调整悬浮面板与宿主窗口的边缘圆角",
-                                                        "Adjust the corner radius of windows and panels",
-                                                    ),
-                                                    true,
-                                                    TabBar::new("set-radius")
-                                                        .segmented()
-                                                        .small()
-                                                        .selected_index(
-                                                            if self.host.panel_radius < 10. {
-                                                                0
-                                                            } else if self.host.panel_radius < 16. {
-                                                                1
-                                                            } else {
-                                                                2
-                                                            },
-                                                        )
-                                                        .child(KitTab::new().label(tr("紧凑 8px", "Compact 8px")))
-                                                        .child(KitTab::new().label(tr("标准 12px", "Standard 12px")))
-                                                        .child(KitTab::new().label(tr("柔和 20px", "Rounded 20px")))
-                                                        .on_click(cx.listener(|v, &idx, _, cx| {
-                                                            v.host.panel_radius = match idx {
-                                                                0 => 8.0,
-                                                                1 => 12.0,
-                                                                _ => 20.0,
-                                                            };
-                                                            v.save_host(cx);
-                                                        }))
-                                                        .into_any_element(),
-                                                ))
-                                                .child(setting_row(
-                                                    tr("动效速度", "Motion speed"),
-                                                    tr(
-                                                        "控制面板展开、切换与列表过渡时长",
-                                                        "Control transition duration for panels and lists",
-                                                    ),
-                                                    true,
-                                                    TabBar::new("set-motion")
-                                                        .segmented()
-                                                        .small()
-                                                        .selected_index(
-                                                            if self.host.motion_speed < 0.75 {
-                                                                0
-                                                            } else if self.host.motion_speed < 1.25 {
-                                                                1
-                                                            } else {
-                                                                2
-                                                            },
-                                                        )
-                                                        .child(KitTab::new().label("0.5×"))
-                                                        .child(KitTab::new().label("1.0×"))
-                                                        .child(KitTab::new().label("1.5×"))
-                                                        .on_click(cx.listener(|v, &idx, _, cx| {
-                                                            v.host.motion_speed = match idx {
-                                                                0 => 0.5,
-                                                                1 => 1.0,
-                                                                _ => 1.5,
-                                                            };
-                                                            v.save_host(cx);
-                                                        }))
-                                                        .into_any_element(),
-                                                ))
-                                                .child(setting_row(
-                                                    tr("玻璃背景", "Glass Backdrop"),
-                                                    tr(
-                                                        "调整窗口底层桌面材质效果",
-                                                        "Choose the window backdrop material",
-                                                    ),
-                                                    true,
-                                                    Button::new("set-backdrop")
-                                                        .small()
-                                                        .label(self.host.glass_dark.backdrop.label())
-                                                        .dropdown_menu(move |menu, _, _| {
-                                                            BackdropKind::ALL.into_iter().fold(menu, |menu, kind| {
-                                                                let w = w_bg.clone();
-                                                                menu.item(PopupMenuItem::new(kind.label()).on_click(
-                                                                    move |_, _, cx| {
-                                                                        let _ = w.update(cx, |v, cx| {
-                                                                            v.host.glass_light.backdrop = kind;
-                                                                            v.host.glass_dark.backdrop = kind;
-                                                                            v.save_host(cx);
-                                                                        });
-                                                                    },
-                                                                ))
-                                                            })
-                                                        })
-                                                        .into_any_element(),
-                                                ))
-                                                .child(setting_row(
-                                                    tr("界面字体", "Font Family"),
-                                                    tr(
-                                                        "自定义全局界面字体族",
-                                                        "Customize the global interface font family",
-                                                    ),
-                                                    false,
-                                                    Button::new("set-font")
-                                                        .small()
-                                                        .label(self.host.font_family.clone())
-                                                        .dropdown_menu(move |menu, _, _| {
-                                                            font_choices.iter().fold(menu, |menu, name| {
-                                                                let w = w_font.clone();
-                                                                let name = name.clone();
-                                                                menu.item(PopupMenuItem::new(name.clone()).on_click(
-                                                                    move |_, _, cx| {
-                                                                        let _ = w.update(cx, |v, cx| {
-                                                                            v.host.font_family = name.clone();
-                                                                            v.save_host(cx);
-                                                                        });
-                                                                    },
-                                                                ))
-                                                            })
-                                                        })
-                                                        .into_any_element(),
                                                 )),
                                         ),
                                 )
                             })
-                            .when(self.tab == Tab::ModulesPlugins, |body| {
-                                let plugins = self.plugins.clone();
-                                body.child(crate::i18n::tr("内置功能（启用或停用）", "Built-in Capabilities (toggle on/off):"))
-                                    .children(ModuleId::ALL.into_iter().enumerate().map(|(i, id)| {
-                                        let enabled = self.host.module_enabled(id);
-                                        Switch::new(("mod-toggle", i))
-                                            .label(id.label())
-                                            .checked(enabled)
-                                            .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                                                v.host.set_module_enabled(id, *checked);
-                                                v.save_host(cx);
-                                            }))
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(crate::i18n::tr("外部插件", "External Plugins"))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new("settings-plugin-install-zip")
-                                                            .label(crate::i18n::tr("安装 ZIP 插件", "Install Plugin .zip"))
-                                                            .disabled(super::plugin_views::is_draining(cx))
-                                                            .ghost()
-                                                            .on_click(cx.listener(|v, _, window, cx| {
-                                                                let picker = cx.prompt_for_paths(PathPromptOptions {
-                                                                    directories: false,
-                                                                    files: true,
-                                                                    multiple: false,
-                                                                    prompt: Some(crate::i18n::tr("选择插件 ZIP 压缩包", "Select plugin .zip archive").into()),
-                                                                });
-                                                                cx.spawn_in(window, async move |view, cx| {
-                                                                    if let Ok(Ok(Some(paths))) = picker.await
-                                                                        && let Some(path) = paths.into_iter().next()
-                                                                    {
-                                                                        let res = cx.background_spawn(async move {
-                                                                            let data = clipboard::data_directory()?;
-                                                                            plugins::install_zip(&data, &path)
-                                                                        }).await;
-                                                                        let _ = view.update(cx, |this, cx| {
-                                                                            this.status = Some(match res {
-                                                                                Ok(_) => crate::i18n::tr("插件压缩包已安装（授权后启用）", "Plugin archive installed (disabled until authorized)").to_owned(),
-                                                                                Err(e) => e.to_string(),
-                                                                            });
-                                                                            this.refresh(cx);
-                                                                            super::reload_launcher_plugins(cx);
-                                                                        });
-                                                                    }
-                                                                }).detach();
-                                                                v.status = Some(crate::i18n::tr("选择插件 ZIP 压缩包…", "Choose a plugin .zip archive...").to_owned());
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("settings-plugin-install")
-                                                            .label(crate::i18n::tr("安装插件文件夹", "Install Plugin Folder"))
-                                                            .disabled(super::plugin_views::is_draining(cx))
-                                                            .on_click(cx.listener(|v, _, window, cx| {
-                                                                let picker = cx.prompt_for_paths(PathPromptOptions {
-                                                                    directories: true,
-                                                                    files: false,
-                                                                    multiple: false,
-                                                                    prompt: Some(crate::i18n::tr("选择插件文件夹", "Select plugin folder").into()),
-                                                                });
-                                                                cx.spawn_in(window, async move |view, cx| {
-                                                                    if let Ok(Ok(Some(paths))) = picker.await
-                                                                        && let Some(path) = paths.into_iter().next()
-                                                                    {
-                                                                        let res = cx.background_spawn(async move {
-                                                                            let data = clipboard::data_directory()?;
-                                                                            plugins::install(&data, &path)
-                                                                        }).await;
-                                                                        let _ = view.update(cx, |this, cx| {
-                                                                            this.status = Some(match res {
-                                                                                Ok(_) => crate::i18n::tr("插件已安装（授权后启用）", "Plugin installed (disabled until authorized)").to_owned(),
-                                                                                Err(e) => e.to_string(),
-                                                                            });
-                                                                            this.refresh(cx);
-                                                                            super::reload_launcher_plugins(cx);
-                                                                        });
-                                                                    }
-                                                                }).detach();
-                                                                v.status = Some(crate::i18n::tr("选择插件文件夹…", "Choose a plugin folder...").to_owned());
-                                                                cx.notify();
-                                                            })),
-                                                    ),
-                                            ),
+                            .when(self.tab == Tab::Capabilities, |body| {
+                                let theme = cx.theme();
+                                let (stroke, background, muted, accent) = (
+                                    theme.border, theme.group_box, theme.muted_foreground, theme.primary,
+                                );
+                                body.children(ModuleId::ALL.chunks(2).enumerate().map(|(row, pair)| {
+                                    div().flex().gap_4().flex_shrink_0().children(
+                                        pair.iter().copied().enumerate().map(|(col, id)| {
+                                            let (icon, description) = match id {
+                                                ModuleId::Launcher => (IconName::Search, tr("搜索应用、文件和快捷指令", "Find apps, files and commands")),
+                                                ModuleId::Clipboard => (IconName::Clipboard, tr("查找并粘贴之前复制的内容", "Find and paste previous clips")),
+                                                ModuleId::Ai => (IconName::Languages, tr("与 AI 对话，翻译选中的文本", "Chat with AI and translate text")),
+                                                ModuleId::FolderJump => (IconName::FolderOpen, tr("在打开和保存窗口中快速切换目录", "Jump to folders in file dialogs")),
+                                                ModuleId::Words => (IconName::Type, tr("拆分选中文本，按词选择和复制", "Select and copy individual words")),
+                                                ModuleId::Traffic => (IconName::Globe, tr("查看实时网速和流量用量", "View network speed and data usage")),
+                                                ModuleId::Notes => (IconName::FilePen, tr("在桌面记录便签并设置提醒", "Keep desktop notes and reminders")),
+                                                ModuleId::Screenshots => (IconName::Camera, tr("截取屏幕区域，识别图片文字", "Capture a region and extract text")),
+                                            };
+                                            div()
+                                                .flex_1().min_w_0().flex().flex_col().gap_2().p_4()
+                                                .rounded_lg().border_1().border_color(stroke).bg(background)
+                                                .child(
+                                                    div().flex().items_center().gap_2()
+                                                        .child(Icon::new(icon).size(px(18.)).text_color(accent))
+                                                        .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(id.label()))
+                                                        .child(
+                                                            Switch::new(("mod-toggle", row * 2 + col))
+                                                                .accessibility_label(id.label())
+                                                                .checked(self.host.module_enabled(id))
+                                                                .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                                                                    v.host.set_module_enabled(id, *checked);
+                                                                    v.save_host(cx);
+                                                                })),
+                                                        ),
+                                                )
+                                                .child(div().text_sm().text_color(muted).child(description))
+                                        }),
                                     )
-                                    .children(plugins.into_iter().enumerate().map(|(i, plugin)| {
-                                        let enabled = plugin.enabled();
-                                        let plugin_settings = plugin.manifest.extensions.settings.clone();
-                                        let plugin_id = plugin.manifest.id.clone();
-                                        let plugin_name = plugin.manifest.name.clone();
-                                        let p_toggle = plugin.clone();
-                                        let p_dir = plugin.directory().to_path_buf();
-                                        let p_remove = plugin.clone();
-                                        let stopping = self.stopping_plugins.contains_key(&plugin.manifest.id);
-                                        let reloading = super::plugin_views::is_draining(cx);
-                                        let perms = if plugin.manifest.permissions.is_empty() {
-                                            crate::i18n::tr("无权限", "no permissions").to_owned()
-                                        } else {
-                                            plugin.manifest.permissions.join(", ")
-                                        };
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div().flex_1().min_w_0().child(format!(
-                                                    "{} v{} ({perms})",
-                                                    plugin.manifest.name, plugin.manifest.version
-                                                )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_shrink_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new(("plug-toggle", i))
-                                                            .label(if stopping { crate::i18n::tr("正在停止", "Stopping") } else if enabled { crate::i18n::tr("停用", "Disable") } else { crate::i18n::tr("授权并启用", "Authorize & Enable") })
-                                                            .disabled(stopping || reloading)
-                                                            .on_click(cx.listener(move |v, _, window, cx| {
-                                                                if enabled {
-                                                                    v.stop_plugin(p_toggle.clone(), PluginStop::Disable, window, cx);
-                                                                    return;
-                                                                }
-                                                                if let Err(e) = plugins::enable(&p_toggle, !enabled) {
-                                                                    v.status = Some(e.to_string());
-                                                                } else {
-                                                                    if let Err(error) = super::plugin_views::register_hotkeys(&p_toggle, cx) {
-                                                                        v.status = Some(match plugins::enable(&p_toggle, false) {
-                                                                            Ok(()) => error,
-                                                                            Err(rollback) => crate::i18n::tr_format!("{error}，无法停用插件：{rollback}", "{error}; could not disable plugin: {rollback}"),
-                                                                        });
-                                                                    } else {
-                                                                        v.status = Some(crate::i18n::tr("插件状态已更新", "Updated plugin state").to_owned());
-                                                                    }
-                                                                    super::reload_launcher_plugins(cx);
-                                                                }
-                                                                v.refresh(cx);
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new(("plug-dir", i))
-                                                            .icon(IconName::FolderOpen)
-                                                            .ghost()
-                                                            .accessibility_label(crate::i18n::tr("打开插件文件夹", "Open plugin folder"))
-                                                            .tooltip(crate::i18n::tr("打开插件文件夹", "Open plugin folder"))
-                                                            .on_click(move |_, _, _| {
-                                                                let _ = platform::host::open_target(
-                                                                    &p_dir.to_string_lossy(),
-                                                                    None,
-                                                                    false,
-                                                                );
-                                                            }),
-                                                    )
-                                                    .when_some(plugin_settings, |row, page| {
-                                                        let label = crate::i18n::tr_format!("配置 {plugin_name}", "Configure {plugin_name}");
-                                                        row.child(Button::new(("plug-settings", i))
-                                                            .icon(IconName::Settings)
-                                                            .ghost()
-                                                            .disabled(!enabled || stopping || reloading)
-                                                            .accessibility_label(label.clone())
-                                                            .tooltip(label)
-                                                            .on_click(move |_, _, cx| {
-                                                                let id = plugin_id.clone();
-                                                                let page = page.clone();
-                                                                cx.defer(move |cx| super::plugin_views::open_by_id(
-                                                                    &id, plugins::ViewKind::Settings, &page, cx,
-                                                                ));
-                                                            }))
-                                                    })
-                                                    .child(
-                                                        Button::new(("plug-remove", i))
-                                                            .icon(IconName::Trash)
-                                                            .ghost()
-                                                            .accessibility_label(crate::i18n::tr("卸载插件", "Uninstall plugin"))
-                                                            .disabled(stopping || reloading)
-                                                            .on_click(cx.listener(move |v, _, window, cx| {
-                                                                v.stop_plugin(p_remove.clone(), PluginStop::Uninstall, window, cx);
-                                                            })),
-                                                    ),
-                                            )
-                                    }))
+                                }))
                             })
                             .when(self.tab == Tab::Launcher, |body| {
                                 let w_icon = weak.clone();
@@ -2527,8 +1975,7 @@ impl Render for SettingsView {
                                             .child(Checkbox::new("bk-notes").label(crate::i18n::tr("便签", "Notes")).checked(self.backup_scope.notes).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.notes = *c; cx.notify(); })))
                                             .child(Checkbox::new("bk-ocr").label(crate::i18n::tr("截图与 OCR", "Screenshots/OCR")).checked(self.backup_scope.screenshots_ocr).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.screenshots_ocr = *c; cx.notify(); })))
                                             .child(Checkbox::new("bk-ai").label(crate::i18n::tr("AI 配置", "AI Configuration")).checked(self.backup_scope.ai_config).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.ai_config = *c; cx.notify(); })))
-                                            .child(Checkbox::new("bk-cards").label(crate::i18n::tr("桌面卡片", "Desktop Cards")).checked(self.backup_scope.desktop_cards).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.desktop_cards = *c; cx.notify(); })))
-                                            .child(Checkbox::new("bk-plugins").label(crate::i18n::tr("插件", "Plugins")).checked(self.backup_scope.plugins).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.plugins = *c; cx.notify(); }))),
+                                            .child(Checkbox::new("bk-cards").label(crate::i18n::tr("桌面卡片", "Desktop Cards")).checked(self.backup_scope.desktop_cards).on_click(cx.listener(|v, c: &bool, _, cx| { v.backup_scope.desktop_cards = *c; cx.notify(); }))),
                                     )
                                     .child(
                                         div()
@@ -2550,7 +1997,7 @@ impl Render for SettingsView {
                                     )
                             })
                             .when(self.tab == Tab::UpdatesAbout, |body| {
-                                body.child(format!("spark233 v{} (GPUI Kit 0.12.0 · GPL-3.0 + Apache-2.0)", updates::CURRENT_VERSION))
+                                body.child(format!("spark233 v{} (GPUI Kit 0.12.0 · GPL-3.0 + Apache-2.0)", updates::DISPLAY_VERSION))
                                     .child(Input::new(&self.mirror_input))
                                     .child(
                                         Checkbox::new("upd-auto")
@@ -2650,43 +2097,6 @@ impl Render for SettingsView {
                         .pb_2()
                         .child(Alert::info("settings-status-alert", msg)),
                 )
-            })
-            .when(!self.stopping_plugins.is_empty(), |pane| {
-                pane.child(div().flex().flex_wrap().gap_2().children(self.plugins.iter().filter_map(|plugin| {
-                    let session = self.stopping_plugins.get(&plugin.manifest.id)?.clone()?;
-                    let id = plugin.manifest.id.clone();
-                    let label = if self.stopping_plugins.len() == 1 {
-                        crate::i18n::tr("强制停止", "Force stop").to_owned()
-                    } else {
-                        crate::i18n::tr_format!("强制停止 {}", "Force stop {}", plugin.manifest.name)
-                    };
-                    Some(Button::new(SharedString::from(format!("force-stop-plugin-{id}")))
-                        .label(label)
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            let (session, id) = (session.clone(), id.clone());
-                            cx.spawn_in(window, async move |view, cx| {
-                                if let Err(error) = session.stop().await {
-                                    let _ = view.update(cx, |view, cx| {
-                                        if view.stopping_plugins.contains_key(&id) {
-                                            view.status = Some(error);
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            }).detach();
-                        })))
-                })))
-            })
-            .when(self.quit_completion.is_some(), |pane| {
-                pane.child(Button::new("cancel-plugin-quit").label(crate::i18n::tr("取消退出", "Cancel quit")).on_click(cx.listener(|view, _, window, cx| {
-                    view.quit_completion = None;
-                    view.quit_cancelled = true;
-                    super::cancel_pending_install(cx);
-                    if let Some(queue) = &mut view.reload_queue { queue.clear(); }
-                    view.status = Some(crate::i18n::tr("已取消退出，正在等待当前插件。可强制停止。", "Quit cancelled; waiting for the current plugin. You can force it to stop.").into());
-                    if view.stopping_plugins.is_empty() { view.reload_next(window, cx); }
-                    cx.notify();
-                })))
             })
     }
 }

@@ -40,6 +40,7 @@ pub enum Command {
     Category(String, String, bool),
     CardBody(
         CardNote,
+        Option<String>,
         String,
         bool,
         async_channel::Sender<crate::clipboard::Result<Option<i64>>>,
@@ -330,7 +331,7 @@ impl NotesPanel {
                 cx.notify();
                 return;
             }
-            Command::CardBody(_, body, _, receipt) => {
+            Command::CardBody(_, title, body, _, receipt) => {
                 let reply = result.map(|response| {
                     let Response::CardSaved(id, notes) = response else {
                         unreachable!()
@@ -341,6 +342,12 @@ impl NotesPanel {
                         self.notes = notes;
                         if self.id == Some(id) {
                             self.saved.body = body.clone();
+                            if let Some(title) = title {
+                                self.saved.title = title.clone();
+                                self.title.update(cx, |input, cx| {
+                                    input.set_value(title.clone(), window, cx)
+                                });
+                            }
                         }
                     }
                     id
@@ -408,6 +415,7 @@ impl NotesPanel {
                     self.saved.title = draft.title.clone();
                     self.saved.category = draft.category.clone();
                 }
+                app::note_cards::sync_title(id, self.saved.title.clone(), cx);
                 self.error = None;
                 if self.closing {
                     if self.saveable(&self.draft(cx)) {
@@ -445,6 +453,7 @@ impl NotesPanel {
                     });
                 }
                 if let Command::Recycle(id, true) = command {
+                    app::note_capsules::remove_from_queue(*id, cx);
                     app::note_cards::close(*id, cx);
                     app::note_reminders::changed(*id, None, cx);
                 }

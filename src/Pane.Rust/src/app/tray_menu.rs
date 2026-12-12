@@ -1,6 +1,5 @@
 use super::{Mode, WindowHost};
 use crate::{
-    clipboard,
     i18n::tr,
     platform::{self, tray::Command as Tray},
     settings::ModuleId,
@@ -78,7 +77,7 @@ impl TrayMenu {
             entries.push(Entry::Item {
                 icon: IconName::FileText,
                 label: tr("便签", "Notes").to_owned(),
-                shortcut: None,
+                shortcut: Some(cfg.hotkeys.notes.format()),
                 command: Tray::Notes,
                 accent: false,
             });
@@ -87,7 +86,7 @@ impl TrayMenu {
             entries.push(Entry::Item {
                 icon: IconName::Camera,
                 label: tr("截图历史", "Screenshots").to_owned(),
-                shortcut: None,
+                shortcut: Some(cfg.hotkeys.screenshot_history.format()),
                 command: Tray::Screenshots,
                 accent: false,
             });
@@ -114,36 +113,10 @@ impl TrayMenu {
             entries.push(Entry::Item {
                 icon: IconName::Type,
                 label: tr("分词", "Words").to_owned(),
-                shortcut: None,
+                shortcut: cfg.hotkeys.words.map(|key| key.format()),
                 command: Tray::Words,
                 accent: false,
             });
-        }
-        if let Ok(plugins) = clipboard::data_directory()
-            .map_err(Into::into)
-            .and_then(|dir| crate::plugins::list(&dir))
-        {
-            let mut added = false;
-            for plugin in plugins.into_iter().filter(|p| p.enabled()) {
-                let id = plugin.manifest.id;
-                let name = plugin.manifest.name;
-                for panel in plugin.manifest.extensions.tray_panels {
-                    if !added {
-                        entries.push(Entry::Separator);
-                        added = true;
-                    }
-                    entries.push(Entry::Item {
-                        icon: IconName::LayoutDashboard,
-                        label: format!("{name}: {panel}"),
-                        shortcut: None,
-                        command: Tray::PluginPanel {
-                            plugin_id: id.clone(),
-                            panel,
-                        },
-                        accent: false,
-                    });
-                }
-            }
         }
         entries.push(Entry::Separator);
         entries.push(Entry::Item {

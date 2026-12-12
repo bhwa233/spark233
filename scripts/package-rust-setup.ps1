@@ -1,12 +1,32 @@
 param(
     [string]$OutDir = "dist/spark233-setup",
     [Parameter(Mandatory)][string]$NativePayloadRoot,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Release
 )
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
-$versionLine = Select-String -LiteralPath (Join-Path $root 'src/Pane.Rust/Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"'
-$version = $versionLine.Matches[0].Groups[1].Value
+$versionFile = Join-Path $root 'src/Pane.Rust/release-version.txt'
+if ($Release) {
+    # The release binary must embed the selected version; a staged binary cannot be relabeled safely.
+    if ($NoBuild) { throw 'Release packaging must rebuild spark233 with the new version.' }
+    $date = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy.M.d', [cultureinfo]::InvariantCulture)
+    $prefix = "spark233-v$date"
+    $tags = git -C $root tag --list $prefix "$prefix.*"
+    if ($LASTEXITCODE) { throw 'Cannot read release tags.' }
+    $revision = 0
+    foreach ($tag in $tags) {
+        if ($tag -eq $prefix) { $revision = [Math]::Max($revision, 1) }
+        elseif ($tag.Substring($prefix.Length) -match '^\.(\d+)$') {
+            $revision = [Math]::Max($revision, [int]$Matches[1])
+        }
+    }
+    $version = if ($revision) { "$date.$($revision + 1)" } else { $date }
+    Set-Content -LiteralPath $versionFile -Value $version -Encoding Ascii
+    Write-Host "Release tag: spark233-v$version"
+} else {
+    $version = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+}
 $out = Join-Path $root $OutDir
 $payload = Join-Path $out "payload"
 if (Test-Path $payload) {
@@ -34,7 +54,8 @@ Compress-Archive -LiteralPath @($payload, "$out/install-spark233.ps1", "$out/uni
 $setupProject = Join-Path $root 'src/Pane.Setup/Pane.Setup.csproj'
 & dotnet.exe publish $setupProject -c Release -r win-x64 "-p:Version=$version" "-p:PayloadPath=$setupPayload" -o $work
 if ($LASTEXITCODE) { throw 'spark233 setup executable build failed.' }
-Copy-Item -LiteralPath (Join-Path $work 'spark233-setup.exe') -Destination $out -Force
+$versionedInstaller = Join-Path $out "spark233-setup-$version.exe"
+Copy-Item -LiteralPath (Join-Path $work 'spark233-setup.exe') -Destination $versionedInstaller -Force
 
 $sums = Get-ChildItem $out -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
     $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

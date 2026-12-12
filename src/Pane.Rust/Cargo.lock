@@ -5878,6 +5878,7 @@ dependencies = [
  "async-lock",
  "async-process",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "flate2",
  "futures-lite",

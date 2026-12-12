@@ -70,54 +70,6 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackdropKind {
-    #[default]
-    Acrylic,
-    Mica,
-    Tabbed,
-    None,
-}
-
-impl BackdropKind {
-    pub const ALL: [Self; 4] = [Self::Acrylic, Self::Mica, Self::Tabbed, Self::None];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Acrylic => crate::i18n::tr("亚克力", "Acrylic"),
-            Self::Mica => crate::i18n::tr("云母", "Mica"),
-            Self::Tabbed => crate::i18n::tr("云母变体", "Mica Alt"),
-            Self::None => crate::i18n::tr("纯色", "Solid"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GlassParameters {
-    pub tint_opacity: f32,
-    pub luminosity_opacity: f32,
-    pub saturation: f32,
-    pub highlight: f32,
-    pub shadow: f32,
-    pub extra_blur: f32,
-    pub backdrop: BackdropKind,
-}
-
-impl Default for GlassParameters {
-    fn default() -> Self {
-        Self {
-            tint_opacity: 0.72,
-            luminosity_opacity: 0.85,
-            saturation: 1.1,
-            highlight: 0.14,
-            shadow: 0.25,
-            extra_blur: 0.0,
-            backdrop: BackdropKind::Acrylic,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeySpec {
     pub modifiers: u32,
@@ -313,10 +265,6 @@ pub struct HostSettings {
     pub theme: ThemeMode,
     pub accent_color: String,
     pub font_family: String,
-    pub panel_radius: f32,
-    pub motion_speed: f32,
-    pub glass_light: GlassParameters,
-    pub glass_dark: GlassParameters,
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
     pub show_card_desktop_trigger: bool,
@@ -347,16 +295,8 @@ impl Default for HostSettings {
             version: 1,
             language: Language::Auto,
             theme: ThemeMode::System,
-            accent_color: "#5874c9".to_owned(),
+            accent_color: "system".to_owned(),
             font_family: "MiSans".to_owned(),
-            panel_radius: 12.0,
-            motion_speed: 1.0,
-            glass_light: GlassParameters::default(),
-            glass_dark: GlassParameters {
-                tint_opacity: 0.78,
-                luminosity_opacity: 0.88,
-                ..GlassParameters::default()
-            },
             start_with_windows: false,
             show_tray_icon: true,
             show_card_desktop_trigger: true,
@@ -407,10 +347,6 @@ impl HostSettings {
             "theme": self.theme,
             "accent_color": self.accent_color,
             "font_family": self.font_family,
-            "panel_radius": self.panel_radius,
-            "motion_speed": self.motion_speed,
-            "glass_light": self.glass_light,
-            "glass_dark": self.glass_dark,
             "modules": self.modules,
             "words": self.words,
         })
@@ -437,24 +373,6 @@ impl HostSettings {
         }
         if let Some(v) = obj.get("font_family").and_then(|v| v.as_str()) {
             self.font_family = v.to_owned();
-        }
-        if let Some(v) = obj.get("panel_radius").and_then(|v| v.as_f64()) {
-            self.panel_radius = v as f32;
-        }
-        if let Some(v) = obj.get("motion_speed").and_then(|v| v.as_f64()) {
-            self.motion_speed = v as f32;
-        }
-        if let Some(v) = obj
-            .get("glass_light")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-        {
-            self.glass_light = v;
-        }
-        if let Some(v) = obj
-            .get("glass_dark")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-        {
-            self.glass_dark = v;
         }
         if let Some(v) = obj
             .get("modules")
@@ -488,6 +406,19 @@ impl HostSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_glass_settings_are_ignored_on_disk_and_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({"transparency": false, "glass_dark": {"backdrop": "none"}, "theme":"dark"});
+        fs::write(dir.path().join("host-settings.json"), legacy.to_string()).unwrap();
+        let mut settings = HostSettings::read(dir.path()).unwrap();
+        settings.apply_sync_allowlist(&legacy);
+        let shared = settings.sync_allowlist();
+        assert_eq!(shared["theme"], "dark");
+        assert!(shared.get("transparency").is_none());
+        assert!(shared.get("glass_dark").is_none());
+    }
 
     #[test]
     fn host_settings_roundtrip_and_sync_allowlist_preserve_local_paths() {

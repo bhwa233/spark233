@@ -377,6 +377,14 @@ pub fn fit_workspace_client(
     window: &Window,
     area: windows_sys::Win32::Foundation::RECT,
 ) -> io::Result<bool> {
+    fit_client_bounds(window, area, true)
+}
+
+pub fn fit_client_bounds(
+    window: &Window,
+    area: windows_sys::Win32::Foundation::RECT,
+    topmost: bool,
+) -> io::Result<bool> {
     use windows_sys::Win32::{
         Foundation::{POINT, RECT},
         Graphics::Gdi::ClientToScreen,
@@ -402,7 +410,7 @@ pub fn fit_workspace_client(
     outer.y += dy;
     outer.width += dw;
     outer.height += dh;
-    set_pin_bounds(window, outer, true)?;
+    set_pin_bounds(window, outer, topmost)?;
     Ok(true)
 }
 

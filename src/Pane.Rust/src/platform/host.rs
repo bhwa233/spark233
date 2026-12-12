@@ -1,4 +1,3 @@
-use crate::settings::BackdropKind;
 use gpui_kit::Window;
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,7 +19,8 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{
             DWM_WINDOW_CORNER_PREFERENCE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetColorizationColor,
+            DwmSetWindowAttribute,
         },
         Gdi::{
             DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, GetMonitorInfoW, LOGFONTW, MONITORINFO,
@@ -59,7 +59,6 @@ const AUTOSTART_VALUE: &str = "PaneRust";
 const DWMSBT_DISABLE: u32 = 1;
 const DWMSBT_MAINWINDOW: u32 = 2; // Mica
 const DWMSBT_TRANSIENTWINDOW: u32 = 3; // Acrylic
-const DWMSBT_TABBEDWINDOW: u32 = 4; // Mica Alt
 
 pub struct SingleInstance {
     _mutex: OwnedHandle,
@@ -137,19 +136,29 @@ pub fn crash_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("logs").join("crash.log")
 }
 
-pub fn apply_glass(window: &Window, dark: bool, backdrop: BackdropKind, rounded: bool) {
+pub fn system_accent() -> u32 {
+    let mut color = 0;
+    let mut opaque = 0;
+    // When DWM cannot provide a color, use the existing mist-blue accent for system swatches.
+    if unsafe { DwmGetColorizationColor(&mut color, &mut opaque) } < 0 {
+        return 0x5874c9ff;
+    }
+    (color << 8) | 0xff
+}
+
+pub fn apply_glass(
+    window: &Window,
+    dark: bool,
+    material: gpui_kit::WindowBackgroundAppearance,
+) -> bool {
+    use gpui_kit::WindowBackgroundAppearance as Background;
     let hwnd = super::hwnd(window);
     let dark_flag: u32 = u32::from(dark);
-    let corner: DWM_WINDOW_CORNER_PREFERENCE = if rounded {
-        DWMWCP_ROUND
-    } else {
-        DWMWCP_DONOTROUND
-    };
-    let backdrop_val: u32 = match backdrop {
-        BackdropKind::Acrylic => DWMSBT_TRANSIENTWINDOW,
-        BackdropKind::Mica => DWMSBT_MAINWINDOW,
-        BackdropKind::Tabbed => DWMSBT_TABBEDWINDOW,
-        BackdropKind::None => DWMSBT_DISABLE,
+    let corner = DWMWCP_ROUND;
+    let backdrop_val = match material {
+        Background::MicaBackdrop => DWMSBT_MAINWINDOW,
+        Background::Blurred => DWMSBT_TRANSIENTWINDOW,
+        _ => DWMSBT_DISABLE,
     };
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -164,12 +173,12 @@ pub fn apply_glass(window: &Window, dark: bool, backdrop: BackdropKind, rounded:
             (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
             (&backdrop_val as *const u32).cast(),
             size_of::<u32>() as u32,
-        );
+        ) >= 0
     }
 }
 

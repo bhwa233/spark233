@@ -26,7 +26,6 @@ pub enum Command {
     Screenshots,
     Translate,
     Settings,
-    PluginPanel { plugin_id: String, panel: String },
     Quit,
 }
 
@@ -34,7 +33,6 @@ struct State {
     icon: HICON,
     taskbar: u32,
     actions: async_channel::Sender<Command>,
-    _plugin_entries: Box<dyn Fn() -> Vec<(Command, String)>>,
 }
 
 impl State {
@@ -105,10 +103,7 @@ unsafe extern "system" fn window_message(
     }
 }
 
-pub fn install(
-    window: &Window,
-    plugin_entries: impl Fn() -> Vec<(Command, String)> + 'static,
-) -> io::Result<async_channel::Receiver<Command>> {
+pub fn install(window: &Window) -> io::Result<async_channel::Receiver<Command>> {
     let artwork = include_bytes!("../../../../assets/pane.ico");
     let len = u32::from_le_bytes(artwork[14..18].try_into().expect("ICO entry size"));
     let offset = u32::from_le_bytes(artwork[18..22].try_into().expect("ICO entry offset")) as usize;
@@ -132,7 +127,6 @@ pub fn install(
         icon,
         taskbar: unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) },
         actions,
-        _plugin_entries: Box::new(plugin_entries),
     });
     let state = Box::into_raw(state);
     unsafe {
@@ -158,7 +152,7 @@ pub fn notify(window: &Window, title: &str, text: &str) -> io::Result<()> {
     if title.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The plugin name contains a null character",
+            "The notification title contains a null character",
         ));
     }
     let mut data = NOTIFYICONDATAW {

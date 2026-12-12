@@ -8,7 +8,12 @@ use std::{
     process::Command,
 };
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("SPARK233_RELEASE_VERSION");
+pub const DISPLAY_VERSION: &str = if cfg!(debug_assertions) {
+    concat!(env!("SPARK233_RELEASE_VERSION"), " (Debug)")
+} else {
+    CURRENT_VERSION
+};
 const DEFAULT_RELEASE_API: &str = "https://api.github.com/repos/bhwa233/spark233/releases";
 const RELEASE_TAG_PREFIX: &str = "spark233-v";
 
@@ -46,7 +51,7 @@ struct GithubAsset {
 pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseInfo>> {
     let mirror = mirror_url.trim();
     let current = parse_version(CURRENT_VERSION)?;
-    let mut latest: Option<(Version, ReleaseInfo)> = None;
+    let mut latest: Option<((Version, u64), ReleaseInfo)> = None;
     // GitHub caps per_page at 100. Read subsequent pages to include every Rust release.
     const PAGE_SIZE: usize = 100;
     for page in 1.. {
@@ -97,10 +102,18 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
             {
                 continue;
             }
+            let version = version_text(&release.tag_name);
+            let setup = format!("spark233-setup-{version}.exe");
             let asset = release
                 .assets
                 .iter()
-                .find(|asset| is_setup(&asset.name))
+                .find(|asset| asset.name.eq_ignore_ascii_case(&setup))
+                .or_else(|| {
+                    release
+                        .assets
+                        .iter()
+                        .find(|asset| asset.name.eq_ignore_ascii_case("spark233-setup.exe"))
+                })
                 .or_else(|| {
                     if mirror.is_empty() {
                         None
@@ -116,7 +129,7 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
                 .iter()
                 .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
             let info = ReleaseInfo {
-                version: remote.to_string(),
+                version: version.to_owned(),
                 notes: release.body,
                 asset_name: asset.map(|asset| asset.name.clone()),
                 asset_url: asset.map(|asset| asset.browser_download_url.clone()),
@@ -137,13 +150,21 @@ fn is_setup(name: &str) -> bool {
     name == "spark233-setup.exe" || (name.starts_with("spark233-setup-") && name.ends_with(".exe"))
 }
 
-pub fn parse_version(tag: &str) -> clipboard::Result<Version> {
+fn version_text(tag: &str) -> &str {
     let tag = tag.trim();
-    let cleaned = tag
+    tag
         .strip_prefix(RELEASE_TAG_PREFIX)
         .unwrap_or(tag)
-        .trim_start_matches(['v', 'V']);
-    Ok(Version::parse(cleaned)?)
+        .trim_start_matches(['v', 'V'])
+}
+
+fn parse_version(tag: &str) -> clipboard::Result<(Version, u64)> {
+    let text = version_text(tag);
+    if !text.contains(['-', '+']) && text.split('.').count() == 4 {
+        let (date, revision) = text.rsplit_once('.').unwrap();
+        return Ok((Version::parse(date)?, revision.parse()?));
+    }
+    Ok((Version::parse(text)?, 1))
 }
 
 fn verify_sha256_sums(sums_text: &str, filename: &str, bytes: &[u8]) -> bool {
@@ -270,8 +291,12 @@ mod tests {
         assert!(parse_version("v1.2.0").unwrap() > parse_version("0.1.0").unwrap());
         assert_eq!(
             parse_version("spark233-v1.2.0").unwrap(),
-            Version::new(1, 2, 0)
+            (Version::new(1, 2, 0), 1)
         );
+        let ordered = ["0.1.0", "spark233-v2026.12.12", "2026.12.12.2", "2026.12.12.9", "2026.12.12.10", "2026.12.13"];
+        for pair in ordered.windows(2) {
+            assert!(parse_version(pair[0]).unwrap() < parse_version(pair[1]).unwrap());
+        }
         let bytes = b"pane-binary-fixture";
         let digest = Sha256::digest(bytes);
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -287,10 +312,11 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let good_sums = format!("{good_hex}  spark233-setup.exe\n");
-        let bad_sums =
-            "0000000000000000000000000000000000000000000000000000000000000000  spark233-setup.exe\n"
-                .to_owned();
+        let (date, revision) = parse_version(CURRENT_VERSION).unwrap();
+        let next = format!("{date}.{}", revision + 1);
+        let installer = format!("spark233-setup-{next}.exe");
+        let good_sums = format!("{good_hex}  {installer}\n");
+        let bad_sums = format!("{:064}  {installer}\n", 0);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -308,16 +334,16 @@ mod tests {
                     .unwrap_or("/");
                 let body: Vec<u8> = match path {
                     "/release" => serde_json::json!({
-                        "tag_name": "spark233-v9.9.9",
+                        "tag_name": format!("spark233-v{next}"),
                         "assets": [
                             { "name": "spark233.exe", "browser_download_url": format!("http://{addr}/spark233.exe") },
-                            { "name": "spark233-setup.exe", "browser_download_url": format!("http://{addr}/spark233-setup.exe") },
+                            { "name": installer, "browser_download_url": format!("http://{addr}/{installer}") },
                             { "name": "SHA256SUMS.txt", "browser_download_url": format!("http://{addr}/good-sums.txt") }
                         ]
                     })
                     .to_string()
                     .into_bytes(),
-                    "/spark233-setup.exe" => payload_srv.clone(),
+                    path if path == format!("/{installer}") => payload_srv.clone(),
                     "/good-sums.txt" => good_sums.as_bytes().to_vec(),
                     "/bad-sums.txt" => bad_sums.as_bytes().to_vec(),
                     _ => Vec::new(),

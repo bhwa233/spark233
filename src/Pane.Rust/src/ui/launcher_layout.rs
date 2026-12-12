@@ -36,7 +36,6 @@ pub(super) fn bands(model: &Apps) -> Vec<Band> {
         (tr("应用", "Apps"), true, Vec::new()),
         (tr("动作", "Actions"), true, Vec::new()),
         (tr("便签", "Notes"), false, Vec::new()),
-        (tr("插件", "Plugins"), false, Vec::new()),
         (tr("文件", "Files"), false, Vec::new()),
         (tr("搜索历史", "Search history"), false, Vec::new()),
         (tr("图片", "Images"), false, Vec::new()),
@@ -59,13 +58,12 @@ pub(super) fn bands(model: &Apps) -> Vec<Band> {
             }
             Row::App(_) => 3,
             Row::Note { .. } => 5,
-            Row::Plugin(..) => 6,
-            Row::File(_) | Row::MoreFiles(_) | Row::AttachedFile(_) => 7,
-            Row::WebSuggestion { .. } => 8,
-            Row::Image(_) => 9,
-            Row::TextTarget(_) => 10,
-            Row::AttachmentAi(_) | Row::TextAttachment(TextAction::AskAi) => 11,
-            Row::TextAttachment(_) => 12,
+            Row::File(_) | Row::MoreFiles(_) | Row::AttachedFile(_) => 6,
+            Row::WebSuggestion { .. } => 7,
+            Row::Image(_) => 8,
+            Row::TextTarget(_) => 9,
+            Row::AttachmentAi(_) | Row::TextAttachment(TextAction::AskAi) => 10,
+            Row::TextAttachment(_) => 11,
             _ => 4,
         };
         sections[group].2.push(index);
@@ -420,21 +418,12 @@ impl Launcher {
                 24.
             } else {
                 0.
-            } + if model.plugin_error.is_some() {
-                24.
-            } else {
-                0.
             };
-            let preview = model
-                .selected
-                .and_then(|index| model.rows.get(index))
-                .is_some_and(|row| matches!(row, Row::Plugin(_, hit) if hit.preview.is_some()));
             SEARCH_HEIGHT
                 + results
                 + if results > 0. { FOOT_HEIGHT + 1. } else { 0. }
                 + tools
                 + status
-                + if preview { 72. } else { 0. }
         };
         Dimensions {
             width,
@@ -979,11 +968,6 @@ fn row_text(model: &Apps, row: &Row) -> Option<(String, Option<String>, IconName
             None,
             IconName::LayoutDashboard,
         ),
-        Row::Plugin(_, hit) => (
-            hit.title.clone(),
-            hit.detail.clone(),
-            IconName::LayoutDashboard,
-        ),
     })
 }
 
@@ -1004,7 +988,6 @@ fn result_button(
         Row::WebSearch(hit) => {
             crate::i18n::tr_format!("使用 {} 搜索 {}", "Search {} for {}", hit.engine, hit.query)
         }
-        Row::Plugin(plugin, hit) => format!("{}: {}", plugin.manifest.name, hit.title),
         _ => title.clone(),
     };
     let automation_id = match row {
@@ -1034,7 +1017,6 @@ fn result_button(
     let side = if tile { 40. } else { 32. };
     let picture = match row {
         Row::App(index) => model.icons.get(&model.shortcuts[*index].id()).cloned(),
-        Row::Plugin(_, hit) => hit.icon.clone(),
         _ => None,
     };
     let graphic = div()

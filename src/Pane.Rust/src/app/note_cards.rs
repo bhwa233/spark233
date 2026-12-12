@@ -9,8 +9,9 @@ use crate::{
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::{
+    ActiveTheme as _,
     button::{Button, ButtonVariants},
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -28,6 +29,59 @@ struct Entry {
 }
 
 struct Cards(HashMap<i64, Entry>);
+pub(super) fn show_all(cx: &mut App) {
+    if super::desktop_cards_view::cards_hidden(cx) {
+        super::desktop_cards_view::toggle_cards(cx);
+    }
+    let handles: Vec<_> = cx
+        .global::<Cards>()
+        .0
+        .values()
+        .map(|entry| entry.handle)
+        .collect();
+    for handle in handles {
+        let _ = handle.update(cx, |_, window, cx| {
+            super::desktop_cards_view::show_card(window, cx)
+        });
+    }
+}
+pub(super) fn edit_body(id: i64, cx: &mut App) {
+    if let Some(entry) = cx.global::<Cards>().0.get(&id) {
+        let (handle, view) = (entry.handle, entry.view.clone());
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |card, cx| card.begin_edit(false, window, cx));
+        });
+    }
+}
+pub(crate) fn sync_title(id: i64, title: String, cx: &mut App) {
+    if let Some(entry) = cx.global::<Cards>().0.get(&id) {
+        let (handle, view) = (entry.handle, entry.view.clone());
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |card, cx| {
+                    if !card.title_dirty && !card.renaming && card.title != title {
+                        card.title = title.clone();
+                        card.title_input
+                            .update(cx, |input, cx| input.set_value(title, window, cx));
+                        cx.notify();
+                    }
+                });
+            });
+        });
+    }
+}
+pub(super) fn collect(id: Option<i64>, slot: usize, cx: &mut App) {
+    let entries: Vec<_> = cx
+        .global::<Cards>()
+        .0
+        .iter()
+        .filter(|(key, _)| id.is_none_or(|id| id == **key))
+        .map(|(_, entry)| entry.view.clone())
+        .collect();
+    for entry in entries {
+        let _ = entry.update(cx, |card, cx| card.detach_card(Some(slot), cx));
+    }
+}
 impl Global for Cards {}
 
 pub(super) fn install(cx: &mut App) {
@@ -93,6 +147,8 @@ pub(super) fn unpin(id: i64, cx: &mut App) -> Result<(), String> {
 
 pub(super) fn new_draft(
     commands: async_channel::Sender<Command>,
+    bounds: Option<PinBounds>,
+    body: String,
     cx: &mut App,
 ) -> Result<(), String> {
     // Negative keys identify unpersisted cards within this process.
@@ -108,10 +164,13 @@ pub(super) fn new_draft(
     display(
         Note {
             id,
-            draft: Default::default(),
+            draft: crate::notes::Draft {
+                body,
+                ..Default::default()
+            },
         },
         None,
-        None,
+        bounds,
         commands,
         cx,
     )
@@ -128,7 +187,9 @@ pub(super) fn focus(id: i64, cx: &mut App) -> bool {
                     if super::desktop_cards_view::cards_hidden(cx) {
                         cx.defer(super::desktop_cards_view::toggle_cards);
                     }
-                    platform::show(window, true);
+                    // First GPUI activation would restore the centered startup bounds.
+                    platform::show(window, false);
+                    platform::engage_popup(window);
                 })
                 .is_ok()
         })
@@ -159,7 +220,7 @@ pub(crate) fn display(
             size(px(315.), px(255.)),
             cx,
         ))),
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
         ..Default::default()
     };
     let (handle, view) = WindowHost::open(options, Mode::Card, cx, |window, cx| {
@@ -179,15 +240,45 @@ pub(crate) fn display(
                 }
             });
             let observe = cx.observe(&body, |_, _, cx| cx.notify());
+            let title_input = cx.new(|cx| {
+                let mut input =
+                    InputState::new(window, cx).placeholder(crate::i18n::tr("标题", "Title"));
+                input.set_value(note.draft.title.clone(), window, cx);
+                input
+            });
+            let title_changed = cx.subscribe(
+                &title_input,
+                |card: &mut Card, input, event: &InputEvent, cx| {
+                    if !card.renaming {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Change => {
+                            card.title = input.read(cx).value().to_string();
+                            card.title_dirty = true;
+                            card.schedule(cx);
+                        }
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => card.end_edit(cx),
+                        _ => (),
+                    }
+                },
+            );
+            let activation = cx.observe_window_activation(window, |card: &mut Card, window, cx| {
+                if !window.is_window_active() && !card.closing && editing(card.id, cx) {
+                    card.end_edit(cx);
+                }
+            });
             Card {
+                title_input,
+                renaming: false,
+                title_dirty: false,
+                press: None,
+                _title_changed: title_changed,
+                _activation: activation,
                 id,
                 draft_id: (id < 0).then(|| Arc::new(AtomicI64::new(0))),
                 bounds: None,
-                title: if id < 0 {
-                    crate::i18n::tr("新建便签", "New note").into()
-                } else {
-                    note.draft.title
-                },
+                title: note.draft.title,
                 last_body: note.draft.body,
                 pending_body: None,
                 closing: false,
@@ -301,6 +392,12 @@ struct Card {
     draft_id: Option<Arc<AtomicI64>>,
     bounds: Option<PinBounds>,
     title: String,
+    title_input: Entity<InputState>,
+    renaming: bool,
+    title_dirty: bool,
+    press: Option<(Point<Pixels>, bool)>,
+    _title_changed: Subscription,
+    _activation: Subscription,
     body: Entity<TextareaState>,
     last_body: String,
     pending_body: Option<String>,
@@ -315,6 +412,65 @@ struct Card {
 }
 
 impl Card {
+    fn press(
+        &mut self,
+        event: &MouseDownEvent,
+        title: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.press = None;
+        if event.click_count == 2 {
+            self.begin_edit(title, window, cx);
+            let point = event.position;
+            let view = cx.entity().downgrade();
+            // The editor replaces a read-only label, so hit-test after its first layout.
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |card, cx| {
+                    if !editing(card.id, cx) || card.renaming != title {
+                        return;
+                    }
+                    if title {
+                        card.title_input.update(cx, |input, cx| {
+                            if let Some(hit) = input.hit_test(point)
+                                && let gpui_kit::component::input::InputHitArea::Text {
+                                    offset, ..
+                                } = hit.area
+                            {
+                                input.set_selected_range(offset..offset, cx);
+                            }
+                        });
+                    } else {
+                        card.body.update(cx, |input, cx| {
+                            if let Some(hit) = input.hit_test(point)
+                                && let gpui_kit::component::input::InputHitArea::Text {
+                                    offset, ..
+                                } = hit.area
+                            {
+                                input.set_selected_range(offset..offset, cx);
+                            }
+                        });
+                    }
+                });
+            });
+        } else {
+            self.press = Some((event.position, false));
+        }
+    }
+    fn begin_edit(&mut self, title: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
+            entry.editing = true;
+        }
+        self.renaming = title;
+        platform::show(window, true);
+        if title {
+            self.title_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.body.update(cx, |body, cx| body.focus(window, cx));
+        }
+        cx.notify();
+    }
     fn schedule(&mut self, cx: &mut Context<Self>) {
         let delay = cx
             .background_executor()
@@ -329,6 +485,7 @@ impl Card {
         self.delay = None;
         let body = self.body.read(cx).value().to_string();
         if !explicit
+            && !self.title_dirty
             && body
                 == self
                     .pending_body
@@ -358,10 +515,14 @@ impl Card {
             ),
             None => CardNote::Saved(self.id),
         };
-        if let Err(error) =
-            self.commands
-                .try_send(Command::CardBody(note, body.clone(), checkpoint, send))
-        {
+        let title = self.title_dirty.then(|| self.title.clone());
+        if let Err(error) = self.commands.try_send(Command::CardBody(
+            note,
+            title.clone(),
+            body.clone(),
+            checkpoint,
+            send,
+        )) {
             self.error = Some(error.to_string());
             cx.notify();
             return Task::ready(Err(std::io::Error::other(error.to_string()).into()));
@@ -384,8 +545,10 @@ impl Card {
                         }
                         view.id = *id;
                         view.draft_id = None;
-                        view.title.clear();
                         view.layout(view.bounds, window, cx);
+                    }
+                    if result.is_ok() && title.as_ref() == Some(&view.title) {
+                        view.title_dirty = false;
                     }
                     if view.pending_body.as_ref() == Some(&body) {
                         view.pending_body = None;
@@ -408,6 +571,7 @@ impl Card {
     }
 
     fn end_edit(&mut self, cx: &mut Context<Self>) {
+        self.renaming = false;
         if editing(self.id, cx) {
             self.save(true, cx).detach();
             if let Some(card) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
@@ -444,6 +608,10 @@ impl Card {
     }
 
     fn unpin(&mut self, cx: &mut Context<Self>) {
+        self.detach_card(None, cx);
+    }
+
+    fn detach_card(&mut self, slot: Option<usize>, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
@@ -451,7 +619,7 @@ impl Card {
         self.delay = None;
         let commands = self.commands.clone();
         let id = self.id;
-        let save = if editing(id, cx) || self.pending_body.is_some() {
+        let save = if id < 0 || editing(id, cx) || self.pending_body.is_some() {
             Some(self.save(true, cx))
         } else {
             None
@@ -470,12 +638,22 @@ impl Card {
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(saved.unwrap_or(id))
             }
             .await;
-            let _ = view.update(cx, |view, cx| match result {
-                Ok(id) => cx.defer(move |cx| close(id, cx)),
-                Err(error) => {
-                    view.closing = false;
-                    view.error = Some(error.to_string());
-                    cx.notify();
+            let _ = view.update(cx, |view, cx| {
+                let bounds = view.bounds;
+                match result {
+                    Ok(id) => cx.defer(move |cx| {
+                        if let Some(index) = slot
+                            && id > 0
+                        {
+                            super::note_capsules::fold_note(id, index, bounds, cx);
+                        }
+                        close(id, cx);
+                    }),
+                    Err(error) => {
+                        view.closing = false;
+                        view.error = Some(error.to_string());
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -485,9 +663,56 @@ impl Card {
 }
 
 impl Render for Card {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = editing(self.id, cx);
         div()
+            .capture_key_down(cx.listener(move |card, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "w" && key.modifiers.control {
+                    card.detach_card(Some(usize::MAX), cx);
+                } else if key.key == "escape" && editing {
+                    card.end_edit(cx);
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(cx.listener(|card, event: &MouseMoveEvent, window, cx| {
+                let Some((start, moving)) = card.press else {
+                    return;
+                };
+                if !event.dragging() {
+                    card.press = None;
+                    return;
+                }
+                let delta = event.position - start;
+                // Match the existing capsule click tolerance in logical pixels.
+                if !moving {
+                    if f32::from(delta.x).hypot(f32::from(delta.y)) <= 5. {
+                        return;
+                    }
+                    card.press = Some((start, true));
+                    super::note_capsules::watch_card(card.id, cx);
+                }
+                let scale = window.scale_factor();
+                if let Err(error) = platform::pin_bounds(window).and_then(|mut bounds| {
+                    bounds.x += (f32::from(delta.x) * scale).round() as i32;
+                    bounds.y += (f32::from(delta.y) * scale).round() as i32;
+                    platform::set_pin_bounds(
+                        window,
+                        bounds,
+                        super::desktop_cards_view::cards_topmost(bounds, cx),
+                    )
+                }) {
+                    card.press = None;
+                    platform::startup_error(error.to_string(), cx).detach();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|card, _, _, _| card.press = None),
+            )
             .size_full()
             .p_3()
             .flex()
@@ -501,11 +726,29 @@ impl Render for Card {
                     .child(
                         div()
                             .flex_1()
-                            .truncate()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move()
+                            .min_w_0()
+                            .when(self.renaming, |d| {
+                                let theme = cx.theme();
+                                let focused =
+                                    self.title_input.read(cx).focus_handle(cx).is_focused(window);
+                                d.child(
+                                    Input::new(&self.title_input)
+                                        .bordered(false)
+                                        .border_2()
+                                        .border_color(if focused { theme.ring } else { theme.input }),
+                                )
                             })
-                            .child(self.title.clone()),
+                            .when(!self.renaming, |d| {
+                                d.truncate().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|card, e, w, cx| card.press(e, true, w, cx)),
+                                )
+                                .child(if self.title.is_empty() {
+                                    crate::i18n::tr("未命名便签", "Untitled note").to_string()
+                                } else {
+                                    self.title.clone()
+                                })
+                            }),
                     )
                     .child(
                         Button::new("edit-desktop-note")
@@ -529,17 +772,7 @@ impl Render for Card {
                                 if editing {
                                     card.end_edit(cx);
                                 } else {
-                                    if let Some(entry) =
-                                        cx.global_mut::<Cards>().0.get_mut(&card.id)
-                                    {
-                                        entry.editing = true;
-                                    }
-                                    platform::show(window, true);
-                                    card.body.update(cx, |body, cx| {
-                                        body.focus(window, cx);
-                                        cx.notify();
-                                    });
-                                    cx.notify();
+                                    card.begin_edit(false, window, cx);
                                 }
                                 card.schedule(cx);
                             })),
@@ -555,9 +788,7 @@ impl Render for Card {
                                 "Fold to edge capsule",
                             ))
                             .on_click(cx.listener(|card, _, _, cx| {
-                                let id = card.id;
-                                card.unpin(cx);
-                                super::note_capsules::fold_note(id, cx);
+                                card.detach_card(Some(usize::MAX), cx);
                             })),
                     )
                     .child(
@@ -574,11 +805,24 @@ impl Render for Card {
                     .id("desktop-note-body")
                     .flex_1()
                     .min_h_0()
-                    .when(editing, |element| {
-                        element.child(Textarea::new(&self.body).size_full().readonly(self.closing))
+                    .when(editing && !self.renaming, |element| {
+                        let theme = cx.theme();
+                        let focused = self.body.read(cx).focus_handle(cx).is_focused(window);
+                        element.child(
+                            Textarea::new(&self.body)
+                                .size_full()
+                                .readonly(self.closing)
+                                .bordered(false)
+                                .border_2()
+                                .border_color(if focused { theme.ring } else { theme.input }),
+                        )
                     })
-                    .when(!editing, |element| {
+                    .when(!editing || self.renaming, |element| {
                         element
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|card, e, w, cx| card.press(e, false, w, cx)),
+                            )
                             .overflow_y_scroll()
                             .child(self.body.read(cx).value())
                     }),

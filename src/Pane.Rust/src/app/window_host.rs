@@ -14,7 +14,7 @@ pub(super) enum Mode {
 struct HostedWindow {
     handle: AnyWindowHandle,
     mode: Mode,
-    glass: bool,
+    material: WindowBackgroundAppearance,
     previous: Option<HWND>,
     hotkey: Option<platform::Hotkey>,
     hotkey_task: Option<Task<()>>,
@@ -26,7 +26,7 @@ struct HostedWindow {
 }
 
 #[derive(Default)]
-pub(super) struct WindowHost {
+pub(crate) struct WindowHost {
     windows: HashMap<WindowId, HostedWindow>,
     clipboard_over_launcher: bool,
 }
@@ -47,7 +47,7 @@ impl WindowHost {
         .detach();
     }
 
-    pub fn open<V: Render>(
+    pub(super) fn open<V: Render>(
         mut options: WindowOptions,
         mode: Mode,
         cx: &mut App,
@@ -55,24 +55,19 @@ impl WindowHost {
     ) -> Result<(AnyWindowHandle, Entity<V>), String> {
         let show = options.show;
         let activate = mode == Mode::Activate;
-        let glass = options.window_background != WindowBackgroundAppearance::Transparent;
+        let material = options.window_background;
+        options.window_background = WindowBackgroundAppearance::Transparent;
         let previous = (show && activate).then(platform::foreground);
         let bounds = options.window_bounds;
         let display = options.display_id;
         options.focus = show && activate;
         let (handle, entity) =
             gpui_kit::open_window(options, cx, build).map_err(|error| error.to_string())?;
-        let host_cfg = super::host_settings(cx);
         let is_dark = Theme::global(cx).is_dark();
-        let backdrop = if is_dark {
-            host_cfg.glass_dark.backdrop
-        } else {
-            host_cfg.glass_light.backdrop
-        };
         handle
             .update(cx, |_, window, cx| {
-                if glass {
-                    platform::host::apply_glass(window, is_dark, backdrop, true);
+                if material != WindowBackgroundAppearance::Transparent {
+                    Self::apply_material(window, is_dark)?;
                 }
                 if !activate {
                     if mode == Mode::Card {
@@ -92,7 +87,7 @@ impl WindowHost {
             HostedWindow {
                 handle,
                 mode,
-                glass,
+                material,
                 previous,
                 hotkey: None,
                 hotkey_task: None,
@@ -106,6 +101,16 @@ impl WindowHost {
         Ok((handle, entity))
     }
 
+    fn apply_material(window: &Window, dark: bool) -> std::io::Result<()> {
+        unsafe extern "C" {
+            fn pane_glass_attach(input: HWND, dark: bool) -> i32;
+        }
+        let result = unsafe { pane_glass_attach(platform::hwnd(window), dark) };
+        windows::core::HRESULT(result)
+            .ok()
+            .map_err(std::io::Error::other)
+    }
+
     pub fn apply_appearance(cfg: &settings::HostSettings, cx: &mut App) {
         match cfg.theme {
             settings::ThemeMode::System => Theme::sync_system_appearance(None, cx),
@@ -114,27 +119,27 @@ impl WindowHost {
         }
         apply_pane_tokens(cfg, cx);
         let is_dark = Theme::global(cx).is_dark();
-        let backdrop = if is_dark {
-            cfg.glass_dark.backdrop
-        } else {
-            cfg.glass_light.backdrop
-        };
-        let targets: Vec<AnyWindowHandle> = cx
+        let targets: Vec<_> = cx
             .try_global::<Self>()
             .map(|host| {
                 host.windows
                     .values()
-                    .filter(|w| w.glass)
+                    .filter(|w| w.material != WindowBackgroundAppearance::Transparent)
                     .map(|w| w.handle)
                     .collect()
             })
             .unwrap_or_default();
-        for handle in targets {
-            let _ = handle.update(cx, |_, window, _| {
-                platform::host::apply_glass(window, is_dark, backdrop, true);
-                window.refresh();
-            });
-        }
+        // The settings window is still borrowed while its change handler runs.
+        cx.defer(move |cx| {
+            for handle in targets {
+                let _ = handle.update(cx, |_, window, _| {
+                    if let Err(error) = Self::apply_material(window, is_dark) {
+                        eprintln!("Could not update window glass: {error}");
+                    }
+                    window.refresh();
+                });
+            }
+        });
     }
 
     pub fn own(
@@ -458,9 +463,7 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
     theme.font_size = px(14.);
     theme.mono_font_size = px(12.5);
 
-    // Align radii to NetPulse design tokens: 6px controls, 8px cards, configurable window radius.
-    let panel = cfg.panel_radius.clamp(8., 20.);
-    theme.window_radius = px(panel);
+    theme.window_radius = px(8.);
     theme.radius_lg = px(8.);
     theme.radius = px(6.);
 
@@ -469,7 +472,6 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
     let black = Hsla::from(rgba(0x09090bff));
     let raw_accent = cfg.accent_color.trim();
     let use_default_monochrome = raw_accent.is_empty()
-        || raw_accent.eq_ignore_ascii_case("#5874c9")
         || raw_accent.eq_ignore_ascii_case("#fafafa")
         || raw_accent.eq_ignore_ascii_case("#09090b");
     let (primary, primary_fg) = if use_default_monochrome {
@@ -478,7 +480,11 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
         } else {
             (black, white)
         }
-    } else if let Some(rgb) = parse_hex_rgb(raw_accent) {
+    } else if let Some(rgb) = if raw_accent == "system" {
+        Some(platform::host::system_accent())
+    } else {
+        parse_hex_rgb(raw_accent)
+    } {
         let r = ((rgb >> 24) & 0xff) as f32;
         let g = ((rgb >> 16) & 0xff) as f32;
         let b = ((rgb >> 8) & 0xff) as f32;
@@ -505,8 +511,6 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
     };
 
     let [
-        bg,
-        surface_lowest,
         surface_low,
         surface_mid,
         text1,
@@ -518,9 +522,7 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
         switch_track,
     ] = if is_dark {
         [
-            0x09090bff, // background / surface
-            0x000000ff, // surface-container-lowest (sidebar, titlebar, footer)
-            0x111113ff, // surface-container-low (cards, lists)
+            0x262629ff, // Pane control fill over the solid backdrop
             0x18181bff, // surface-container (controls, inputs, tab bar)
             0xfafafaff, // on-surface
             0xa1a1aaff, // on-surface-variant
@@ -532,8 +534,6 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
         ]
     } else {
         [
-            0xffffffff, // background / surface
-            0xfafafaff, // surface-container-lowest
             0xf4f4f5ff, // surface-container-low
             0xe4e4e7ff, // surface-container
             0x09090bff, // on-surface
@@ -548,13 +548,14 @@ pub(crate) fn apply_pane_tokens(cfg: &settings::HostSettings, cx: &mut App) {
     .map(|color| Hsla::from(rgba(color)));
 
     let colors = &mut theme.colors;
-    colors.background = bg;
-    colors.title_bar = surface_lowest;
-    colors.sidebar = surface_lowest;
+    // The native composition scene supplies both backdrop and tint below the GPUI surface.
+    colors.background = Hsla::from(rgba(0));
+    colors.title_bar = colors.background;
+    colors.sidebar = Hsla::from(rgba(0));
     colors.popover = surface_low;
-    colors.list = surface_low;
-    colors.table = surface_low;
-    colors.group_box = surface_low;
+    colors.list = colors.background;
+    colors.table = colors.background;
+    colors.group_box = Hsla::from(rgba(if is_dark { 0xffffff12 } else { 0xffffff80 }));
 
     colors.foreground = text1;
     colors.muted_foreground = text2;

@@ -5,7 +5,7 @@ use crate::{
         commands::{self, CommandTarget, SystemCommand},
         state::{IconStyle, KeepInput, QuickLinkHit, QuickLinkKind, WebSearchHit},
     },
-    notes, platform, plugins,
+    notes, platform,
     settings::HotkeySpec,
 };
 use gpui_kit::base::Disableable;
@@ -74,7 +74,6 @@ enum Row {
     TextTarget(TextTargetAction),
     TextAttachment(TextAction),
     AttachmentAi(ai::Preset),
-    Plugin(Box<plugins::Plugin>, plugins::Hit),
 }
 
 #[derive(Clone, Copy)]
@@ -182,19 +181,14 @@ struct Apps {
     text_target: Option<TextTarget>,
     attached_text: Option<TextAttachment>,
     query: String,
-    plugins: Vec<plugins::Plugin>,
-    plugin_hits: Vec<(plugins::Plugin, plugins::Hit)>,
     note_hits: Vec<(i64, String, String)>,
     file_preview: Option<crate::files::Page>,
     file_search_cancel: Option<crate::files::Cancel>,
     file_search_task: Task<()>,
     web_suggestions: Vec<String>,
-    plugin_error: Option<String>,
-    plugin_action: Option<Task<()>>,
     search: Task<()>,
     prompt: Option<(QuickLinkHit, bool)>,
     power_command_running: bool,
-    plugins_suspended: bool,
     selected: Option<usize>,
     loading: bool,
     error: Option<String>,
@@ -225,12 +219,6 @@ impl Apps {
                 .into_iter()
                 .filter(|action| action.title().to_lowercase().contains(&query))
                 .map(Row::AttachedFile),
-            );
-            // Preserve spark233's plugin actions that receive the ordered file attachment.
-            rows.extend(
-                self.plugin_hits
-                    .iter()
-                    .map(|(plugin, hit)| Row::Plugin(Box::new(plugin.clone()), hit.clone())),
             );
             self.rows = rows;
             return;
@@ -274,11 +262,6 @@ impl Apps {
                 })
                 .map(|(action, _)| Row::TextAttachment(action)),
             );
-            rows.extend(
-                self.plugin_hits
-                    .iter()
-                    .map(|(plugin, hit)| Row::Plugin(Box::new(plugin.clone()), hit.clone())),
-            );
             self.rows = rows;
             return;
         }
@@ -313,9 +296,6 @@ impl Apps {
                 title: title.clone(),
                 preview: preview.clone(),
             });
-        }
-        for (plugin, hit) in &self.plugin_hits {
-            rows.push(Row::Plugin(Box::new(plugin.clone()), hit.clone()));
         }
         if let Some(page) = &self.file_preview {
             // The original launcher shows three file rows before its View all entry.
@@ -386,42 +366,6 @@ impl Apps {
         }
     }
 
-    fn run_plugin_action(
-        &mut self,
-        plugin: plugins::Plugin,
-        hit: String,
-        action: Option<String>,
-        attachment: Option<plugins::LauncherAttachment>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.plugin_error = None;
-        let job = cx.background_spawn(async move {
-            plugin.execute(&hit, action.as_deref(), attachment).await
-        });
-        self.plugin_action = Some(cx.spawn_in(window, async move |list, cx| {
-            let result = job.await;
-            let _ = cx.update(|window, cx| {
-                let _ = list.update(cx, |list, cx| {
-                    list.plugin_action = None;
-                    match result {
-                        Ok(plugins::Effect::Copy { text }) => {
-                            match platform::clipboard::write_text(window, text) {
-                                Ok(()) => app::dismiss(window, cx, true),
-                                Err(error) => {
-                                    list.plugin_error = Some(error.to_string());
-                                }
-                            }
-                        }
-                        Ok(plugins::Effect::Message { text }) => list.plugin_error = Some(text),
-                        Err(error) => list.plugin_error = Some(error.to_string()),
-                    }
-                    cx.notify();
-                });
-            });
-        }));
-        cx.notify();
-    }
     fn perform_search(
         &mut self,
         query: &str,
@@ -429,13 +373,10 @@ impl Apps {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         self.query = query.to_owned();
-        self.plugin_hits.clear();
         self.note_hits.clear();
         self.file_preview = None;
         self.file_search_cancel = None;
         self.web_suggestions.clear();
-        self.plugin_error = None;
-        self.plugin_action = None;
         if !self.shortcuts.is_empty() {
             self.error = None;
         }
@@ -473,25 +414,8 @@ impl Apps {
                 });
             });
         }
-        let selected_plugins: Vec<_> = if self.plugins_suspended {
-            Vec::new()
-        } else {
-            self.plugins
-                .iter()
-                .filter(|plugin| plugin.matches(&trimmed))
-                .cloned()
-                .collect()
-        };
         let want_suggestions = self.state.web_suggestions && !trimmed.starts_with('>');
         let job = cx.background_spawn(async move {
-            let mut hits = Vec::new();
-            let mut errors = Vec::new();
-            for plugin in selected_plugins {
-                match plugin.search(&trimmed).await {
-                    Ok(result) => hits.extend(result.into_iter().map(|hit| (plugin.clone(), hit))),
-                    Err(error) => errors.push(format!("{}: {error}", plugin.manifest.name)),
-                }
-            }
             let note_hits = clipboard::data_directory()
                 .ok()
                 .and_then(|dir| notes::open(&dir.join("notes.sqlite3")).ok())
@@ -518,19 +442,17 @@ impl Apps {
             } else {
                 Vec::new()
             };
-            (trimmed, hits, note_hits, suggestions, errors)
+            (trimmed, note_hits, suggestions)
         });
         cx.spawn_in(window, async move |list, cx| {
-            let (query, hits, note_hits, suggestions, errors) = job.await;
+            let (query, note_hits, suggestions) = job.await;
             let _ = cx.update(|_, cx| {
                 let _ = list.update(cx, |delegate, cx| {
                     if delegate.query.trim() != query {
                         return;
                     }
-                    delegate.plugin_hits = hits;
                     delegate.note_hits = note_hits;
                     delegate.web_suggestions = suggestions;
-                    delegate.plugin_error = (!errors.is_empty()).then(|| errors.join("\n"));
                     delegate.rebuild_rows();
                     if delegate.selected.is_none() && !delegate.rows.is_empty() {
                         delegate.selected = Some(0);
@@ -823,9 +745,6 @@ impl Apps {
                 app::dismiss(window, cx, false);
                 app::open_note_from_launcher(id, cx);
             }
-            Row::Plugin(plugin, hit) => {
-                self.run_plugin_action(*plugin, hit.id, None, None, window, cx);
-            }
             Row::App(shortcut_index) => {
                 self.open_selected_app(shortcut_index, secondary, window, cx)
             }
@@ -876,14 +795,12 @@ pub(crate) struct Launcher {
     _activation: Subscription,
     alias_input: Entity<InputState>,
     hotkey_input: Entity<InputState>,
-    managing_plugins: bool,
     _appearance: Subscription,
     _apps_changed: Subscription,
 }
 
 impl Launcher {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        apply_appearance(window, cx);
         let initial_state = clipboard::data_directory()
             .ok()
             .and_then(|dir| LauncherState::read(&dir).ok())
@@ -898,19 +815,14 @@ impl Launcher {
             text_target: None,
             attached_text: None,
             query: String::new(),
-            plugins: Vec::new(),
-            plugin_hits: Vec::new(),
             note_hits: Vec::new(),
             file_preview: None,
             file_search_cancel: None,
             file_search_task: Task::ready(()),
             web_suggestions: Vec::new(),
-            plugin_error: None,
-            plugin_action: None,
             search: Task::ready(()),
             prompt: None,
             power_command_running: false,
-            plugins_suspended: false,
             selected: None,
             loading: true,
             error: None,
@@ -951,7 +863,7 @@ impl Launcher {
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             view.dismiss_if_blurred(window, cx);
         });
-        let mut launcher = Self {
+        Self {
             _apps_changed: cx.observe(&apps, |_, _, cx| cx.notify()),
             apps,
             query_input,
@@ -969,11 +881,8 @@ impl Launcher {
             editing_app: None,
             alias_input,
             hotkey_input,
-            managing_plugins: false,
             _appearance: window.observe_window_appearance(apply_appearance),
-        };
-        launcher.manage_plugins(PluginChange::Sync, window, cx);
-        launcher
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1191,7 +1100,7 @@ impl Launcher {
         had_rows
     }
 
-    pub fn reload_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reload_state(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(dir) = clipboard::data_directory()
             && let Ok(state) = LauncherState::read(&dir)
         {
@@ -1200,7 +1109,6 @@ impl Launcher {
                 list.rebuild_rows();
                 cx.notify();
             });
-            apply_appearance(window, cx);
         }
     }
 
@@ -1374,133 +1282,14 @@ impl Launcher {
         })
         .detach();
     }
-
-    pub fn reload_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.manage_plugins(PluginChange::Sync, window, cx);
-    }
-
-    fn manage_plugins(
-        &mut self,
-        change: PluginChange,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.managing_plugins = true;
-        self.apps.update(cx, |list, cx| {
-            list.plugin_error = None;
-            list.plugin_hits.clear();
-            list.plugin_action = None;
-            list.plugins_suspended = true;
-            let query = list.query.clone();
-            list.search = list.perform_search(&query, window, cx);
-            cx.notify();
-        });
-        let picker = matches!(change, PluginChange::Install).then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                directories: true,
-                files: false,
-                multiple: false,
-                prompt: Some(
-                    crate::i18n::tr(
-                        "选择包含插件清单的文件夹",
-                        "Select a folder containing a plugin manifest",
-                    )
-                    .into(),
-                ),
-            })
-        });
-        let completed_change = change.clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = async {
-                let path = if let Some(picker) = picker {
-                    picker.await??.and_then(|paths| paths.into_iter().next())
-                } else {
-                    None
-                };
-                cx.background_spawn(async move {
-                    let data = clipboard::data_directory()?;
-                    match change {
-                        PluginChange::Sync => {}
-                        PluginChange::Install => {
-                            if let Some(path) = path {
-                                plugins::install(&data, &path)?;
-                            }
-                        }
-                        PluginChange::Enable(plugin) => plugins::enable(&plugin, true)?,
-                    }
-                    plugins::list(&data)
-                })
-                .await
-            }
-            .await;
-            let mut result: clipboard::Result<Vec<plugins::Plugin>> = result;
-            let _ = cx.update(|window, cx| {
-                if result.is_ok()
-                    && let PluginChange::Enable(ref plugin) = completed_change
-                    && let Err(error) = app::plugin_views::register_hotkeys(plugin, cx)
-                {
-                    let message = match plugins::enable(plugin, false) {
-                        Ok(()) => error,
-                        Err(rollback) => crate::i18n::tr_format!(
-                            "{error}，无法停用插件：{rollback}",
-                            "{error}; could not disable plugin: {rollback}"
-                        ),
-                    };
-                    result = Err(std::io::Error::other(message).into());
-                }
-                let _ = view.update(cx, |view, cx| {
-                    view.managing_plugins = false;
-                    view.apps.update(cx, |list, cx| {
-                        list.plugins_suspended = false;
-                        match result {
-                            Ok(plugins) => {
-                                let query = list.query.clone();
-                                list.plugins = plugins;
-                                list.search = list.perform_search(&query, window, cx);
-                            }
-                            Err(error) => {
-                                list.plugin_error = Some(error.to_string());
-                                cx.notify();
-                            }
-                        }
-                    });
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-        cx.notify();
-    }
 }
 
-#[derive(Clone)]
-enum PluginChange {
-    Sync,
-    Install,
-    Enable(Box<plugins::Plugin>),
-}
-
-pub(crate) fn apply_appearance(window: &mut Window, cx: &mut App) {
-    let settings = app::host_settings(cx);
-    let system_dark = matches!(
-        window.appearance(),
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    );
-    let dark = match settings.theme {
-        crate::settings::ThemeMode::System => system_dark,
-        crate::settings::ThemeMode::Dark => true,
-        crate::settings::ThemeMode::Light => false,
-    };
-    let glass = if dark {
-        settings.glass_dark
-    } else {
-        settings.glass_light
-    };
-    if matches!(settings.theme, crate::settings::ThemeMode::System) {
-        Theme::sync_system_appearance(Some(window), cx);
-        crate::app::window_host::apply_pane_tokens(&settings, cx);
-    }
-    platform::host::apply_glass(window, dark, glass.backdrop, settings.panel_radius > 0.0);
+fn apply_appearance(_: &mut Window, cx: &mut App) {
+    cx.defer(|cx| {
+        let settings = app::host_settings(cx);
+        app::window_host::WindowHost::apply_appearance(&settings, cx);
+        cx.refresh_windows();
+    });
 }
 
 impl Render for Launcher {
@@ -1539,29 +1328,15 @@ impl Render for Launcher {
                 model.state.is_pinned(&s.id()),
             )
         });
-        let selected_plugin = model
-            .selected
-            .and_then(|index| model.rows.get(index))
-            .and_then(|row| match row {
-                Row::Plugin(plugin, hit) => Some((plugin.as_ref().clone(), hit.clone())),
-                _ => None,
-            });
-        let plugin_preview = selected_plugin
-            .as_ref()
-            .and_then(|(_, hit)| hit.preview.clone());
-        let plugin_busy = model.plugin_action.is_some();
         let error = model.error.clone().or_else(|| {
             (!model.catalog_errors.is_empty()).then(|| model.catalog_errors.join("\n"))
         });
-        let plugin_error = model.plugin_error.clone();
-        let plugins = model.plugins.clone();
         let directories = self.portable_dirs.clone();
         let web_engine = model
             .state
             .match_web_search(&query_text)
             .map(|hit| hit.engine);
         let launcher = cx.weak_entity();
-        let plugin_launcher = launcher.clone();
         let apps_entity = self.apps.clone();
         let palette = launcher_layout::Palette::new(cx);
         let dimensions = self.dimensions(window, cx);
@@ -1587,27 +1362,7 @@ impl Render for Launcher {
                     app::dismiss(window, cx, true);
                     app::open_translation(Some(rest.trim().to_owned()), cx);
                 } else {
-                    let mut matches = model
-                        .plugins
-                        .iter()
-                        .filter(|plugin| !model.plugins_suspended && plugin.enabled())
-                        .filter_map(|plugin| plugin.manifest.extensions.tab_panels.get(trimmed).map(|panel| {
-                            (plugin.manifest.id.clone(), panel.clone())
-                        }));
-                    match (matches.next(), matches.next()) {
-                        (Some((plugin, panel)), None) => {
-                            app::dismiss(window, cx, false);
-                            cx.defer(move |cx| app::plugin_views::open_by_id(
-                                &plugin, plugins::ViewKind::Panel, &panel, cx,
-                            ));
-                        }
-                        (Some(_), Some(_)) => view.apps.update(cx, |list, cx| {
-                            list.plugin_error =
-                                Some(format!("Multiple plugins registered Tab for {trimmed}"));
-                            cx.notify();
-                        }),
-                        _ => app::open_file_search(query, window, cx),
-                    }
+                    app::open_file_search(query, window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &LauncherTranslate, window, cx| {
@@ -1661,60 +1416,6 @@ impl Render for Launcher {
                         div()
                             .flex()
                             .gap_1()
-                            .when_some(selected_plugin.filter(|(_, hit)| !hit.actions.is_empty()), |bar, (plugin, hit)| {
-                                let launcher = launcher.clone();
-                                let has_text = self.apps.read(cx).attached_text.is_some();
-                                let has_files = !self.apps.read(cx).attached_files.is_empty();
-                                bar.child(
-                                    Button::new("plugin-hit-actions")
-                                        .icon(IconName::Ellipsis)
-                                        .ghost()
-                                        .disabled(plugin_busy)
-                                        .tooltip(crate::i18n::tr("插件结果操作", "Plugin result actions"))
-                                        .accessibility_label(crate::i18n::tr("插件结果操作", "Plugin result actions"))
-                                        .dropdown_menu(move |menu, _, _| {
-                                            hit.actions.iter().fold(menu, |menu, action| {
-                                                let kind = action.attachment;
-                                                let disabled = match kind {
-                                                    Some(plugins::AttachmentKind::Text) => !has_text,
-                                                    Some(plugins::AttachmentKind::Files) => !has_files,
-                                                    None => false,
-                                                };
-                                                let action_id = action.id.clone();
-                                                let hit_id = hit.id.clone();
-                                                let launcher = launcher.clone();
-                                                let plugin = plugin.clone();
-                                                menu.item(PopupMenuItem::new(action.label.clone()).disabled(disabled)
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = launcher.update(cx, |view, cx| {
-                                                            let attachment = match kind {
-                                                                Some(plugins::AttachmentKind::Text) => {
-                                                                    let Some(text) = view.apps.read(cx).attached_text.as_ref() else { return };
-                                                                    Some(plugins::LauncherAttachment::Text { text: text.text.clone() })
-                                                                }
-                                                                Some(plugins::AttachmentKind::Files) => {
-                                                                    let paths = &view.apps.read(cx).attached_files;
-                                                                    if paths.is_empty() { return; }
-                                                                    Some(plugins::LauncherAttachment::Files { paths: paths.clone() })
-                                                                }
-                                                                None => None,
-                                                            };
-                                                            view.apps.update(cx, |list, cx| {
-                                                                list.run_plugin_action(
-                                                                    plugin.clone(),
-                                                                    hit_id.clone(),
-                                                                    Some(action_id.clone()),
-                                                                    attachment,
-                                                                    window,
-                                                                    cx,
-                                                                )
-                                                            });
-                                                        });
-                                                    }))
-                                            })
-                                        }),
-                                )
-                            })
                             .when_some(selected_app.clone(), |bar, (app_id, name, path, pinned)| {
                                 let apps_pin = apps_entity.clone();
                                 let apps_hide = apps_entity.clone();
@@ -1804,125 +1505,6 @@ impl Render for Launcher {
                             .flex()
                             .gap_1()
                             .child(
-                                Button::new("plugins")
-                                    .icon(IconName::LayoutDashboard)
-                                    .ghost()
-                                    .disabled(self.managing_plugins)
-                                    .tooltip(crate::i18n::tr("管理插件", "Manage plugins"))
-                                    .accessibility_label(crate::i18n::tr("管理插件", "Manage plugins"))
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let install = plugin_launcher.clone();
-                                        let menu = menu
-                                            .item(PopupMenuItem::new(crate::i18n::tr("安装插件文件夹", "Install plugin folder")).on_click(
-                                                move |_, window, cx| {
-                                                    let _ = install.update(cx, |launcher, cx| {
-                                                        launcher.manage_plugins(
-                                                            PluginChange::Install,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    });
-                                                },
-                                            ))
-                                            .item(PopupMenuItem::new(crate::i18n::tr("重新加载插件", "Reload plugins")).on_click(
-                                                move |_, window, cx| {
-                                                    app::dismiss(window, cx, false);
-                                                    app::settings_view::reload_from_launcher(cx);
-                                                },
-                                            ));
-                                        plugins.iter().fold(menu, |menu, plugin| {
-                                            let enable = plugin_launcher.clone();
-                                            let enabled = plugin.enabled();
-                                            let permissions = if plugin.manifest.permissions.is_empty() {
-                                                crate::i18n::tr("无宿主权限", "no host permissions").to_owned()
-                                            } else {
-                                                plugin.manifest.permissions.join(", ")
-                                            };
-                                            let label = if enabled {
-                                                crate::i18n::tr_format!("停用 {}", "Disable {}", plugin.manifest.name)
-                                            } else {
-                                                crate::i18n::tr_format!("启用 {}（{permissions}，以当前用户身份运行）", "Enable {} ({permissions}, runs as your user)",
-                                                    plugin.manifest.name
-                                                )
-                                            };
-                                            let remove = plugin.clone();
-                                            let remove_label =
-                                                crate::i18n::tr_format!("卸载 {}", "Uninstall {}", remove.manifest.name);
-                                            let toggle = plugin.clone();
-                                            let menu = menu
-                                                .item(PopupMenuItem::new(label).on_click(
-                                                    move |_, window, cx| {
-                                                        if enabled {
-                                                            app::dismiss(window, cx, false);
-                                                            app::settings_view::stop_from_launcher(toggle.clone(), false, cx);
-                                                            return;
-                                                        }
-                                                        let _ = enable.update(cx, |launcher, cx| {
-                                                            launcher.manage_plugins(
-                                                                PluginChange::Enable(Box::new(toggle.clone())),
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        });
-                                                    },
-                                                ))
-                                                .item(PopupMenuItem::new(remove_label).on_click(
-                                                    move |_, window, cx| {
-                                                        app::dismiss(window, cx, false);
-                                                        app::settings_view::stop_from_launcher(remove.clone(), true, cx);
-                                                    },
-                                                ));
-                                            let views = plugin
-                                                .manifest
-                                                .extensions
-                                                .panels
-                                                .iter()
-                                                .map(|id| (plugins::ViewKind::Panel, id))
-                                                .chain(
-                                                    plugin
-                                                        .manifest
-                                                        .extensions
-                                                        .cards
-                                                        .iter()
-                                                        .map(|id| (plugins::ViewKind::Card, id)),
-                                                );
-                                            views
-                                                .filter(|(kind, id)| plugin.allows_view(*kind, id))
-                                                .fold(menu, |menu, (kind, id)| {
-                                                    let plugin = plugin.clone();
-                                                    let id = id.clone();
-                                                    let launcher = plugin_launcher.clone();
-                                                    let label = format!("{}: {}", plugin.manifest.name, id);
-                                                    menu.item(PopupMenuItem::new(label).on_click(
-                                                        move |_, _, cx| {
-                                                            let plugin = plugin.clone();
-                                                            let id = id.clone();
-                                                            let launcher = launcher.clone();
-                                                            cx.defer(move |cx| {
-                                                                if let Err(error) = app::plugin_views::open(
-                                                                    plugin, kind, id, cx,
-                                                                ) {
-                                                                    let _ =
-                                                                        launcher.update(cx, |view, cx| {
-                                                                            view.apps.update(
-                                                                                cx,
-                                                                                |list, cx| {
-                                                                                    list
-                                                                                        .plugin_error =
-                                                                                        Some(error);
-                                                                                    cx.notify();
-                                                                                },
-                                                                            )
-                                                                        });
-                                                                }
-                                                            });
-                                                        },
-                                                    ))
-                                                })
-                                        })
-                                    }),
-                            )
-                            .child(
                                 Button::new("portable-directories")
                                     .icon(IconName::FolderOpen)
                                     .ghost()
@@ -1958,19 +1540,6 @@ impl Render for Launcher {
                             ),
                     ),
                 )))
-            .when_some(plugin_preview, |panel, preview| {
-                panel.child(
-                    div()
-                        .id("plugin-result-preview")
-                        .role(Role::Status)
-                        .aria_label(preview.clone())
-                        .max_h(px(72.))
-                        .overflow_y_scroll()
-                        .px_2()
-                        .text_sm()
-                        .child(preview),
-                )
-            })
             .when_some(self.editing_app.clone(), |panel, (app_id, app_name)| {
                 panel.child(
                     div()
@@ -2026,10 +1595,6 @@ impl Render for Launcher {
                         .text_sm()
                         .child(error),
                 )
-            })
-            .when_some(plugin_error, |panel, message| {
-                panel.child(div().id("launcher-plugin-status").role(Role::Status)
-                    .aria_label(message.clone()).px_3().text_sm().child(message))
             })
     }
 }

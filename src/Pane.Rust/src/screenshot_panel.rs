@@ -56,14 +56,10 @@ impl ScreenshotPanel {
         let window_id = window.window_handle().window_id();
         let close_shortcut = cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
-            if window.window_handle().window_id() == window_id
-                && key.key == "w"
-                && key.modifiers
-                    == (Modifiers {
-                        control: true,
-                        ..Modifiers::default()
-                    })
-            {
+            let escape = key.key == "escape" && key.modifiers == Modifiers::default();
+            let close = key.key == "w"
+                && key.modifiers == (Modifiers { control: true, ..Modifiers::default() });
+            if window.window_handle().window_id() == window_id && (escape || close) {
                 app::dismiss(window, cx, true);
                 window.prevent_default();
                 cx.stop_propagation();
@@ -455,6 +451,17 @@ impl Render for ScreenshotPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.operation.is_some() || self.capture.is_some();
         if self.recognizing.is_some() || self.recognition.is_some() {
+            return self.recognition_view(window, cx, busy).into_any_element();
+        }
+        if let Some(entries) = &self.ocr_history {
+            return self.ocr_history_view(entries, cx, busy).into_any_element();
+        }
+        self.history_view(cx, busy).into_any_element()
+    }
+}
+
+impl ScreenshotPanel {
+    fn recognition_view(&mut self, window: &mut Window, cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
             let archived = self.archived.as_ref().map(|(id, _)| *id);
             return crate::ui::form_with_tab_navigation()
                 .size_full()
@@ -687,7 +694,7 @@ impl Render for ScreenshotPanel {
                     pane.child(div().text_sm().child(error))
                 });
         }
-        if let Some(entries) = &self.ocr_history {
+    fn ocr_history_view(&self, entries: &[ocr_history::Entry], cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
             return div()
                 .size_full()
                 .flex()
@@ -790,6 +797,7 @@ impl Render for ScreenshotPanel {
                     pane.child(div().text_sm().child(error))
                 });
         }
+    fn history_view(&mut self, cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
         let selected = self.history.get(self.selected);
         let copy = selected.map(|image| image.path.clone());
         let save = copy.clone();

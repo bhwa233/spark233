@@ -416,6 +416,7 @@ impl NotesPanel {
                     self.saved.category = draft.category.clone();
                 }
                 app::note_cards::sync_title(id, self.saved.title.clone(), cx);
+                app::note_capsules::refresh_note(id, cx);
                 self.error = None;
                 if self.closing {
                     if self.saveable(&self.draft(cx)) {
@@ -445,12 +446,13 @@ impl NotesPanel {
                     _ => self.notes.first(),
                 };
                 self.load(selected.cloned(), window, cx);
-                if let Command::Restore(id, ..) = command
-                    && !app::note_cards::editing(*id, cx)
-                {
-                    self.body.update(cx, |body, cx| {
-                        body.set_value(self.saved.body.clone(), window, cx)
-                    });
+                if let Command::Restore(id, ..) = command {
+                    if !app::note_cards::editing(*id, cx) {
+                        self.body.update(cx, |body, cx| {
+                            body.set_value(self.saved.body.clone(), window, cx)
+                        });
+                    }
+                    app::note_capsules::refresh_note(*id, cx);
                 }
                 if let Command::Recycle(id, true) = command {
                     app::note_capsules::remove_from_queue(*id, cx);

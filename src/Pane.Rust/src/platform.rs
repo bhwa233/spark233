@@ -684,6 +684,210 @@ pub fn keep_mouse_passive(window: &Window) -> io::Result<()> {
     Ok(())
 }
 
+/// Enables Windows' native resizable frame (`WS_THICKFRAME`) on a `WindowKind::PopUp`
+/// window while preserving `WS_EX_TOOLWINDOW` so it stays out of the taskbar.
+pub fn enable_popup_resize_frame(window: &Window) -> io::Result<()> {
+    let handle = hwnd(window);
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_STYLE);
+        SetWindowLongPtrW(handle, GWL_STYLE, style | WS_THICKFRAME as isize);
+        if SetWindowPos(
+            handle,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Constrains Windows' native resize loop (`WM_SIZING`) to keep the client area
+/// proportional to `width / height`.
+pub fn set_aspect_ratio_sizing(window: &Window, width: u32, height: u32) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::RECT;
+
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    unsafe extern "system" fn aspect_sizing(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        data: usize,
+    ) -> LRESULT {
+        match message {
+            WM_SIZING if data != 0 && lparam != 0 => {
+                let (w_ratio, h_ratio) = unsafe { *(data as *const (u32, u32)) };
+                let aspect = f64::from(w_ratio) / f64::from(h_ratio);
+                let rect = unsafe { &mut *(lparam as *mut RECT) };
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                let (frame_w, frame_h) = if unsafe {
+                    GetWindowRect(hwnd, &mut outer) != 0 && GetClientRect(hwnd, &mut client) != 0
+                } {
+                    (
+                        (outer.right - outer.left) - (client.right - client.left),
+                        (outer.bottom - outer.top) - (client.bottom - client.top),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let client_w = (rect.right - rect.left - frame_w).max(1);
+                let client_h = (rect.bottom - rect.top - frame_h).max(1);
+                match wparam as u32 {
+                    WMSZ_LEFT | WMSZ_RIGHT => {
+                        let next_h = ((f64::from(client_w) / aspect).round() as i32).max(1);
+                        rect.bottom = rect.top + next_h + frame_h;
+                    }
+                    WMSZ_TOP | WMSZ_BOTTOM => {
+                        let next_w = ((f64::from(client_h) * aspect).round() as i32).max(1);
+                        rect.right = rect.left + next_w + frame_w;
+                    }
+                    WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+                        let from_w = ((f64::from(client_w) / aspect).round() as i32).max(1);
+                        let from_h = ((f64::from(client_h) * aspect).round() as i32).max(1);
+                        let use_width = (from_w - client_h).abs() <= (from_h - client_w).abs();
+                        let (target_w, target_h) = if use_width {
+                            (client_w + frame_w, from_w + frame_h)
+                        } else {
+                            (from_h + frame_w, client_h + frame_h)
+                        };
+                        match wparam as u32 {
+                            WMSZ_TOPLEFT => {
+                                rect.left = rect.right - target_w;
+                                rect.top = rect.bottom - target_h;
+                            }
+                            WMSZ_TOPRIGHT => {
+                                rect.right = rect.left + target_w;
+                                rect.top = rect.bottom - target_h;
+                            }
+                            WMSZ_BOTTOMLEFT => {
+                                rect.left = rect.right - target_w;
+                                rect.bottom = rect.top + target_h;
+                            }
+                            _ => {
+                                rect.right = rect.left + target_w;
+                                rect.bottom = rect.top + target_h;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                1
+            }
+            WM_NCDESTROY => unsafe {
+                RemoveWindowSubclass(hwnd, Some(aspect_sizing), id);
+                if data != 0 {
+                    drop(Box::from_raw(data as *mut (u32, u32)));
+                }
+                DefSubclassProc(hwnd, message, wparam, lparam)
+            },
+            _ => unsafe { DefSubclassProc(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    let handle = hwnd(window);
+    let data = Box::into_raw(Box::new((width, height))) as usize;
+    if unsafe { SetWindowSubclass(handle, Some(aspect_sizing), 2, data) } == 0 {
+        unsafe { drop(Box::from_raw(data as *mut (u32, u32))) };
+        return Err(io::Error::other(
+            "Could not install the aspect-ratio sizing handler",
+        ));
+    }
+    Ok(())
+}
+
+/// Switches a floating card window between Windows taskbar presence (`WS_EX_APPWINDOW`,
+/// `WS_SYSMENU | WS_MINIMIZEBOX`) and a hidden-from-taskbar tool window (`WS_EX_TOOLWINDOW`).
+pub fn set_taskbar_visible(window: &Window, show_in_taskbar: bool) -> io::Result<()> {
+    let handle = hwnd(window);
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_STYLE);
+        let next_style = if show_in_taskbar {
+            style | (WS_SYSMENU | WS_MINIMIZEBOX) as isize
+        } else {
+            style & !(WS_MINIMIZEBOX as isize)
+        };
+
+        let ex = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let next_ex = if show_in_taskbar {
+            (ex & !((WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize)) | WS_EX_APPWINDOW as isize
+        } else {
+            (ex & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize
+        };
+
+        let style_changed = next_style != style;
+        let ex_changed = next_ex != ex;
+        if !style_changed && !ex_changed {
+            return Ok(());
+        }
+
+        // Windows 11 Explorer evaluates taskbar eligibility (`WS_EX_APPWINDOW` vs
+        // `WS_EX_TOOLWINDOW`) on ShowWindow; briefly hide/show when toggling a visible window.
+        let visible_now = IsWindowVisible(handle) != 0;
+        let was_fg = visible_now && GetForegroundWindow() == handle;
+        if visible_now && ex_changed {
+            ShowWindow(handle, SW_HIDE);
+        }
+        if style_changed {
+            SetWindowLongPtrW(handle, GWL_STYLE, next_style);
+        }
+        if ex_changed {
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, next_ex);
+        }
+        if SetWindowPos(
+            handle,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if visible_now && ex_changed {
+            ShowWindow(handle, if was_fg { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        }
+    }
+    Ok(())
+}
+
+pub fn toggle_maximize(window: &Window) {
+    let handle = hwnd(window);
+    unsafe {
+        let command = if IsZoomed(handle) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindow(handle, command);
+    }
+}
+
+pub fn bring_to_front(window: &Window) {
+    unsafe {
+        SetWindowPos(
+            hwnd(window),
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 pub fn engage_popup(window: &Window) -> bool {
     let handle = hwnd(window);
     unsafe {

@@ -21,17 +21,22 @@ impl Global for OverviewHost {}
 struct CardsRuntime {
     state: DesktopCardsState,
     hidden: bool,
-    fullscreen_display: Option<DisplayId>,
+    fullscreen_displays: HashMap<DisplayId, usize>,
     windows: HashMap<String, AnyWindowHandle>,
     pending_save: Option<Task<()>>,
 }
 impl Global for CardsRuntime {}
 
 pub(super) fn cards_topmost(bounds: PinBounds, cx: &App) -> bool {
+    !cx.global::<CardsRuntime>().state.yield_fullscreen || !covered(bounds, cx)
+}
+
+pub(super) fn covered(bounds: PinBounds, cx: &App) -> bool {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
-    let Some(fullscreen) = cx.global::<CardsRuntime>().fullscreen_display else {
-        return true;
+    let fullscreen = &cx.global::<CardsRuntime>().fullscreen_displays;
+    if fullscreen.is_empty() {
+        return false;
     };
     let rect = RECT {
         left: bounds.x,
@@ -40,7 +45,59 @@ pub(super) fn cards_topmost(bounds: PinBounds, cx: &App) -> bool {
         bottom: bounds.y.saturating_add(bounds.height),
     };
     let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
-    DisplayId::new(monitor as u64) != fullscreen
+    fullscreen.contains_key(&DisplayId::new(monitor as u64))
+}
+
+pub(super) fn card_topmost(key: &str, cx: &App) -> bool {
+    cx.try_global::<CardsRuntime>()
+        .and_then(|rt| rt.state.cards.get(key))
+        .map_or(true, |entry| entry.topmost)
+}
+
+pub(super) fn effective_topmost(key: &str, bounds: PinBounds, cx: &App) -> bool {
+    card_topmost(key, cx) && cards_topmost(bounds, cx)
+}
+
+fn card_uses_taskbar(key: &str) -> bool {
+    key.starts_with("note:") || key.starts_with("screenshot:")
+}
+
+pub(super) fn set_card_topmost(key: &str, topmost: bool, cx: &mut App) {
+    if !cx.has_global::<CardsRuntime>() {
+        return;
+    }
+    let handle = {
+        let rt = cx.global_mut::<CardsRuntime>();
+        let mut changed = false;
+        if let Some(entry) = rt.state.cards.get_mut(key)
+            && entry.topmost != topmost
+        {
+            entry.topmost = topmost;
+            changed = true;
+        }
+        let handle = rt.windows.get(key).copied();
+        if changed {
+            save_layout(cx);
+        }
+        handle
+    };
+    if let Some(note_id) = key
+        .strip_prefix("note:")
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        super::note_capsules::sync_topmost(note_id, topmost, cx);
+    }
+    if let Some(handle) = handle {
+        let sync_taskbar = card_uses_taskbar(key);
+        let _ = handle.update(cx, |_, window, cx| {
+            if sync_taskbar {
+                let _ = platform::set_taskbar_visible(window, !topmost);
+            }
+            if let Ok(bounds) = platform::pin_bounds(window) {
+                let _ = platform::host::set_topmost(window, topmost && cards_topmost(bounds, cx));
+            }
+        });
+    }
 }
 
 pub(super) fn cards_hidden(cx: &App) -> bool {
@@ -48,15 +105,22 @@ pub(super) fn cards_hidden(cx: &App) -> bool {
 }
 
 pub(super) fn show_card(window: &mut Window, cx: &mut App) {
-    if !cards_hidden(cx) {
+    if !cards_hidden(cx)
+        && platform::pin_bounds(window).is_ok_and(|bounds| !covered(bounds, cx))
+    {
         recover_card_bounds(window, cx);
         WindowHost::show(window, cx);
     }
 }
 
+pub(super) fn is_minimized(window: &Window) -> bool {
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(platform::hwnd(window)) != 0
+    }
+}
+
 fn recover_card_bounds(window: &mut Window, cx: &mut App) {
-    let native = platform::hwnd(window);
-    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(native) } != 0 {
+    if is_minimized(window) {
         return;
     }
     let result = (|| {
@@ -72,7 +136,6 @@ fn recover_card_bounds(window: &mut Window, cx: &mut App) {
         platform::startup_error(error.to_string(), cx).detach();
     }
 }
-
 pub(super) fn toggle_cards(cx: &mut App) {
     let runtime = cx.global_mut::<CardsRuntime>();
     if runtime.windows.is_empty() && !runtime.hidden {
@@ -80,18 +143,20 @@ pub(super) fn toggle_cards(cx: &mut App) {
     }
     runtime.hidden = !runtime.hidden;
     let hidden = runtime.hidden;
-    let handles: Vec<_> = runtime.windows.values().copied().collect();
-    for handle in handles {
+    let handles: Vec<_> = runtime.windows.iter()
+        .map(|(key, handle)| (key.starts_with("note:"), *handle)).collect();
+    for (note, handle) in handles {
         let _ = handle.update(cx, |_, window, cx| {
             if hidden {
                 WindowHost::hide(window, cx, false);
-            } else {
+            } else if !note || !platform::pin_bounds(window).is_ok_and(|bounds| covered(bounds, cx)) {
                 recover_card_bounds(window, cx);
                 WindowHost::show(window, cx);
             }
         });
     }
     refresh_overview(cx);
+    super::note_capsules::notify_changed(cx);
 }
 
 fn refresh_overview(cx: &mut App) {
@@ -121,6 +186,7 @@ fn save_layout(cx: &mut App) {
     });
     cx.global_mut::<CardsRuntime>().pending_save = Some(pending);
     refresh_overview(cx);
+    super::note_capsules::notify_changed(cx);
 }
 
 pub(super) fn saved_bounds(kind: &CardKind, cx: &App) -> Option<PinBounds> {
@@ -131,7 +197,31 @@ pub(super) fn saved_bounds(kind: &CardKind, cx: &App) -> Option<PinBounds> {
         .map(|entry| entry.bounds)
 }
 
+fn update_fullscreen(windows: &mut HashMap<DisplayId, usize>) {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    let foreground = platform::foreground();
+    let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) };
+    windows.retain(|display, handle| {
+        let window = *handle as windows_sys::Win32::Foundation::HWND;
+        *display != DisplayId::new(monitor as u64)
+            && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
+            && platform::fullscreen_display(window) == Some(*display)
+    });
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    if pid != std::process::id()
+        && let Some(display) = platform::fullscreen_display(foreground)
+    {
+        windows.insert(display, foreground as usize);
+    }
+}
+
 pub(super) fn install(cx: &mut App) {
+    let mut fullscreen = HashMap::new();
+    update_fullscreen(&mut fullscreen);
     let state = clipboard::data_directory()
         .ok()
         .and_then(|d| DesktopCardsState::read(&d).ok())
@@ -139,7 +229,7 @@ pub(super) fn install(cx: &mut App) {
     cx.set_global(CardsRuntime {
         state,
         hidden: false,
-        fullscreen_display: None,
+        fullscreen_displays: fullscreen,
         windows: HashMap::new(),
         pending_save: None,
     });
@@ -174,33 +264,32 @@ pub(super) fn install(cx: &mut App) {
         }
     })
     .detach();
-    // Fullscreen monitor: drop topmost on cards when an external fullscreen app covers the display.
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(750))
                 .await;
-            let fg = platform::foreground();
-            let mut pid = 0;
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, &mut pid);
-            }
-            let fullscreen = (pid != std::process::id())
-                .then(|| platform::fullscreen_display(fg))
-                .flatten();
             cx.update(|cx| {
                 let rt = cx.global_mut::<CardsRuntime>();
-                let display = fullscreen.filter(|_| rt.state.yield_fullscreen);
-                if rt.fullscreen_display == display {
+                let previous = rt.fullscreen_displays.clone();
+                update_fullscreen(&mut rt.fullscreen_displays);
+                if rt.fullscreen_displays == previous {
                     return;
                 }
-                rt.fullscreen_display = display;
-                let handles: Vec<_> = rt.windows.values().copied().collect();
+                let handles: Vec<_> = rt
+                    .windows
+                    .iter()
+                    .map(|(key, handle)| (key.clone(), *handle))
+                    .collect();
                 super::note_capsules::apply_topmost(cx);
-                for handle in handles {
+                super::note_cards::sync_fullscreen(cx);
+                for (key, handle) in handles {
                     let _ = handle.update(cx, |_, window, cx| {
                         if let Ok(bounds) = platform::pin_bounds(window) {
-                            let _ = platform::host::set_topmost(window, cards_topmost(bounds, cx));
+                            let _ = platform::host::set_topmost(
+                                window,
+                                effective_topmost(&key, bounds, cx),
+                            );
                         }
                     });
                 }
@@ -223,13 +312,24 @@ pub(crate) fn record_card(
     let key = kind.key();
     let rt = cx.global::<CardsRuntime>();
     let handle = window.window_handle();
-    let topmost = cards_topmost(bounds, cx);
+    let saved_topmost = rt
+        .state
+        .cards
+        .get(&key)
+        .map_or_else(
+            || match &kind {
+                CardKind::Note { id } => super::note_capsules::is_topmost(*id, cx),
+                _ => true,
+            },
+            |entry| entry.topmost,
+        );
+    let topmost = saved_topmost && cards_topmost(bounds, cx);
     if rt.windows.get(&key).map(|old| old.window_id()) != Some(handle.window_id())
         || rt
             .state
             .cards
             .get(&key)
-            .is_some_and(|entry| cards_topmost(entry.bounds, cx) != topmost)
+            .is_some_and(|entry| (entry.topmost && cards_topmost(entry.bounds, cx)) != topmost)
     {
         let _ = platform::host::set_topmost(window, topmost);
     }
@@ -239,7 +339,7 @@ pub(crate) fn record_card(
         kind,
         title,
         bounds,
-        topmost: true,
+        topmost: saved_topmost,
         folded: false,
     };
     if rt.state.cards.get(&entry.kind.key()) != Some(&entry) {
@@ -300,14 +400,17 @@ pub(crate) fn open_overview(cx: &mut App) {
                 size(px(560.), px(420.)),
                 cx,
             ))),
-            kind: WindowKind::PopUp,
+            window_min_size: Some(size(px(440.), px(320.))),
+            kind: WindowKind::Normal,
+            is_resizable: true,
+            is_minimizable: true,
             titlebar: None,
             show: true,
             window_background: WindowBackgroundAppearance::MicaBackdrop,
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
-            window.set_window_title("spark233 Desktop Cards Overview");
+            window.set_window_title(crate::i18n::tr("桌面卡片总览", "Desktop Cards"));
             cx.new(OverviewView::new)
         }) {
             Ok((handle, view)) => cx.set_global(OverviewHost(handle, view.downgrade())),
@@ -342,7 +445,7 @@ impl OverviewView {
 }
 
 impl Render for OverviewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cards: Vec<CardEntry> = self
             .state
             .cards
@@ -365,20 +468,38 @@ impl Render for OverviewView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(crate::i18n::tr("桌面卡片总览", "Desktop Cards Overview"))
+                    .gap_2()
                     .child(
-                        Button::new("cards-overview-close")
-                            .icon(IconName::X)
-                            .ghost()
-                            .tooltip(crate::i18n::tr(
-                                "关闭桌面卡片总览",
-                                "Close desktop cards overview",
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(crate::i18n::tr("桌面卡片总览", "Desktop Cards Overview")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(super::chrome::window_caption_controls(
+                                "cards-overview-win",
+                                window,
+                                false,
                             ))
-                            .accessibility_label(crate::i18n::tr(
-                                "关闭桌面卡片总览",
-                                "Close desktop cards overview",
-                            ))
-                            .on_click(|_, window, cx| WindowHost::hide(window, cx, true)),
+                            .child(
+                                Button::new("cards-overview-close")
+                                    .icon(IconName::X)
+                                    .ghost()
+                                    .tooltip(crate::i18n::tr(
+                                        "关闭桌面卡片总览",
+                                        "Close desktop cards overview",
+                                    ))
+                                    .accessibility_label(crate::i18n::tr(
+                                        "关闭桌面卡片总览",
+                                        "Close desktop cards overview",
+                                    ))
+                                    .on_click(|_, window, cx| WindowHost::hide(window, cx, true)),
+                            ),
                     ),
             )
             .child(

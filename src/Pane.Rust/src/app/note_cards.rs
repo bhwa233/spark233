@@ -1,26 +1,189 @@
 use super::{Mode, WindowHost};
 use crate::{
     clipboard,
-    notes::Note,
+    notes::{self, Attachment, Note},
     notes_panel::{CardNote, Command},
     platform,
     screenshots::PinBounds,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
+use crate::i18n::tr;
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{default_context_menu, InputEvent, InputHitArea, Textarea, TextareaState},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::AtomicI64},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+actions!(pane, [EditCard, CopyCard, PinCard, FoldCard, CloseCard]);
+
+impl Render for Card {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = editing(self.id, cx);
+        let accent = cx.theme().primary;
+        let radius = cx.theme().window_radius;
+        let attention = self.attention_active.then_some(self.attention_seq);
+        let pinned = self.topmost;
+        let viewport = window.viewport_size();
+        let content_width = (f32::from(viewport.width) - 34.0).max(80.0);
+        let edit_images_max_h = (f32::from(viewport.height) * 0.55).max(120.0);
+        let images = self.render_images(content_width, cx);
+        let input = if editing { &self.body } else { &self.display_body };
+        if !editing && input.read(cx).value() != self.body.read(cx).value() {
+            let value = self.body.read(cx).value();
+            input.update(cx, |display, cx| display.set_value(value, window, cx));
+        }
+        let menu_input = input.downgrade();
+        let inner = div()
+            .on_action(cx.listener(|card, _: &EditCard, window, cx| card.begin_edit(window, cx)))
+            .on_action(cx.listener(|card, _: &CopyCard, window, cx| {
+                if let Err(error) = platform::clipboard::write_text(window, card.body.read(cx).value().to_string()) {
+                    platform::startup_error(error.to_string(), cx).detach();
+                }
+            }))
+            .on_action(cx.listener(|card, _: &PinCard, window, cx| card.toggle_topmost(window, cx)))
+            .on_action(cx.listener(|card, _: &FoldCard, _, cx| card.detach_card(Some(usize::MAX), cx)))
+            .on_action(cx.listener(|card, _: &CloseCard, _, cx| card.unpin(cx)))
+            .capture_action(cx.listener(move |card, _: &gpui_kit::base::input::Paste, _, cx| {
+                if !editing {
+                    return;
+                }
+                match platform::clipboard::current_image() {
+                    Ok(Some(bytes)) => {
+                        card.paste_image(bytes, cx);
+                        cx.stop_propagation();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        card.error = Some(error.to_string());
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .capture_key_down(cx.listener(move |card, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "w" && key.modifiers.control {
+                    card.detach_card(Some(usize::MAX), cx);
+                } else if key.key == "escape" && editing {
+                    card.end_edit(cx);
+                } else if editing && key.modifiers.control && key.key == "s" {
+                    card.save(true, cx).detach();
+                } else if editing && key.key.eq_ignore_ascii_case("v") && key.modifiers.control {
+                    match platform::clipboard::current_image() {
+                        Ok(Some(bytes)) => card.paste_image(bytes, cx),
+                        Ok(None) => return,
+                        Err(error) => {
+                            card.error = Some(error.to_string());
+                            cx.notify();
+                        }
+                    }
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(cx.listener(|card, event: &MouseMoveEvent, window, cx| {
+                let Some((start, moving)) = card.press else { return };
+                if !event.dragging() {
+                    card.press = None;
+                    return;
+                }
+                let delta = event.position - start;
+                if !moving {
+                    if f32::from(delta.x).hypot(f32::from(delta.y)) <= 5. {
+                        return;
+                    }
+                    card.press = Some((start, true));
+                    super::note_capsules::watch_card(card.id, cx);
+                }
+                let scale = window.scale_factor();
+                if let Err(error) = platform::pin_bounds(window).and_then(|mut bounds| {
+                    bounds.x += (f32::from(delta.x) * scale).round() as i32;
+                    bounds.y += (f32::from(delta.y) * scale).round() as i32;
+                    platform::set_pin_bounds(
+                        window,
+                        bounds,
+                        card.topmost && super::desktop_cards_view::cards_topmost(bounds, cx),
+                    )
+                }) {
+                    card.press = None;
+                    platform::startup_error(error.to_string(), cx).detach();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|card, _, _, _| card.press = None))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(if editing { accent } else { cx.theme().border })
+            .capture_any_mouse_down(cx.listener(move |card, event: &MouseDownEvent, window, cx| {
+                if !editing && event.button == MouseButton::Left {
+                    card.press(event, window, cx);
+                }
+            }))
+            .when(!images.is_empty(), |pane| {
+                pane.child(
+                    div().id("desktop-note-images").px(px(16.)).pt(px(12.))
+                        .max_h(px(edit_images_max_h)).overflow_y_scroll()
+                        .flex().flex_col().gap(px(4.)).children(images),
+                )
+            })
+            .child(
+                div().id("desktop-note-body").flex_1().min_h_0().flex().flex_col()
+                    .child(
+                        Textarea::new(input)
+                            .size_full()
+                            .readonly(!editing || self.closing)
+                            .appearance(false)
+                            .text_size(px(16.))
+                            .line_height(px(26.))
+                            .px(px(16.))
+                            .py(px(12.))
+                            .context_menu(move |menu, _, cx| {
+                                let Some(input) = menu_input.upgrade() else { return menu };
+                                let menu = default_context_menu(menu, input.read(cx).context_menu_capabilities());
+                                let menu = if editing { menu } else {
+                                    menu.menu(tr("编辑", "Edit"), Box::new(EditCard))
+                                };
+                                menu.separator()
+                                    .menu(tr("复制全文", "Copy all"), Box::new(CopyCard))
+                                    .separator()
+                                    .menu_with_check(tr("窗口置顶", "Always on top"), pinned, Box::new(PinCard))
+                                    .menu(tr("折叠回胶囊", "Fold into capsule"), Box::new(FoldCard))
+                                    .menu(tr("关闭桌面便签", "Close desktop note"), Box::new(CloseCard))
+                            }),
+                    ),
+            )
+            .when_some(self.error.clone(), |element, error| {
+                element.child(div().px(px(8.)).pb(px(4.)).text_xs().child(error))
+            });
+        match attention {
+            Some(seq) => inner
+                .with_animation(
+                    ("note-card-attention", seq),
+                    Animation::new(Duration::from_millis(420)),
+                    move |el, delta| {
+                        let peak = if delta < 0.25 { delta / 0.25 } else { (1.0 - (delta - 0.25) / 0.75).max(0.0) };
+                        el.rounded(radius)
+                            .border(px(2.5 * peak))
+                            .border_color(accent.alpha(0.95 * peak))
+                            .bg(accent.alpha(0.14 * peak))
+                    },
+                )
+                .into_any_element(),
+            None => inner.into_any_element(),
+        }
+    }
+}
 struct Entry {
     handle: AnyWindowHandle,
     view: WeakEntity<Card>,
@@ -29,6 +192,37 @@ struct Entry {
 }
 
 struct Cards(HashMap<i64, Entry>);
+fn covered(window: &Window, cx: &App) -> bool {
+    platform::pin_bounds(window).is_ok_and(|bounds| super::desktop_cards_view::covered(bounds, cx))
+}
+
+pub(super) fn sync_fullscreen(cx: &mut App) {
+    let entries: Vec<_> = cx.global::<Cards>().0.values()
+        .map(|entry| (entry.handle, entry.view.clone())).collect();
+    for (handle, view) in entries {
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |card, cx| {
+                if covered(window, cx) {
+                    if !card.closing && editing(card.id, cx) {
+                        card.end_edit(cx);
+                    }
+                    if platform::visible(window)
+                        && !super::desktop_cards_view::is_minimized(window)
+                    {
+                        card.hidden_for_fullscreen = true;
+                        platform::hide(window);
+                    }
+                } else if card.hidden_for_fullscreen {
+                    card.hidden_for_fullscreen = false;
+                    if !super::desktop_cards_view::cards_hidden(cx) {
+                        platform::show(window, false);
+                    }
+                }
+            });
+        });
+    }
+}
+
 pub(super) fn show_all(cx: &mut App) {
     if super::desktop_cards_view::cards_hidden(cx) {
         super::desktop_cards_view::toggle_cards(cx);
@@ -41,7 +235,9 @@ pub(super) fn show_all(cx: &mut App) {
         .collect();
     for handle in handles {
         let _ = handle.update(cx, |_, window, cx| {
-            super::desktop_cards_view::show_card(window, cx)
+            if !covered(window, cx) {
+                super::desktop_cards_view::show_card(window, cx)
+            }
         });
     }
 }
@@ -49,20 +245,30 @@ pub(super) fn edit_body(id: i64, cx: &mut App) {
     if let Some(entry) = cx.global::<Cards>().0.get(&id) {
         let (handle, view) = (entry.handle, entry.view.clone());
         let _ = handle.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |card, cx| card.begin_edit(false, window, cx));
+            let _ = view.update(cx, |card, cx| card.begin_edit(window, cx));
         });
     }
 }
+fn note_window_title(id: i64, title: &str) -> String {
+    let trimmed = title.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if id > 0 {
+        crate::i18n::tr_format!("便签 #{}", "Note #{}", id)
+    } else {
+        crate::i18n::tr("新建便签", "New note").to_string()
+    }
+}
+
 pub(crate) fn sync_title(id: i64, title: String, cx: &mut App) {
     if let Some(entry) = cx.global::<Cards>().0.get(&id) {
         let (handle, view) = (entry.handle, entry.view.clone());
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = view.update(cx, |card, cx| {
-                    if !card.title_dirty && !card.renaming && card.title != title {
-                        card.title = title.clone();
-                        card.title_input
-                            .update(cx, |input, cx| input.set_value(title, window, cx));
+                    if card.title != title {
+                        card.title = title;
+                        window.set_window_title(&note_window_title(card.id, &card.title));
                         cx.notify();
                     }
                 });
@@ -119,6 +325,99 @@ pub(crate) fn edit_in_manager(id: i64, cx: &mut App) {
     }
 }
 
+pub(super) fn is_visible(id: i64, cx: &App) -> bool {
+    !super::desktop_cards_view::cards_hidden(cx) && cx.global::<Cards>().0.contains_key(&id)
+}
+
+pub(super) fn has_card(id: i64, cx: &App) -> bool {
+    cx.global::<Cards>().0.contains_key(&id)
+}
+
+pub(super) fn set_topmost(id: i64, topmost: bool, cx: &mut App) {
+    if let Some(view) = cx
+        .global::<Cards>()
+        .0
+        .get(&id)
+        .map(|entry| entry.view.clone())
+    {
+        let _ = view.update(cx, |card, cx| {
+            card.topmost = topmost;
+            cx.notify();
+        });
+    }
+    super::desktop_cards_view::set_card_topmost(
+        &crate::desktop_cards::CardKind::Note { id }.key(),
+        topmost,
+        cx,
+    );
+}
+
+pub(super) fn bring_all_to_front(cx: &mut App) {
+    if super::desktop_cards_view::cards_hidden(cx) {
+        return;
+    }
+    let entries: Vec<_> = cx
+        .global::<Cards>()
+        .0
+        .iter()
+        .map(|(&id, entry)| (id, entry.handle))
+        .collect();
+    let mut normal = Vec::new();
+    let mut topmost = Vec::new();
+    for (id, handle) in entries {
+        let pinned = id < 0 || super::note_capsules::is_topmost(id, cx);
+        if pinned {
+            topmost.push((id, handle));
+        } else {
+            normal.push((id, handle));
+        }
+    }
+    for (id, handle) in normal.into_iter().chain(topmost) {
+        let _ = handle.update(cx, |_, window, cx| {
+            if !platform::visible(window) {
+                return;
+            }
+            if let Ok(bounds) = platform::pin_bounds(window) {
+                let effective = if id > 0 {
+                    super::desktop_cards_view::effective_topmost(
+                        &crate::desktop_cards::CardKind::Note { id }.key(),
+                        bounds,
+                        cx,
+                    )
+                } else {
+                    super::desktop_cards_view::cards_topmost(bounds, cx)
+                };
+                let _ = platform::host::bring_to_front(window, effective);
+            }
+        });
+    }
+}
+
+pub(super) fn fold(id: i64, cx: &mut App) {
+    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+        let _ = view.update(cx, |card, cx| card.detach_card(Some(usize::MAX), cx));
+    }
+}
+
+pub(super) fn move_to(id: i64, bounds: PinBounds, cx: &mut App) -> bool {
+    let Some(handle) = cx.global::<Cards>().0.get(&id).map(|entry| entry.handle) else {
+        return false;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        if let Ok(bounds) = platform::recover_pin_bounds(bounds) {
+            let topmost = super::desktop_cards_view::effective_topmost(
+                &crate::desktop_cards::CardKind::Note { id }.key(),
+                bounds,
+                cx,
+            );
+            if platform::set_pin_bounds(window, bounds, topmost).is_ok() {
+                window.bounds_changed(cx);
+            }
+        }
+    });
+    focus(id, cx)
+}
+
 pub(crate) fn close(id: i64, cx: &mut App) {
     if let Some(entry) = cx.global_mut::<Cards>().0.remove(&id) {
         let _ = entry
@@ -131,6 +430,7 @@ pub(crate) fn close(id: i64, cx: &mut App) {
             cx,
         );
     }
+    super::note_capsules::notify_changed(cx);
 }
 
 pub(super) fn unpin(id: i64, cx: &mut App) -> Result<(), String> {
@@ -176,6 +476,17 @@ pub(super) fn new_draft(
     )
 }
 
+pub(super) fn highlight(id: i64, cx: &mut App) {
+    if let Some(view) = cx
+        .global::<Cards>()
+        .0
+        .get(&id)
+        .map(|entry| entry.view.clone())
+    {
+        let _ = view.update(cx, |card, cx| card.trigger_attention(cx));
+    }
+}
+
 pub(super) fn focus(id: i64, cx: &mut App) -> bool {
     cx.global::<Cards>()
         .0
@@ -187,8 +498,11 @@ pub(super) fn focus(id: i64, cx: &mut App) -> bool {
                     if super::desktop_cards_view::cards_hidden(cx) {
                         cx.defer(super::desktop_cards_view::toggle_cards);
                     }
-                    // First GPUI activation would restore the centered startup bounds.
+                    if covered(window, cx) {
+                        return;
+                    }
                     platform::show(window, false);
+                    platform::bring_to_front(window);
                     platform::engage_popup(window);
                 })
                 .is_ok()
@@ -206,25 +520,35 @@ pub(crate) fn display(
         return entry
             .handle
             .update(cx, |_, window, cx| {
-                super::desktop_cards_view::show_card(window, cx)
+                if !covered(window, cx) {
+                    super::desktop_cards_view::show_card(window, cx)
+                }
             })
             .map_err(|error| error.to_string());
     }
     let id = note.id;
+    let pinned = id < 0 || super::note_capsules::is_topmost(id, cx);
     let options = WindowOptions {
-        kind: WindowKind::PopUp,
+        kind: if pinned {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
+        is_resizable: true,
+        is_minimizable: !pinned,
         titlebar: None,
         show: false,
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(315.), px(255.)),
+            size(px(300.), px(240.)),
             cx,
         ))),
+        window_min_size: Some(size(px(210.), px(150.))),
         window_background: WindowBackgroundAppearance::MicaBackdrop,
         ..Default::default()
     };
     let (handle, view) = WindowHost::open(options, Mode::Card, cx, |window, cx| {
-        window.set_window_title("spark233 Note Card");
+        window.set_window_title(&note_window_title(id, &note.draft.title));
         cx.new(|cx| {
             let body = shared.unwrap_or_else(|| {
                 cx.new(|cx| {
@@ -240,48 +564,30 @@ pub(crate) fn display(
                 }
             });
             let observe = cx.observe(&body, |_, _, cx| cx.notify());
-            let title_input = cx.new(|cx| {
-                let mut input =
-                    InputState::new(window, cx).placeholder(crate::i18n::tr("标题", "Title"));
-                input.set_value(note.draft.title.clone(), window, cx);
-                input
+            let display_body = cx.new(|cx| {
+                let mut display = TextareaState::new(window, cx);
+                display.set_value(note.draft.body.clone(), window, cx);
+                display
             });
-            let title_changed = cx.subscribe(
-                &title_input,
-                |card: &mut Card, input, event: &InputEvent, cx| {
-                    if !card.renaming {
-                        return;
-                    }
-                    match event {
-                        InputEvent::Change => {
-                            card.title = input.read(cx).value().to_string();
-                            card.title_dirty = true;
-                            card.schedule(cx);
-                        }
-                        InputEvent::PressEnter { .. } | InputEvent::Blur => card.end_edit(cx),
-                        _ => (),
-                    }
-                },
-            );
             let activation = cx.observe_window_activation(window, |card: &mut Card, window, cx| {
                 if !window.is_window_active() && !card.closing && editing(card.id, cx) {
                     card.end_edit(cx);
                 }
             });
             Card {
-                title_input,
-                renaming: false,
-                title_dirty: false,
+                display_body,
                 press: None,
-                _title_changed: title_changed,
                 _activation: activation,
                 id,
                 draft_id: (id < 0).then(|| Arc::new(AtomicI64::new(0))),
                 bounds: None,
                 title: note.draft.title,
+                hidden_for_fullscreen: false,
                 last_body: note.draft.body,
                 pending_body: None,
                 closing: false,
+                topmost: pinned,
+                attachments: Vec::new(),
                 body,
                 commands,
                 delay: None,
@@ -290,6 +596,9 @@ pub(crate) fn display(
                 _changed: changed,
                 _observe: observe,
                 bounds_listener: None,
+                attention_seq: 0,
+                attention_active: false,
+                attention_clear: None,
             }
         })
     })?;
@@ -297,20 +606,22 @@ pub(crate) fn display(
     let close_card = view.downgrade();
     let placed = handle.update(cx, |_, window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = close_card.update(cx, |card, cx| card.unpin(cx));
+            let _ = close_card.update(cx, |card, cx| card.detach_card(Some(usize::MAX), cx));
             false
         });
         let bounds = match bounds {
             Some(bounds) => platform::recover_pin_bounds(bounds)?,
             None => platform::pin_bounds(window)?,
         };
-        platform::set_pin_bounds(
-            window,
-            bounds,
-            super::desktop_cards_view::cards_topmost(bounds, cx),
-        )?;
+        let topmost = pinned && super::desktop_cards_view::cards_topmost(bounds, cx);
+        platform::set_taskbar_visible(window, !pinned)?;
+        platform::set_pin_bounds(window, bounds, topmost)?;
+        window.bounds_changed(cx);
         view.update(cx, |card, cx| {
             card.layout(Some(bounds), window, cx);
+            if id > 0 {
+                card.load_attachments(cx);
+            }
             card.bounds_listener =
                 Some(cx.observe_window_bounds(
                     window,
@@ -323,7 +634,11 @@ pub(crate) fn display(
                     },
                 ));
         });
-        super::desktop_cards_view::show_card(window, cx);
+        if super::desktop_cards_view::covered(bounds, cx) {
+            view.update(cx, |card, _| card.hidden_for_fullscreen = true);
+        } else {
+            super::desktop_cards_view::show_card(window, cx);
+        }
         Ok::<_, std::io::Error>(())
     });
     if let Err(error) = placed
@@ -333,22 +648,29 @@ pub(crate) fn display(
         let _ = handle.update(cx, |_, window, _| window.remove_window());
         return Err(error);
     }
+    let edit_draft = id < 0 && !view.read(cx).hidden_for_fullscreen;
     cx.global_mut::<Cards>().0.insert(
         id,
         Entry {
             handle,
             view: view.downgrade(),
             editor,
-            editing: id < 0,
+            editing: edit_draft,
         },
     );
-    if id < 0 {
+    if id > 0 {
+        let saved_bounds = view.read(cx).bounds;
+        cx.defer(move |cx| super::note_capsules::track_note(id, saved_bounds, cx));
+    }
+    if edit_draft {
         if super::desktop_cards_view::cards_hidden(cx) {
             super::desktop_cards_view::toggle_cards(cx);
         }
         handle
             .update(cx, |_, window, cx| {
-                platform::show(window, true);
+                // First GPUI activation would restore the centered startup bounds.
+                platform::show(window, false);
+                platform::engage_popup(window);
                 view.read(cx)
                     .body
                     .clone()
@@ -392,16 +714,16 @@ struct Card {
     draft_id: Option<Arc<AtomicI64>>,
     bounds: Option<PinBounds>,
     title: String,
-    title_input: Entity<InputState>,
-    renaming: bool,
-    title_dirty: bool,
+    hidden_for_fullscreen: bool,
+    display_body: Entity<TextareaState>,
     press: Option<(Point<Pixels>, bool)>,
-    _title_changed: Subscription,
     _activation: Subscription,
     body: Entity<TextareaState>,
     last_body: String,
     pending_body: Option<String>,
     closing: bool,
+    topmost: bool,
+    attachments: Vec<(Attachment, Option<f32>)>,
     commands: async_channel::Sender<Command>,
     delay: Option<Task<()>>,
     last_checkpoint: Option<Instant>,
@@ -409,66 +731,274 @@ struct Card {
     _changed: Subscription,
     _observe: Subscription,
     bounds_listener: Option<Subscription>,
+    attention_seq: u64,
+    attention_active: bool,
+    attention_clear: Option<Task<()>>,
+}
+
+fn image_aspect(path: &std::path::Path) -> Option<f32> {
+    if !notes::is_image_attachment(path) {
+        return None;
+    }
+    let (w, h) = image::image_dimensions(path).ok()?;
+    (w > 0 && h > 0).then_some(w as f32 / h as f32)
 }
 
 impl Card {
-    fn press(
-        &mut self,
-        event: &MouseDownEvent,
-        title: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.press = None;
-        if event.click_count == 2 {
-            self.begin_edit(title, window, cx);
-            let point = event.position;
-            let view = cx.entity().downgrade();
-            // The editor replaces a read-only label, so hit-test after its first layout.
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |card, cx| {
-                    if !editing(card.id, cx) || card.renaming != title {
-                        return;
+    fn toggle_topmost(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let next = !self.topmost;
+        self.topmost = next;
+        if self.id > 0 {
+            let id = self.id;
+            cx.defer(move |cx| set_topmost(id, next, cx));
+        } else {
+            let _ = platform::set_taskbar_visible(window, !next);
+            if let Ok(bounds) = platform::pin_bounds(window) {
+                let _ = platform::host::set_topmost(
+                    window,
+                    next && super::desktop_cards_view::cards_topmost(bounds, cx),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_attachments(&mut self, cx: &mut Context<Self>) {
+        let id = self.id;
+        if id <= 0 {
+            return;
+        }
+        let job = cx.background_spawn(async move {
+            let directory = clipboard::data_directory()?;
+            let db = notes::open(&directory.join("notes.sqlite3"))?;
+            let items = notes::attachments(&db, id)?
+                .into_iter()
+                .map(|att| {
+                    let aspect = image_aspect(&att.path);
+                    (att, aspect)
+                })
+                .collect::<Vec<_>>();
+            clipboard::Result::Ok(items)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |card, cx| {
+                if card.id != id {
+                    return;
+                }
+                match result {
+                    Ok(items) => card.attachments = items,
+                    Err(error) => card.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn paste_image(&mut self, png_bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let save = (self.id < 0).then(|| self.save(true, cx));
+        let existing_id = (self.id > 0).then_some(self.id);
+        let commands = self.commands.clone();
+        cx.spawn(async move |view, cx| {
+            let result: clipboard::Result<(i64, (Attachment, Option<f32>))> = async {
+                let note_id = match save {
+                    Some(save) => save.await?
+                        .ok_or_else(|| std::io::Error::other("Could not save draft note"))?,
+                    None => existing_id
+                        .ok_or_else(|| std::io::Error::other("Note card is unavailable"))?,
+                };
+                let attachment = cx.background_spawn(async move {
+                    let directory = clipboard::data_directory()?;
+                    let db = notes::open(&directory.join("notes.sqlite3"))?;
+                    let att = notes::add_attachment_bytes(&directory, &db, note_id, "png", &png_bytes)?;
+                    let aspect = image_aspect(&att.path);
+                    clipboard::Result::Ok((att, aspect))
+                }).await?;
+                Ok((note_id, attachment))
+            }.await;
+            let _ = view.update(cx, |card, cx| {
+                match result {
+                    Ok((note_id, attachment)) => {
+                        card.attachments.push(attachment);
+                        card.load_attachments(cx);
+                        let _ = commands.try_send(Command::LoadAttachments(note_id));
                     }
-                    if title {
-                        card.title_input.update(cx, |input, cx| {
-                            if let Some(hit) = input.hit_test(point)
-                                && let gpui_kit::component::input::InputHitArea::Text {
-                                    offset, ..
-                                } = hit.area
-                            {
-                                input.set_selected_range(offset..offset, cx);
-                            }
-                        });
-                    } else {
-                        card.body.update(cx, |input, cx| {
-                            if let Some(hit) = input.hit_test(point)
-                                && let gpui_kit::component::input::InputHitArea::Text {
-                                    offset, ..
-                                } = hit.area
-                            {
-                                input.set_selected_range(offset..offset, cx);
-                            }
-                        });
+                    Err(error) => card.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_image(&mut self, path: std::path::PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let job = cx.background_spawn(async move {
+            platform::clipboard::prepare(clipboard::Content::Image(std::fs::read(path)?))
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |card, cx| {
+                    if let Err(error) =
+                        result.and_then(|image| platform::clipboard::write(window, image))
+                    {
+                        card.error = Some(error.to_string());
+                        cx.notify();
                     }
                 });
             });
-        } else {
+        })
+        .detach();
+    }
+
+    fn remove_image(&mut self, attachment_id: i64, cx: &mut Context<Self>) {
+        let note_id = self.id;
+        let commands = self.commands.clone();
+        let job = cx.background_spawn(async move {
+            let directory = clipboard::data_directory()?;
+            let db = notes::open(&directory.join("notes.sqlite3"))?;
+            notes::remove_attachment(&db, attachment_id)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |card, cx| {
+                match result {
+                    Ok(()) => {
+                        card.load_attachments(cx);
+                        if note_id > 0 {
+                            let _ = commands.try_send(Command::LoadAttachments(note_id));
+                        }
+                    }
+                    Err(error) => card.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_images(&self, content_width: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let border = cx.theme().border;
+        let surface = cx.theme().background.opacity(0.82);
+        self.attachments
+            .iter()
+            .filter(|(att, _)| notes::is_image_attachment(&att.path))
+            .map(|(att, aspect)| {
+                let att_id = att.id;
+                let path = att.path.clone();
+                let copy_path = path.clone();
+                let group = SharedString::from(format!("note-img-{att_id}"));
+                let height = aspect
+                    .map(|ratio| (content_width / ratio).max(40.0))
+                    .unwrap_or(140.0);
+                div()
+                    .group(group.clone())
+                    .relative()
+                    .w_full()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        img(path)
+                            .w_full()
+                            .h(px(height))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .when(editing(self.id, cx), |image| image.child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .bg(surface)
+                            .opacity(0.0)
+                            .group_hover(group, |style| style.opacity(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(("note-img-copy", att_id as usize))
+                                    .icon(IconName::Copy)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip(crate::i18n::tr("复制图片", "Copy image"))
+                                    .accessibility_label(crate::i18n::tr("复制图片", "Copy image"))
+                                    .on_click(cx.listener(move |card, _, window, cx| {
+                                        card.copy_image(copy_path.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("note-img-remove", att_id as usize))
+                                    .icon(IconName::X)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip(crate::i18n::tr("删除图片", "Remove image"))
+                                    .accessibility_label(crate::i18n::tr("删除图片", "Remove image"))
+                                    .on_click(cx.listener(move |card, _, _, cx| {
+                                        card.remove_image(att_id, cx);
+                                    })),
+                            ),
+                    ))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn trigger_attention(&mut self, cx: &mut Context<Self>) {
+        self.attention_seq = self.attention_seq.wrapping_add(1);
+        let seq = self.attention_seq;
+        self.attention_active = true;
+        let delay = cx.background_executor().timer(Duration::from_millis(440));
+        self.attention_clear = Some(cx.spawn(async move |view, cx| {
+            delay.await;
+            let _ = view.update(cx, |card, cx| {
+                if card.attention_seq == seq {
+                    card.attention_active = false;
+                    card.attention_clear = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.press = None;
+        let display = self.display_body.read(cx);
+        let offset = display.hit_test(event.position).and_then(|hit| match hit.area {
+            InputHitArea::Text { offset, .. } => Some(offset),
+            _ => None,
+        });
+        let on_text = offset.is_some_and(|offset| {
+            display.range_to_bounds(&(offset..offset)).is_some_and(|caret| {
+                event.position.y >= caret.top() && event.position.y <= caret.bottom()
+                    && (event.position.x - caret.left()).abs() <= px(16.) / 2.
+            })
+        });
+        if event.click_count == 2 {
+            let offset = offset.filter(|_| on_text).unwrap_or_else(|| display.value().len());
+            self.begin_edit(window, cx);
+            self.body.update(cx, |input, cx| input.set_selected_range(offset..offset, cx));
+            cx.stop_propagation();
+        } else if !on_text {
             self.press = Some((event.position, false));
+            cx.stop_propagation();
         }
     }
-    fn begin_edit(&mut self, title: bool, window: &mut Window, cx: &mut Context<Self>) {
+
+    fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if covered(window, cx) {
+            return;
+        }
         if let Some(entry) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
             entry.editing = true;
         }
-        self.renaming = title;
-        platform::show(window, true);
-        if title {
-            self.title_input
-                .update(cx, |input, cx| input.focus(window, cx));
-        } else {
-            self.body.update(cx, |body, cx| body.focus(window, cx));
-        }
+        platform::show(window, false);
+        platform::engage_popup(window);
+        self.body.update(cx, |body, cx| body.focus(window, cx));
         cx.notify();
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
@@ -485,7 +1015,6 @@ impl Card {
         self.delay = None;
         let body = self.body.read(cx).value().to_string();
         if !explicit
-            && !self.title_dirty
             && body
                 == self
                     .pending_body
@@ -515,10 +1044,9 @@ impl Card {
             ),
             None => CardNote::Saved(self.id),
         };
-        let title = self.title_dirty.then(|| self.title.clone());
         if let Err(error) = self.commands.try_send(Command::CardBody(
             note,
-            title.clone(),
+            None,
             body.clone(),
             checkpoint,
             send,
@@ -545,10 +1073,13 @@ impl Card {
                         }
                         view.id = *id;
                         view.draft_id = None;
+                        window.set_window_title(&note_window_title(view.id, &view.title));
                         view.layout(view.bounds, window, cx);
-                    }
-                    if result.is_ok() && title.as_ref() == Some(&view.title) {
-                        view.title_dirty = false;
+                        let saved_id = *id;
+                        let saved_bounds = view.bounds;
+                        cx.defer(move |cx| {
+                            super::note_capsules::track_note(saved_id, saved_bounds, cx);
+                        });
                     }
                     if view.pending_body.as_ref() == Some(&body) {
                         view.pending_body = None;
@@ -557,6 +1088,10 @@ impl Card {
                                 view.last_body = body;
                                 if checkpoint {
                                     view.last_checkpoint = Some(Instant::now());
+                                }
+                                if view.id > 0 {
+                                    let id = view.id;
+                                    cx.defer(move |cx| super::note_capsules::refresh_note(id, cx));
                                 }
                                 None
                             }
@@ -571,7 +1106,6 @@ impl Card {
     }
 
     fn end_edit(&mut self, cx: &mut Context<Self>) {
-        self.renaming = false;
         if editing(self.id, cx) {
             self.save(true, cx).detach();
             if let Some(card) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
@@ -583,6 +1117,9 @@ impl Card {
     }
 
     fn layout(&mut self, bounds: Option<PinBounds>, window: &Window, cx: &mut Context<Self>) {
+        if bounds.is_some_and(|area| super::desktop_cards_view::covered(area, cx)) != self.hidden_for_fullscreen {
+            cx.defer(sync_fullscreen);
+        }
         self.bounds = bounds;
         if self.draft_id.is_some() || self.closing {
             return;
@@ -642,12 +1179,14 @@ impl Card {
                 let bounds = view.bounds;
                 match result {
                     Ok(id) => cx.defer(move |cx| {
+                        close(id, cx);
                         if let Some(index) = slot
                             && id > 0
                         {
                             super::note_capsules::fold_note(id, index, bounds, cx);
+                        } else if id > 0 {
+                            super::note_capsules::remove_from_queue(id, cx);
                         }
-                        close(id, cx);
                     }),
                     Err(error) => {
                         view.closing = false;
@@ -659,176 +1198,5 @@ impl Card {
         })
         .detach();
         cx.notify();
-    }
-}
-
-impl Render for Card {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = editing(self.id, cx);
-        div()
-            .capture_key_down(cx.listener(move |card, event: &KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                if key.key == "w" && key.modifiers.control {
-                    card.detach_card(Some(usize::MAX), cx);
-                } else if key.key == "escape" && editing {
-                    card.end_edit(cx);
-                } else {
-                    return;
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-            }))
-            .on_mouse_move(cx.listener(|card, event: &MouseMoveEvent, window, cx| {
-                let Some((start, moving)) = card.press else {
-                    return;
-                };
-                if !event.dragging() {
-                    card.press = None;
-                    return;
-                }
-                let delta = event.position - start;
-                // Match the existing capsule click tolerance in logical pixels.
-                if !moving {
-                    if f32::from(delta.x).hypot(f32::from(delta.y)) <= 5. {
-                        return;
-                    }
-                    card.press = Some((start, true));
-                    super::note_capsules::watch_card(card.id, cx);
-                }
-                let scale = window.scale_factor();
-                if let Err(error) = platform::pin_bounds(window).and_then(|mut bounds| {
-                    bounds.x += (f32::from(delta.x) * scale).round() as i32;
-                    bounds.y += (f32::from(delta.y) * scale).round() as i32;
-                    platform::set_pin_bounds(
-                        window,
-                        bounds,
-                        super::desktop_cards_view::cards_topmost(bounds, cx),
-                    )
-                }) {
-                    card.press = None;
-                    platform::startup_error(error.to_string(), cx).detach();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|card, _, _, _| card.press = None),
-            )
-            .size_full()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(self.renaming, |d| {
-                                let theme = cx.theme();
-                                let focused =
-                                    self.title_input.read(cx).focus_handle(cx).is_focused(window);
-                                d.child(
-                                    Input::new(&self.title_input)
-                                        .bordered(false)
-                                        .border_2()
-                                        .border_color(if focused { theme.ring } else { theme.input }),
-                                )
-                            })
-                            .when(!self.renaming, |d| {
-                                d.truncate().on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|card, e, w, cx| card.press(e, true, w, cx)),
-                                )
-                                .child(if self.title.is_empty() {
-                                    crate::i18n::tr("未命名便签", "Untitled note").to_string()
-                                } else {
-                                    self.title.clone()
-                                })
-                            }),
-                    )
-                    .child(
-                        Button::new("edit-desktop-note")
-                            .icon(if editing {
-                                IconName::Check
-                            } else {
-                                IconName::Pencil
-                            })
-                            .ghost()
-                            .tooltip(if editing {
-                                crate::i18n::tr("完成编辑", "Finish editing")
-                            } else {
-                                crate::i18n::tr("编辑便签", "Edit note")
-                            })
-                            .accessibility_label(if editing {
-                                crate::i18n::tr("完成编辑", "Finish editing")
-                            } else {
-                                crate::i18n::tr("编辑便签", "Edit note")
-                            })
-                            .on_click(cx.listener(move |card, _, window, cx| {
-                                if editing {
-                                    card.end_edit(cx);
-                                } else {
-                                    card.begin_edit(false, window, cx);
-                                }
-                                card.schedule(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("fold-desktop-note")
-                            .icon(IconName::ChevronRight)
-                            .ghost()
-                            .disabled(self.draft_id.is_some() || self.closing)
-                            .tooltip(crate::i18n::tr("折叠为边缘胶囊", "Fold to edge capsule"))
-                            .accessibility_label(crate::i18n::tr(
-                                "折叠为边缘胶囊",
-                                "Fold to edge capsule",
-                            ))
-                            .on_click(cx.listener(|card, _, _, cx| {
-                                card.detach_card(Some(usize::MAX), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("unpin-desktop-note")
-                            .icon(IconName::X)
-                            .ghost()
-                            .tooltip(crate::i18n::tr("取消固定便签", "Unpin note"))
-                            .accessibility_label(crate::i18n::tr("取消固定便签", "Unpin note"))
-                            .on_click(cx.listener(|card, _, _, cx| card.unpin(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("desktop-note-body")
-                    .flex_1()
-                    .min_h_0()
-                    .when(editing && !self.renaming, |element| {
-                        let theme = cx.theme();
-                        let focused = self.body.read(cx).focus_handle(cx).is_focused(window);
-                        element.child(
-                            Textarea::new(&self.body)
-                                .size_full()
-                                .readonly(self.closing)
-                                .bordered(false)
-                                .border_2()
-                                .border_color(if focused { theme.ring } else { theme.input }),
-                        )
-                    })
-                    .when(!editing || self.renaming, |element| {
-                        element
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|card, e, w, cx| card.press(e, false, w, cx)),
-                            )
-                            .overflow_y_scroll()
-                            .child(self.body.read(cx).value())
-                    }),
-            )
-            .when_some(self.error.clone(), |element, error| {
-                element.child(div().text_sm().child(error))
-            })
     }
 }

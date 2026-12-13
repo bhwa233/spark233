@@ -662,16 +662,26 @@ pub fn add_attachment(
     note_id: i64,
     source: &Path,
 ) -> crate::clipboard::Result<Attachment> {
-    let dir = data_dir.join("note-attachments");
-    std::fs::create_dir_all(&dir)?;
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("png");
-    let target = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
     let bytes = std::fs::read(source)?;
-    crate::storage::write_atomic(&target, &bytes)?;
+    add_attachment_bytes(data_dir, db, note_id, ext, &bytes)
+}
+
+pub fn add_attachment_bytes(
+    data_dir: &Path,
+    db: &Connection,
+    note_id: i64,
+    ext: &str,
+    bytes: &[u8],
+) -> crate::clipboard::Result<Attachment> {
+    let dir = data_dir.join("note-attachments");
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    crate::storage::write_atomic(&target, bytes)?;
     let stored = target.to_string_lossy().into_owned();
     let id: i64 = db.query_row(
         "INSERT INTO note_attachments (note_id, path, created_at) VALUES (?1, ?2, unixepoch()) RETURNING id",
@@ -679,6 +689,15 @@ pub fn add_attachment(
         |row| row.get(0),
     )?;
     Ok(Attachment { id, path: target })
+}
+
+pub fn is_image_attachment(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        )
+    })
 }
 
 pub fn attachments(db: &Connection, note_id: i64) -> rusqlite::Result<Vec<Attachment>> {

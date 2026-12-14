@@ -2,6 +2,7 @@ mod calculator;
 pub mod commands;
 pub mod icons;
 mod name;
+pub(crate) mod query;
 mod shell;
 pub mod state;
 

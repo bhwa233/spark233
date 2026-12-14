@@ -1,3 +1,5 @@
+pub(crate) mod service;
+
 use crate::screenshots::PinBounds;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::io;
@@ -87,18 +89,18 @@ pub fn list(db: &Connection, deleted: bool) -> rusqlite::Result<Vec<Note>> {
     let mut statement = db.prepare(
         "SELECT id, title, body, category FROM notes WHERE deleted = ?1 ORDER BY updated DESC, id DESC",
     )?;
-    statement
-        .query_map([deleted], |row| {
-            Ok(Note {
-                id: row.get(0)?,
-                draft: Draft {
-                    title: row.get(1)?,
-                    body: row.get(2)?,
-                    category: row.get(3)?,
-                },
-            })
-        })?
-        .collect()
+    statement.query_map([deleted], read_note)?.collect()
+}
+
+fn read_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: row.get(0)?,
+        draft: Draft {
+            title: row.get(1)?,
+            body: row.get(2)?,
+            category: row.get(3)?,
+        },
+    })
 }
 
 pub fn save(
@@ -195,7 +197,9 @@ pub(crate) fn create_card(
     title: &str,
     body: &str,
     bounds: PinBounds,
-) -> rusqlite::Result<i64> {
+    directory: &Path,
+    image: Option<&[u8]>,
+) -> crate::clipboard::Result<i64> {
     let tx = db.transaction()?;
     let id = tx.query_row(
         "INSERT INTO notes (title, body, updated) VALUES (?2, ?1, unixepoch()) RETURNING id",
@@ -203,6 +207,9 @@ pub(crate) fn create_card(
         |row| row.get(0),
     )?;
     set_card(&tx, id, Some(bounds))?;
+    if let Some(bytes) = image {
+        add_attachment_bytes(directory, &tx, id, "png", bytes)?;
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -226,14 +233,7 @@ pub fn cards(db: &Connection) -> rusqlite::Result<Vec<(Note, PinBounds)>> {
     )?
     .query_map([], |row| {
         Ok((
-            Note {
-                id: row.get(0)?,
-                draft: Draft {
-                    title: row.get(1)?,
-                    body: row.get(2)?,
-                    category: row.get(3)?,
-                },
-            },
+            read_note(row)?,
             PinBounds {
                 x: row.get(4)?,
                 y: row.get(5)?,
@@ -733,6 +733,22 @@ pub fn remove_attachment(db: &Connection, attachment_id: i64) -> crate::clipboar
 #[cfg(test)]
 mod attachment_sync_tests {
     use super::*;
+
+    #[test]
+    fn image_only_card_commits_with_its_attachment_or_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(&dir.path().join("notes.sqlite3")).unwrap();
+        let bounds = PinBounds { x: 10, y: 20, width: 300, height: 200 };
+        let invalid = dir.path().join("notes.sqlite3");
+        assert!(create_card(&mut db, "", "", bounds, &invalid, Some(b"image")).is_err());
+        assert!(list(&db, false).unwrap().is_empty());
+        assert!(cards(&db).unwrap().is_empty());
+        let id = create_card(&mut db, "", "", bounds, dir.path(), Some(b"image")).unwrap();
+        assert_eq!(cards(&db).unwrap()[0].0.id, id);
+        let items = attachments(&db, id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(std::fs::read(&items[0].path).unwrap(), b"image");
+    }
 
     #[test]
     fn attachments_and_sync_mapping_roundtrip() {

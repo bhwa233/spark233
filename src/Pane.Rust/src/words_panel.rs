@@ -223,7 +223,7 @@ impl WordsPanel {
 }
 
 impl Render for WordsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let joined = self
             .split
             .as_ref()
@@ -321,6 +321,11 @@ impl Render for WordsPanel {
                                         this.load(Source::Clipboard, window, cx)
                                     })),
                             )
+                            .child(app::chrome::window_caption_controls(
+                                "words-win",
+                                window,
+                                false,
+                            ))
                             .child(
                                 Button::new("close-words")
                                     .icon(IconName::X)

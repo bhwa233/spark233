@@ -337,9 +337,21 @@ fn ai_streams_both_provider_formats_with_credential_and_model_routing() {
         endpoint.provider = provider;
         let server = serve(listener, "200 OK", response);
         let mut output = String::new();
+        let [first] = messages();
+        let conversation = [
+            first,
+            Message {
+                role: Role::Assistant,
+                text: "Previous reply".into(),
+            },
+            Message {
+                role: Role::User,
+                text: "Next input".into(),
+            },
+        ];
         block_on(stream(
             &endpoint,
-            &messages(),
+            &conversation,
             Some("Translate"),
             true,
             |delta| {
@@ -352,6 +364,11 @@ fn ai_streams_both_provider_formats_with_credential_and_model_routing() {
         assert!(headers.starts_with(route));
         assert_eq!(body["model"], "test-translate");
         assert_eq!(output, "你好");
+        let offset = usize::from(provider != Provider::CustomAnthropic);
+        assert_eq!(body["messages"][offset + 1]["role"], "assistant");
+        assert_eq!(body["messages"][offset + 1]["content"], "Previous reply");
+        assert_eq!(body["messages"][offset + 2]["role"], "user");
+        assert_eq!(body["messages"][offset + 2]["content"], "Next input");
         if provider == Provider::CustomAnthropic {
             assert!(headers.contains("x-api-key: loopback-key"));
             assert!(headers.contains("anthropic-version: 2023-06-01"));

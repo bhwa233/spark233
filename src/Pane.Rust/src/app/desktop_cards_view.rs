@@ -1,7 +1,7 @@
 use super::{Mode, WindowHost};
 use crate::{
     clipboard,
-    desktop_cards::{CardEntry, CardKind, DesktopCardsState},
+    desktop_cards::{CardEntry, CardKind, DesktopCardsState, NoteVisibility},
     platform,
     screenshots::PinBounds,
 };
@@ -31,7 +31,15 @@ pub(super) fn cards_topmost(bounds: PinBounds, cx: &App) -> bool {
     !cx.global::<CardsRuntime>().state.yield_fullscreen || !covered(bounds, cx)
 }
 
-pub(super) fn covered(bounds: PinBounds, cx: &App) -> bool {
+pub(super) fn note_visibility(bounds: PinBounds, cx: &App) -> NoteVisibility {
+    NoteVisibility::resolve(cards_hidden(cx), covered(bounds, cx))
+}
+
+pub(super) fn capsule_visible(bounds: PinBounds, hidden: bool, cx: &App) -> bool {
+    NoteVisibility::resolve(hidden, covered(bounds, cx)) == NoteVisibility::Visible
+}
+
+fn covered(bounds: PinBounds, cx: &App) -> bool {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
     let fullscreen = &cx.global::<CardsRuntime>().fullscreen_displays;
@@ -105,8 +113,7 @@ pub(super) fn cards_hidden(cx: &App) -> bool {
 }
 
 pub(super) fn show_card(window: &mut Window, cx: &mut App) {
-    if !cards_hidden(cx)
-        && platform::pin_bounds(window).is_ok_and(|bounds| !covered(bounds, cx))
+    if platform::pin_bounds(window).is_ok_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
     {
         recover_card_bounds(window, cx);
         WindowHost::show(window, cx);
@@ -144,12 +151,14 @@ pub(super) fn toggle_cards(cx: &mut App) {
     runtime.hidden = !runtime.hidden;
     let hidden = runtime.hidden;
     let handles: Vec<_> = runtime.windows.iter()
-        .map(|(key, handle)| (key.starts_with("note:"), *handle)).collect();
-    for (note, handle) in handles {
+        .filter(|(key, _)| !key.starts_with("note:"))
+        .map(|(_, handle)| *handle).collect();
+    super::note_cards::sync_visibility(true, cx);
+    for handle in handles {
         let _ = handle.update(cx, |_, window, cx| {
             if hidden {
                 WindowHost::hide(window, cx, false);
-            } else if !note || !platform::pin_bounds(window).is_ok_and(|bounds| covered(bounds, cx)) {
+            } else {
                 recover_card_bounds(window, cx);
                 WindowHost::show(window, cx);
             }
@@ -219,7 +228,7 @@ fn update_fullscreen(windows: &mut HashMap<DisplayId, usize>) {
     }
 }
 
-pub(super) fn install(cx: &mut App) {
+pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) {
     let mut fullscreen = HashMap::new();
     update_fullscreen(&mut fullscreen);
     let state = clipboard::data_directory()
@@ -264,7 +273,7 @@ pub(super) fn install(cx: &mut App) {
         }
     })
     .detach();
-    cx.spawn(async move |cx| {
+    let watch = cx.spawn(async move |cx| {
         loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(750))
@@ -282,7 +291,8 @@ pub(super) fn install(cx: &mut App) {
                     .map(|(key, handle)| (key.clone(), *handle))
                     .collect();
                 super::note_capsules::apply_topmost(cx);
-                super::note_cards::sync_fullscreen(cx);
+                super::note_cards::sync_visibility(false, cx);
+                super::note_capsules::notify_changed(cx);
                 for (key, handle) in handles {
                     let _ = handle.update(cx, |_, window, cx| {
                         if let Ok(bounds) = platform::pin_bounds(window) {
@@ -295,8 +305,8 @@ pub(super) fn install(cx: &mut App) {
                 }
             });
         }
-    })
-    .detach();
+    });
+    WindowHost::hold(owner, watch, cx);
 }
 
 pub(crate) fn record_card(

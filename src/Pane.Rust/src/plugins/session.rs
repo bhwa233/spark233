@@ -153,7 +153,7 @@ impl Session {
             let mut ready = false;
             let mut queued = Vec::new();
             let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"pane/initialize", "params":{
-                "protocol":super::PROTOCOL, "hostVersion":env!("CARGO_PKG_VERSION"),
+                "protocol":super::api::PROTOCOL, "hostVersion":env!("CARGO_PKG_VERSION"),
                 "plugin":plugin, "permissions":permissions,
             }});
             if let Err(error) = writer.send(initialize) {
@@ -209,7 +209,7 @@ impl Session {
                             if !ready {
                                 if frame["id"] != 1
                                     || frame["result"]["id"] != plugin
-                                    || frame["result"]["protocol"] != super::PROTOCOL
+                                    || frame["result"]["protocol"] != super::api::PROTOCOL
                                 {
                                     reason = "Plugin handshake does not match the manifest".into();
                                     break;

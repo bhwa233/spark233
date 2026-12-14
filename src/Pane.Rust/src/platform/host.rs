@@ -17,11 +17,7 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0,
     },
     Graphics::{
-        Dwm::{
-            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetColorizationColor,
-            DwmSetWindowAttribute,
-        },
+        Dwm::DwmGetColorizationColor,
         Gdi::{
             DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, GetMonitorInfoW, LOGFONTW, MONITORINFO,
             ReleaseDC, TEXTMETRICW,
@@ -54,11 +50,6 @@ use windows_sys::Win32::{
 
 const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VALUE: &str = "PaneRust";
-
-// DWM_SYSTEMBACKDROP_TYPE values from Windows 11 22H2+ SDK (dwmapi.h).
-const DWMSBT_DISABLE: u32 = 1;
-const DWMSBT_MAINWINDOW: u32 = 2; // Mica
-const DWMSBT_TRANSIENTWINDOW: u32 = 3; // Acrylic
 
 pub struct SingleInstance {
     _mutex: OwnedHandle,
@@ -146,42 +137,6 @@ pub fn system_accent() -> u32 {
     (color << 8) | 0xff
 }
 
-pub fn apply_glass(
-    window: &Window,
-    dark: bool,
-    material: gpui_kit::WindowBackgroundAppearance,
-) -> bool {
-    use gpui_kit::WindowBackgroundAppearance as Background;
-    let hwnd = super::hwnd(window);
-    let dark_flag: u32 = u32::from(dark);
-    let corner = DWMWCP_ROUND;
-    let backdrop_val = match material {
-        Background::MicaBackdrop => DWMSBT_MAINWINDOW,
-        Background::Blurred => DWMSBT_TRANSIENTWINDOW,
-        _ => DWMSBT_DISABLE,
-    };
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&dark_flag as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            (&backdrop_val as *const u32).cast(),
-            size_of::<u32>() as u32,
-        ) >= 0
-    }
-}
-
 pub fn set_topmost(window: &Window, topmost: bool) -> io::Result<()> {
     let insert_after = if topmost {
         HWND_TOPMOST
@@ -200,6 +155,26 @@ pub fn set_topmost(window: &Window, topmost: bool) -> io::Result<()> {
         )
     };
     if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn bring_to_front(window: &Window, topmost: bool) -> io::Result<()> {
+    let hwnd = super::hwnd(window);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let ok = unsafe {
+        if topmost {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0
+        } else {
+            // Raise non-topmost windows above other foreground apps without stealing focus
+            // or leaving WS_EX_TOPMOST set.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0
+                && SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags) != 0
+        }
+    };
+    if !ok {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

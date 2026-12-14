@@ -135,12 +135,7 @@ impl Request {
         let mut doc = Vec::new();
         open_regular(&work.join("pin-document.json"))?.read_to_end(&mut doc)?;
         let document: Value = serde_json::from_slice(&doc)?;
-        if document["format"] != "spark233-pin"
-            || document["version"] != 1
-            || document["width"] != width
-            || document["height"] != height
-            || !document["shapes"].is_array()
-        {
+        if !valid_document(&document, width, height) {
             return Err(io::Error::other("The pin document does not match its images").into());
         }
         let bounds = result
@@ -291,6 +286,21 @@ pub(super) fn revision_path(directory: &Path, id: &str, revision: &str) -> PathB
     directory.join("screenshots").join(id).join(revision)
 }
 
+fn valid_document(document: &Value, width: u32, height: u32) -> bool {
+    if document["version"] != 1 || document["width"] != width || document["height"] != height {
+        return false;
+    }
+    match document["format"].as_str() {
+        Some("spark233-pin") => document["shapes"].is_array(),
+        Some("spark233-snowdraw") => {
+            document["origin"].as_array().is_some_and(|origin| {
+                origin.len() == 2 && origin.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
+            }) && document["engine"].is_object()
+        }
+        _ => false,
+    }
+}
+
 fn erase_revision(directory: &Path, id: &str, revision: &str) -> io::Result<()> {
     fs::remove_dir_all(revision_path(directory, id, revision))
 }
@@ -394,5 +404,28 @@ mod tests {
                 .0,
             [9, 4, 2]
         );
+    }
+
+    #[test]
+    fn snowdraw_pin_document_is_accepted_with_matching_dimensions() {
+        let valid = serde_json::json!({
+            "format": "spark233-snowdraw",
+            "version": 1,
+            "width": 120,
+            "height": 80,
+            "origin": [10.0, 20.0],
+            "engine": {}
+        });
+        assert!(valid_document(&valid, 120, 80));
+        assert!(!valid_document(&valid, 121, 80));
+        let invalid = serde_json::json!({
+            "format": "spark233-snowdraw",
+            "version": 1,
+            "width": 120,
+            "height": 80,
+            "origin": [10.0],
+            "engine": {}
+        });
+        assert!(!valid_document(&invalid, 120, 80));
     }
 }

@@ -24,30 +24,52 @@ pub(crate) fn show(
         return Ok(());
     }
     let id = image.id.clone();
-    let size = size(px(image.width as f32), px(image.height as f32));
+    let (img_w, img_h) = (image.width, image.height);
+    let size = size(px(img_w as f32), px(img_h as f32));
     let initial = Bounds::centered(None, size, cx);
+    let card_title =
+        crate::i18n::tr_format!("截图 {}", "Screenshot {}", &id[..id.len().min(8)]);
+    let key = crate::desktop_cards::CardKind::Screenshot { id: id.clone() }.key();
+    let pinned = super::desktop_cards_view::card_topmost(&key, cx);
     let options = WindowOptions {
-        kind: WindowKind::PopUp,
+        kind: if pinned {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
+        is_resizable: true,
+        is_minimizable: !pinned,
         titlebar: None,
         show: false,
         window_bounds: Some(WindowBounds::Windowed(initial)),
+        window_min_size: Some(gpui_kit::size(px(120.), px(90.))),
         ..Default::default()
     };
     let (handle, view) = WindowHost::open(options, Mode::Card, cx, |window, cx| {
-        window.set_window_title("spark233 Screenshot Card");
+        window.set_window_title(&card_title);
         cx.new(|_| Card {
             image,
             error: None,
             bounds_changed: None,
         })
     })?;
+    let close_id = id.clone();
     let placement = handle.update(cx, |_, window, cx| {
+        window.on_window_should_close(cx, move |_, cx| {
+            let close_id = close_id.clone();
+            cx.defer(move |cx| {
+                let _ = unpin(&close_id, cx);
+            });
+            false
+        });
+        platform::set_aspect_ratio_sizing(window, img_w, img_h)?;
+        platform::set_taskbar_visible(window, !pinned)?;
         if let Some(bounds) = bounds {
             let recovered = platform::recover_pin_bounds(bounds)?;
             platform::set_pin_bounds(
                 window,
                 recovered,
-                super::desktop_cards_view::cards_topmost(recovered, cx),
+                pinned && super::desktop_cards_view::cards_topmost(recovered, cx),
             )?;
         }
         if let Ok(initial_bounds) = platform::pin_bounds(window) {
@@ -153,11 +175,15 @@ impl Render for Card {
         div()
             .relative()
             .size_full()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
-                img(self.image.path.clone())
+                div()
                     .size_full()
-                    .object_fit(ObjectFit::Contain),
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        img(self.image.path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
             )
             .child(
                 div()

@@ -291,12 +291,21 @@ pub fn has_foreground(window: &Window) -> bool {
 }
 
 pub fn show(window: &mut Window, activate: bool) {
-    unsafe {
-        ShowWindow(
-            hwnd(window),
-            if activate { SW_SHOW } else { SW_SHOWNOACTIVATE },
-        )
+    let handle = hwnd(window);
+    let command = unsafe {
+        if IsIconic(handle) != 0 {
+            if activate {
+                SW_RESTORE
+            } else {
+                SW_SHOWNOACTIVATE
+            }
+        } else if activate {
+            SW_SHOW
+        } else {
+            SW_SHOWNOACTIVATE
+        }
     };
+    unsafe { ShowWindow(handle, command) };
     if activate {
         window.activate_window();
     }

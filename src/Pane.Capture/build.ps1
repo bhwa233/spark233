@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
     [string]$OutputRoot = (Join-Path $PSScriptRoot 'bin'),
@@ -13,6 +13,25 @@ $ErrorActionPreference = 'Stop'
 if ($BuildOcr -and (!$OnnxRuntimeArchive -or !$VcRuntimeDirectory -or $StageDirectory)) {
     throw 'OCR source build requires OnnxRuntimeArchive and VcRuntimeDirectory, without StageDirectory.'
 }
+$repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+if (!$BuildOcr) {
+    $rustCapture = Join-Path $repo 'src/Pane.Capture.Rust'
+    Push-Location $rustCapture
+    try {
+        & cargo.exe build --release --locked
+        if ($LASTEXITCODE) { throw 'Rust native capture build failed.' }
+    } finally {
+        Pop-Location
+    }
+    $output = [IO.Path]::GetFullPath($OutputRoot)
+    $publish = if ($StageDirectory) { [IO.Path]::GetFullPath($StageDirectory) } else { Join-Path $output 'NativeCapture' }
+    if (Test-Path -LiteralPath $publish) { Remove-Item -LiteralPath $publish -Recurse -Force }
+    New-Item -ItemType Directory -Path $publish -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $rustCapture 'target/release/ScreenCapture.exe') -Destination $publish -Force
+    Get-ChildItem -LiteralPath (Join-Path $rustCapture 'notices') -File | Copy-Item -Destination $publish -Force
+    Write-Host "Pane Capture build: $publish"
+    return
+}
 $lockPath = Join-Path $PSScriptRoot 'sources.lock.json'
 $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
 $ortFiles = 'onnxruntime.dll','onnxruntime_providers_shared.dll'
@@ -24,7 +43,6 @@ if ($BuildOcr) {
         throw 'ONNX Runtime archive does not match the locked SHA-256.'
     }
 }
-$repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 . (Join-Path $repo 'scripts/find-build-tools.ps1')
 $vs = & (Find-PaneVsWhere) '-latest' '-products' '*' '-requires' 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' '-property' 'installationPath'
 if (!$vs) { throw 'Microsoft Visual Studio x64 C++ Build Tools are required.' }

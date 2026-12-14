@@ -1,8 +1,9 @@
-use super::{Mode, WindowHost};
+use super::{Mode, WindowHost, desktop_cards_view::note_visibility};
+use crate::desktop_cards::NoteVisibility;
 use crate::{
     clipboard,
     notes::{self, Attachment, Note},
-    notes_panel::{CardNote, Command},
+    notes::service::{CardNote, Command},
     platform,
     screenshots::PinBounds,
 };
@@ -56,7 +57,7 @@ impl Render for Card {
                 }
                 match platform::clipboard::current_image() {
                     Ok(Some(bytes)) => {
-                        card.paste_image(bytes, cx);
+                        card.save(true, Some(bytes), cx).detach();
                         cx.stop_propagation();
                     }
                     Ok(None) => {}
@@ -74,10 +75,10 @@ impl Render for Card {
                 } else if key.key == "escape" && editing {
                     card.end_edit(cx);
                 } else if editing && key.modifiers.control && key.key == "s" {
-                    card.save(true, cx).detach();
+                    card.save(true, None, cx).detach();
                 } else if editing && key.key.eq_ignore_ascii_case("v") && key.modifiers.control {
                     match platform::clipboard::current_image() {
-                        Ok(Some(bytes)) => card.paste_image(bytes, cx),
+                        Ok(Some(bytes)) => card.save(true, Some(bytes), cx).detach(),
                         Ok(None) => return,
                         Err(error) => {
                             card.error = Some(error.to_string());
@@ -192,31 +193,35 @@ struct Entry {
 }
 
 struct Cards(HashMap<i64, Entry>);
-fn covered(window: &Window, cx: &App) -> bool {
-    platform::pin_bounds(window).is_ok_and(|bounds| super::desktop_cards_view::covered(bounds, cx))
-}
-
-pub(super) fn sync_fullscreen(cx: &mut App) {
+pub(super) fn sync_visibility(user_toggle: bool, cx: &mut App) {
     let entries: Vec<_> = cx.global::<Cards>().0.values()
         .map(|entry| (entry.handle, entry.view.clone())).collect();
     for (handle, view) in entries {
         let _ = handle.update(cx, |_, window, cx| {
             let _ = view.update(cx, |card, cx| {
-                if covered(window, cx) {
-                    if !card.closing && editing(card.id, cx) {
-                        card.end_edit(cx);
-                    }
-                    if platform::visible(window)
-                        && !super::desktop_cards_view::is_minimized(window)
-                    {
-                        card.hidden_for_fullscreen = true;
-                        platform::hide(window);
-                    }
-                } else if card.hidden_for_fullscreen {
-                    card.hidden_for_fullscreen = false;
-                    if !super::desktop_cards_view::cards_hidden(cx) {
+                if card.closing {
+                    return;
+                }
+                let Some(bounds) = card.bounds else { return };
+                let visibility = note_visibility(bounds, cx);
+                if visibility == NoteVisibility::Visible {
+                    if user_toggle {
+                        super::desktop_cards_view::show_card(window, cx);
+                    } else if card.hidden_for_fullscreen {
                         platform::show(window, false);
                     }
+                    card.hidden_for_fullscreen = false;
+                    return;
+                }
+                if editing(card.id, cx) {
+                    card.end_edit(cx);
+                }
+                let visible = platform::visible(window);
+                card.hidden_for_fullscreen = visibility == NoteVisibility::Fullscreen
+                    && (user_toggle || card.hidden_for_fullscreen
+                        || (visible && !super::desktop_cards_view::is_minimized(window)));
+                if visible && (user_toggle || card.hidden_for_fullscreen) {
+                    WindowHost::hide(window, cx, false);
                 }
             });
         });
@@ -226,21 +231,11 @@ pub(super) fn sync_fullscreen(cx: &mut App) {
 pub(super) fn show_all(cx: &mut App) {
     if super::desktop_cards_view::cards_hidden(cx) {
         super::desktop_cards_view::toggle_cards(cx);
-    }
-    let handles: Vec<_> = cx
-        .global::<Cards>()
-        .0
-        .values()
-        .map(|entry| entry.handle)
-        .collect();
-    for handle in handles {
-        let _ = handle.update(cx, |_, window, cx| {
-            if !covered(window, cx) {
-                super::desktop_cards_view::show_card(window, cx)
-            }
-        });
+    } else {
+        sync_visibility(true, cx);
     }
 }
+
 pub(super) fn edit_body(id: i64, cx: &mut App) {
     if let Some(entry) = cx.global::<Cards>().0.get(&id) {
         let (handle, view) = (entry.handle, entry.view.clone());
@@ -300,6 +295,36 @@ pub(super) fn install(cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn attachment_error(id: i64, message: String, cx: &mut App) {
+    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+        let _ = view.update(cx, |card, cx| {
+            card.error = Some(message);
+            cx.notify();
+        });
+    }
+}
+
+pub(crate) fn update_attachments(id: i64, items: &[Attachment], cx: &mut App) {
+    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+        let _ = view.update(cx, |card, cx| {
+            let items = items.to_vec();
+            let job = cx.background_spawn(async move {
+                items.into_iter().map(|item| {
+                    let aspect = image_aspect(&item.path);
+                    (item, aspect)
+                }).collect::<Vec<_>>()
+            });
+            card.attachment_load = Some(cx.spawn(async move |view, cx| {
+                let attachments = job.await;
+                let _ = view.update(cx, |card, cx| {
+                    card.attachments = attachments;
+                    cx.notify();
+                });
+            }));
+        });
+    }
+}
+
 pub(crate) fn editor(id: i64, cx: &App) -> Option<Entity<TextareaState>> {
     cx.global::<Cards>()
         .0
@@ -326,7 +351,10 @@ pub(crate) fn edit_in_manager(id: i64, cx: &mut App) {
 }
 
 pub(super) fn is_visible(id: i64, cx: &App) -> bool {
-    !super::desktop_cards_view::cards_hidden(cx) && cx.global::<Cards>().0.contains_key(&id)
+    cx.global::<Cards>().0.get(&id)
+        .and_then(|entry| entry.view.upgrade())
+        .and_then(|view| view.read(cx).bounds)
+        .is_some_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
 }
 
 pub(super) fn has_card(id: i64, cx: &App) -> bool {
@@ -488,25 +516,19 @@ pub(super) fn highlight(id: i64, cx: &mut App) {
 }
 
 pub(super) fn focus(id: i64, cx: &mut App) -> bool {
-    cx.global::<Cards>()
-        .0
-        .get(&id)
-        .map(|entry| entry.handle)
-        .is_some_and(|handle| {
-            handle
-                .update(cx, |_, window, cx| {
-                    if super::desktop_cards_view::cards_hidden(cx) {
-                        cx.defer(super::desktop_cards_view::toggle_cards);
-                    }
-                    if covered(window, cx) {
-                        return;
-                    }
-                    platform::show(window, false);
-                    platform::bring_to_front(window);
-                    platform::engage_popup(window);
-                })
-                .is_ok()
-        })
+    let Some(handle) = cx.global::<Cards>().0.get(&id).map(|entry| entry.handle) else {
+        return false;
+    };
+    if super::desktop_cards_view::cards_hidden(cx) {
+        super::desktop_cards_view::toggle_cards(cx);
+    }
+    handle.update(cx, |_, window, cx| {
+        if is_visible(id, cx) {
+            platform::show(window, false);
+            platform::bring_to_front(window);
+            platform::engage_popup(window);
+        }
+    }).is_ok()
 }
 
 pub(crate) fn display(
@@ -520,13 +542,14 @@ pub(crate) fn display(
         return entry
             .handle
             .update(cx, |_, window, cx| {
-                if !covered(window, cx) {
-                    super::desktop_cards_view::show_card(window, cx)
-                }
+                super::desktop_cards_view::show_card(window, cx);
             })
             .map_err(|error| error.to_string());
     }
     let id = note.id;
+    if id < 0 && super::desktop_cards_view::cards_hidden(cx) {
+        super::desktop_cards_view::toggle_cards(cx);
+    }
     let pinned = id < 0 || super::note_capsules::is_topmost(id, cx);
     let options = WindowOptions {
         kind: if pinned {
@@ -585,9 +608,12 @@ pub(crate) fn display(
                 hidden_for_fullscreen: false,
                 last_body: note.draft.body,
                 pending_body: None,
+                save_revision: 0,
+                save_failed: false,
                 closing: false,
                 topmost: pinned,
                 attachments: Vec::new(),
+                attachment_load: None,
                 body,
                 commands,
                 delay: None,
@@ -634,7 +660,7 @@ pub(crate) fn display(
                     },
                 ));
         });
-        if super::desktop_cards_view::covered(bounds, cx) {
+        if note_visibility(bounds, cx) == NoteVisibility::Fullscreen {
             view.update(cx, |card, _| card.hidden_for_fullscreen = true);
         } else {
             super::desktop_cards_view::show_card(window, cx);
@@ -663,9 +689,6 @@ pub(crate) fn display(
         cx.defer(move |cx| super::note_capsules::track_note(id, saved_bounds, cx));
     }
     if edit_draft {
-        if super::desktop_cards_view::cards_hidden(cx) {
-            super::desktop_cards_view::toggle_cards(cx);
-        }
         handle
             .update(cx, |_, window, cx| {
                 // First GPUI activation would restore the centered startup bounds.
@@ -684,10 +707,11 @@ pub(crate) fn display(
 type SaveTask = Task<clipboard::Result<Option<i64>>>;
 
 pub(crate) async fn flush_for_quit(cards: Vec<SaveTask>) -> clipboard::Result<()> {
+    let mut result = Ok(());
     for save in cards {
-        save.await?;
+        result = result.and(save.await.map(|_| ()));
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn drafts(cx: &mut App) -> Vec<SaveTask> {
@@ -701,7 +725,7 @@ pub(crate) fn drafts(cx: &mut App) -> Vec<SaveTask> {
         .into_iter()
         .filter_map(|(editing, view)| {
             view.update(cx, |card, cx| {
-                (editing || card.pending_body.is_some()).then(|| card.save(true, cx))
+                (editing || card.pending_body.is_some() || card.save_failed).then(|| card.save(true, None, cx))
             })
             .ok()
             .flatten()
@@ -721,9 +745,12 @@ struct Card {
     body: Entity<TextareaState>,
     last_body: String,
     pending_body: Option<String>,
+    save_revision: u64,
+    save_failed: bool,
     closing: bool,
     topmost: bool,
     attachments: Vec<(Attachment, Option<f32>)>,
+    attachment_load: Option<Task<()>>,
     commands: async_channel::Sender<Command>,
     delay: Option<Task<()>>,
     last_checkpoint: Option<Instant>,
@@ -764,72 +791,10 @@ impl Card {
     }
 
     fn load_attachments(&mut self, cx: &mut Context<Self>) {
-        let id = self.id;
-        if id <= 0 {
-            return;
+        if let Err(error) = self.commands.try_send(Command::LoadAttachments(self.id)) {
+            self.error = Some(error.to_string());
+            cx.notify();
         }
-        let job = cx.background_spawn(async move {
-            let directory = clipboard::data_directory()?;
-            let db = notes::open(&directory.join("notes.sqlite3"))?;
-            let items = notes::attachments(&db, id)?
-                .into_iter()
-                .map(|att| {
-                    let aspect = image_aspect(&att.path);
-                    (att, aspect)
-                })
-                .collect::<Vec<_>>();
-            clipboard::Result::Ok(items)
-        });
-        cx.spawn(async move |view, cx| {
-            let result = job.await;
-            let _ = view.update(cx, |card, cx| {
-                if card.id != id {
-                    return;
-                }
-                match result {
-                    Ok(items) => card.attachments = items,
-                    Err(error) => card.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn paste_image(&mut self, png_bytes: Vec<u8>, cx: &mut Context<Self>) {
-        let save = (self.id < 0).then(|| self.save(true, cx));
-        let existing_id = (self.id > 0).then_some(self.id);
-        let commands = self.commands.clone();
-        cx.spawn(async move |view, cx| {
-            let result: clipboard::Result<(i64, (Attachment, Option<f32>))> = async {
-                let note_id = match save {
-                    Some(save) => save.await?
-                        .ok_or_else(|| std::io::Error::other("Could not save draft note"))?,
-                    None => existing_id
-                        .ok_or_else(|| std::io::Error::other("Note card is unavailable"))?,
-                };
-                let attachment = cx.background_spawn(async move {
-                    let directory = clipboard::data_directory()?;
-                    let db = notes::open(&directory.join("notes.sqlite3"))?;
-                    let att = notes::add_attachment_bytes(&directory, &db, note_id, "png", &png_bytes)?;
-                    let aspect = image_aspect(&att.path);
-                    clipboard::Result::Ok((att, aspect))
-                }).await?;
-                Ok((note_id, attachment))
-            }.await;
-            let _ = view.update(cx, |card, cx| {
-                match result {
-                    Ok((note_id, attachment)) => {
-                        card.attachments.push(attachment);
-                        card.load_attachments(cx);
-                        let _ = commands.try_send(Command::LoadAttachments(note_id));
-                    }
-                    Err(error) => card.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn copy_image(&mut self, path: std::path::PathBuf, window: &Window, cx: &mut Context<Self>) {
@@ -853,29 +818,10 @@ impl Card {
     }
 
     fn remove_image(&mut self, attachment_id: i64, cx: &mut Context<Self>) {
-        let note_id = self.id;
-        let commands = self.commands.clone();
-        let job = cx.background_spawn(async move {
-            let directory = clipboard::data_directory()?;
-            let db = notes::open(&directory.join("notes.sqlite3"))?;
-            notes::remove_attachment(&db, attachment_id)
-        });
-        cx.spawn(async move |view, cx| {
-            let result = job.await;
-            let _ = view.update(cx, |card, cx| {
-                match result {
-                    Ok(()) => {
-                        card.load_attachments(cx);
-                        if note_id > 0 {
-                            let _ = commands.try_send(Command::LoadAttachments(note_id));
-                        }
-                    }
-                    Err(error) => card.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if let Err(error) = self.commands.try_send(Command::RemoveAttachment(self.id, attachment_id)) {
+            self.error = Some(error.to_string());
+            cx.notify();
+        }
     }
 
     fn render_images(&self, content_width: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -990,7 +936,7 @@ impl Card {
     }
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if covered(window, cx) {
+        if !self.bounds.is_some_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible) {
             return;
         }
         if let Some(entry) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
@@ -1007,11 +953,11 @@ impl Card {
             .timer(crate::notes_panel::AUTOSAVE_DELAY);
         self.delay = Some(cx.spawn(async move |view, cx| {
             delay.await;
-            let _ = view.update(cx, |view, cx| view.save(false, cx).detach());
+            let _ = view.update(cx, |view, cx| view.save(false, None, cx).detach());
         }));
     }
 
-    fn save(&mut self, explicit: bool, cx: &mut Context<Self>) -> SaveTask {
+    fn save(&mut self, explicit: bool, image: Option<Vec<u8>>, cx: &mut Context<Self>) -> SaveTask {
         self.delay = None;
         let body = self.body.read(cx).value().to_string();
         if !explicit
@@ -1044,17 +990,22 @@ impl Card {
             ),
             None => CardNote::Saved(self.id),
         };
+        let has_image = image.is_some();
         if let Err(error) = self.commands.try_send(Command::CardBody(
             note,
             None,
             body.clone(),
             checkpoint,
+            image,
             send,
         )) {
+            self.save_failed = true;
             self.error = Some(error.to_string());
             cx.notify();
             return Task::ready(Err(std::io::Error::other(error.to_string()).into()));
         }
+        self.save_revision += 1;
+        let revision = self.save_revision;
         self.pending_body = Some(body.clone());
         cx.spawn(async move |view, cx| {
             let result: clipboard::Result<Option<i64>> = receive
@@ -1081,8 +1032,12 @@ impl Card {
                             super::note_capsules::track_note(saved_id, saved_bounds, cx);
                         });
                     }
-                    if view.pending_body.as_ref() == Some(&body) {
+                    if has_image && let Err(error) = &result {
+                        platform::startup_error(error.to_string(), cx).detach();
+                    }
+                    if view.save_revision == revision {
                         view.pending_body = None;
+                        view.save_failed = result.is_err();
                         view.error = match &result {
                             Ok(_) => {
                                 view.last_body = body;
@@ -1098,6 +1053,9 @@ impl Card {
                             Err(error) => Some(error.to_string()),
                         };
                     }
+                    if has_image && matches!(result, Ok(Some(_))) {
+                        view.load_attachments(cx);
+                    }
                     cx.notify();
                 });
             });
@@ -1107,7 +1065,7 @@ impl Card {
 
     fn end_edit(&mut self, cx: &mut Context<Self>) {
         if editing(self.id, cx) {
-            self.save(true, cx).detach();
+            self.save(true, None, cx).detach();
             if let Some(card) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
                 card.editing = false;
             }
@@ -1117,8 +1075,8 @@ impl Card {
     }
 
     fn layout(&mut self, bounds: Option<PinBounds>, window: &Window, cx: &mut Context<Self>) {
-        if bounds.is_some_and(|area| super::desktop_cards_view::covered(area, cx)) != self.hidden_for_fullscreen {
-            cx.defer(sync_fullscreen);
+        if bounds.is_some_and(|area| note_visibility(area, cx) == NoteVisibility::Fullscreen) != self.hidden_for_fullscreen {
+            cx.defer(|cx| sync_visibility(false, cx));
         }
         self.bounds = bounds;
         if self.draft_id.is_some() || self.closing {
@@ -1156,8 +1114,8 @@ impl Card {
         self.delay = None;
         let commands = self.commands.clone();
         let id = self.id;
-        let save = if id < 0 || editing(id, cx) || self.pending_body.is_some() {
-            Some(self.save(true, cx))
+        let save = if id < 0 || editing(id, cx) || self.pending_body.is_some() || self.save_failed {
+            Some(self.save(true, None, cx))
         } else {
             None
         };

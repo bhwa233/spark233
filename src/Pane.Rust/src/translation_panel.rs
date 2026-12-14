@@ -589,10 +589,16 @@ impl Render for TranslationPanel {
                                 })),
                         )
                         .when(!self.embedded, |tools| {
-                            tools.child(
-                                Button::new("translation-close")
-                                    .icon(IconName::X)
-                                    .ghost()
+                            tools
+                                .child(app::chrome::window_caption_controls(
+                                    "translation-win",
+                                    window,
+                                    false,
+                                ))
+                                .child(
+                                    Button::new("translation-close")
+                                        .icon(IconName::X)
+                                        .ghost()
                                     .tooltip(crate::i18n::tr("关闭", "Close"))
                                     .accessibility_label(crate::i18n::tr("关闭", "Close"))
                                     .on_click(cx.listener(|view, _, window, cx| {

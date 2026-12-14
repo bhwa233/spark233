@@ -55,6 +55,7 @@ impl WindowHost {
     ) -> Result<(AnyWindowHandle, Entity<V>), String> {
         let show = options.show;
         let activate = mode == Mode::Activate;
+        let popup_resizable = options.kind == WindowKind::PopUp && options.is_resizable;
         let material = options.window_background;
         options.window_background = WindowBackgroundAppearance::Transparent;
         let previous = (show && activate).then(platform::foreground);
@@ -66,6 +67,9 @@ impl WindowHost {
         let is_dark = Theme::global(cx).is_dark();
         handle
             .update(cx, |_, window, cx| {
+                if popup_resizable {
+                    platform::enable_popup_resize_frame(window)?;
+                }
                 if material != WindowBackgroundAppearance::Transparent {
                     Self::apply_material(window, is_dark)?;
                 }
@@ -375,6 +379,14 @@ impl WindowHost {
             && let Some(hosted) = cx.global_mut::<Self>().windows.get_mut(&id)
         {
             hosted.launcher_hidden_at = Some(std::time::Instant::now());
+            let handle = hosted.handle;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if !platform::visible(window) && let Some(view) = super::launcher_catalog(cx) {
+                        view.update(cx, |view, cx| view.cancel_search(cx));
+                    }
+                });
+            });
         }
         if cx
             .try_global::<super::ClipboardWindow>()
@@ -427,7 +439,7 @@ impl WindowHost {
     }
 
     pub(super) fn finish_launcher_handoff(
-        launcher: Option<super::LauncherHandoff>,
+        launcher: Option<super::panels::LauncherHandoff>,
         target: AnyWindowHandle,
         cx: &mut App,
     ) {

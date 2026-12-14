@@ -1,7 +1,8 @@
 use super::{Mode, WindowHost};
 use crate::{
     clipboard, notes,
-    notes_panel::{AUTOSAVE_DELAY, CardNote, Command, HISTORY_INTERVAL},
+    notes::service::{CardNote, Command},
+    notes_panel::{AUTOSAVE_DELAY, HISTORY_INTERVAL},
     platform,
     platform::desktop_trigger::{Event, Trigger},
     screenshots,
@@ -83,7 +84,7 @@ pub(super) fn install(launcher: AnyWindowHandle, cx: &mut App) -> Result<(), Str
         .map_err(|error| error.to_string())?;
     cx.global_mut::<Runtime>().trigger = Some(trigger);
     refresh_trigger(cx);
-    cx.spawn(async move |cx| {
+    let listener = cx.spawn(async move |cx| {
         while let Ok(event) = events.recv().await {
             cx.update(|cx| match event {
                 Event::Open(point) => queue_open(Some(point), None, cx),
@@ -113,8 +114,8 @@ pub(super) fn install(launcher: AnyWindowHandle, cx: &mut App) -> Result<(), Str
                 }
             });
         }
-    })
-    .detach();
+    });
+    WindowHost::hold(launcher, listener, cx);
     cx.on_window_closed(|cx, window| {
         let runtime = cx.global_mut::<Runtime>();
         if runtime
@@ -629,6 +630,7 @@ impl WorkspaceNote {
             None,
             body.clone(),
             checkpoint,
+            None,
             reply,
         )) {
             self.error = Some(error.to_string());

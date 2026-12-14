@@ -456,7 +456,7 @@ impl Render for ScreenshotPanel {
         if let Some(entries) = &self.ocr_history {
             return self.ocr_history_view(entries, cx, busy).into_any_element();
         }
-        self.history_view(cx, busy).into_any_element()
+        self.history_view(window, cx, busy).into_any_element()
     }
 }
 
@@ -797,7 +797,12 @@ impl ScreenshotPanel {
                     pane.child(div().text_sm().child(error))
                 });
         }
-    fn history_view(&mut self, cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
+    fn history_view(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        busy: bool,
+    ) -> impl IntoElement {
         let selected = self.history.get(self.selected);
         let copy = selected.map(|image| image.path.clone());
         let save = copy.clone();
@@ -961,6 +966,11 @@ impl ScreenshotPanel {
                                     }
                                 })),
                         )
+                        .child(app::chrome::window_caption_controls(
+                            "screenshots-win",
+                            window,
+                            false,
+                        ))
                         .child(
                             Button::new("close")
                                 .icon(IconName::X)

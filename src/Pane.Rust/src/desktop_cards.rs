@@ -3,6 +3,25 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 use windows_sys::Win32::Foundation::RECT;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoteVisibility {
+    Visible,
+    Hidden,
+    Fullscreen,
+}
+
+impl NoteVisibility {
+    pub(crate) fn resolve(hidden: bool, fullscreen: bool) -> Self {
+        if hidden {
+            Self::Hidden
+        } else if fullscreen {
+            Self::Fullscreen
+        } else {
+            Self::Visible
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CardKind {
@@ -131,6 +150,15 @@ impl DesktopCardsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_does_not_override_user_visibility() {
+        use NoteVisibility::*;
+        assert_eq!(NoteVisibility::resolve(false, false), Visible);
+        assert_eq!(NoteVisibility::resolve(false, true), Fullscreen);
+        assert_eq!(NoteVisibility::resolve(true, true), Hidden);
+        assert_eq!(NoteVisibility::resolve(true, false), Hidden);
+    }
 
     #[test]
     fn desktop_cards_layout_persists_and_clamps_to_monitor() {

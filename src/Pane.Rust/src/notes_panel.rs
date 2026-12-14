@@ -1,5 +1,6 @@
 use crate::{
     app,
+    notes::service::{Command, Response},
     notes::{Attachment, Draft, Note, Version},
 };
 use gpui_kit::assets::IconName;
@@ -13,59 +14,12 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 // Match Pane's editing cadence and history policy in the notes design.
 pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
 pub(crate) const HISTORY_INTERVAL: Duration = Duration::from_secs(5 * 60);
-
-pub enum CardNote {
-    Saved(i64),
-    Draft(
-        std::sync::Arc<std::sync::atomic::AtomicI64>,
-        crate::screenshots::PinBounds,
-    ),
-}
-
-pub enum Command {
-    List(bool),
-    Save(Option<i64>, Draft, bool),
-    Metadata(i64, Draft),
-    Recycle(i64, bool),
-    History(i64),
-    Restore(i64, i64, Draft),
-    Import(Vec<PathBuf>),
-    Export(PathBuf, String),
-    Category(String, String, bool),
-    CardBody(
-        CardNote,
-        Option<String>,
-        String,
-        bool,
-        async_channel::Sender<crate::clipboard::Result<Option<i64>>>,
-    ),
-    CardLayout(i64, Option<crate::screenshots::PinBounds>),
-    CreateNote(Draft, async_channel::Sender<crate::clipboard::Result<Note>>),
-    UnpinCard(i64, async_channel::Sender<crate::clipboard::Result<()>>),
-    ReadReminder(i64),
-    SetReminder(i64, Option<i64>),
-    LoadAttachments(i64),
-    AddAttachment(i64, PathBuf),
-    RemoveAttachment(i64, i64),
-}
-
-pub enum Response {
-    Notes(Vec<Note>),
-    Saved(i64, Vec<Note>),
-    Versions(Vec<Version>),
-    Imported(Vec<Note>, Option<i64>, String),
-    Exported,
-    CardSaved(Option<i64>, Vec<Note>),
-    LayoutSaved,
-    Reminder(Option<i64>),
-    Attachments(i64, Vec<Attachment>),
-}
 
 enum EditorTarget {
     Existing(i64),
@@ -331,7 +285,7 @@ impl NotesPanel {
                 cx.notify();
                 return;
             }
-            Command::CardBody(_, title, body, _, receipt) => {
+            Command::CardBody(_, title, body, _, _, receipt) => {
                 let reply = result.map(|response| {
                     let Response::CardSaved(id, notes) = response else {
                         unreachable!()
@@ -382,16 +336,20 @@ impl NotesPanel {
                 let _ = receipt.try_send(result.map(|_| ()));
                 return;
             }
-            Command::LoadAttachments(_)
-            | Command::AddAttachment(..)
-            | Command::RemoveAttachment(..) => {
+            Command::LoadAttachments(note_id)
+            | Command::AddAttachment(note_id, _)
+            | Command::RemoveAttachment(note_id, _) => {
                 match result {
                     Ok(Response::Attachments(id, items)) => {
+                        app::note_cards::update_attachments(id, &items, cx);
                         if self.id == Some(id) {
                             self.attachments = items;
                         }
                     }
-                    Err(error) => self.error = Some(error.to_string()),
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        app::note_cards::attachment_error(*note_id, error.to_string(), cx);
+                    }
                     _ => unreachable!(),
                 }
                 cx.notify();
@@ -627,7 +585,10 @@ impl NotesPanel {
                 self.last_checkpoint = None;
                 if self.quitting {
                     self.quitting = false;
-                    app::finish_quit(cx);
+                    if let Err(error) = self.commands.try_send(Command::FinishQuit) {
+                        app::recover_after_failed_quit(cx);
+                        crate::platform::startup_error(error.to_string(), cx).detach();
+                    }
                 } else {
                     app::dismiss(window, cx, true);
                 }
@@ -664,6 +625,9 @@ impl NotesPanel {
                             }
                         }
                         Err(error) => {
+                            if this.quitting {
+                                app::recover_after_failed_quit(cx);
+                            }
                             this.error = Some(error);
                             this.closing = false;
                             this.quitting = false;
@@ -879,26 +843,11 @@ impl Render for NotesPanel {
                     panel.child(div().text_sm().child(error))
                 });
         }
-        crate::ui::form_with_tab_navigation()
-            .size_full()
-            .bg(cx.theme().background)
-            .flex()
-            .flex_col()
-            .child(
-                app::chrome::secondary_header(
-                    IconName::FileText,
-                    if deleted {
-                        crate::i18n::tr("回收站", "Recycle bin")
-                    } else {
-                        crate::i18n::tr("便签", "Notes")
-                    },
-                    cx,
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
+        let note_actions = |cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
                             .child(
                                 Button::new("note-reminder")
                                     .icon(IconName::Clock)
@@ -1128,6 +1077,9 @@ impl Render for NotesPanel {
                                         );
                                     })),
                             )
+        };
+        let toolbar = |actions: Div, cx: &mut Context<Self>| {
+            actions
                             .child(
                                 Button::new("new")
                                     .primary()
@@ -1199,6 +1151,11 @@ impl Render for NotesPanel {
                                         this.submit(Command::List(!this.deleted), cx)
                                     })),
                             )
+                            .child(app::chrome::window_caption_controls(
+                                "notes-win",
+                                window,
+                                false,
+                            ))
                             .child(
                                 Button::new("close")
                                     .icon(IconName::X)
@@ -1208,8 +1165,24 @@ impl Render for NotesPanel {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.request_close(window, cx)
                                     })),
-                            ),
-                    ),
+                            )
+        };
+        crate::ui::form_with_tab_navigation()
+            .size_full()
+            .bg(cx.theme().background)
+            .flex()
+            .flex_col()
+            .child(
+                app::chrome::secondary_header(
+                    IconName::FileText,
+                    if deleted {
+                        crate::i18n::tr("回收站", "Recycle bin")
+                    } else {
+                        crate::i18n::tr("便签", "Notes")
+                    },
+                    cx,
+                )
+                .child(toolbar(note_actions(cx), cx)),
             )
             .when(self.choosing_reminder, |pane| {
                 pane.child(

@@ -204,7 +204,7 @@ pub(crate) fn open(cx: &mut App) {
             ..Default::default()
         };
         match WindowHost::open(options, Mode::Activate, cx, |window, cx| {
-            window.set_window_title("spark233 Settings");
+            window.set_window_title(tr("设置", "Settings"));
             let view = cx.new(|cx| SettingsView::new(window, cx));
             let closing = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
@@ -253,7 +253,8 @@ pub(super) fn show_backup_status(message: String, cx: &mut App) {
 struct SettingsView {
     tab: Tab,
     host: HostSettings,
-    launcher: LauncherState,
+    launcher: Entity<crate::ui::Apps>,
+    _launcher_changes: Subscription,
     sync_creds: Option<sync::StoredCredentials>,
     sync_server: Entity<InputState>,
     sync_code: Entity<InputState>,
@@ -291,10 +292,9 @@ impl SettingsView {
             host.start_with_windows = enabled;
         }
         let dir = clipboard::data_directory().ok();
-        let launcher = dir
-            .as_deref()
-            .and_then(|d| LauncherState::read(d).ok())
-            .unwrap_or_default();
+        let launcher = super::launcher_catalog(cx).expect("launcher is initialized before settings").read(cx).model();
+        let width = launcher.read(cx).state.width;
+        let max_rows = launcher.read(cx).state.max_rows;
         let sync_creds = dir
             .as_deref()
             .and_then(|d| sync::StoredCredentials::read(d).ok())
@@ -342,13 +342,13 @@ impl SettingsView {
         let launcher_width = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("宽度（像素）", "Width (px)"));
-            input.set_value(launcher.width.to_string(), window, cx);
+            input.set_value(width.to_string(), window, cx);
             input
         });
         let launcher_max_rows = cx.new(|cx| {
             let mut input =
                 InputState::new(window, cx).placeholder(crate::i18n::tr("最大行数", "Max rows"));
-            input.set_value(launcher.max_rows.to_string(), window, cx);
+            input.set_value(max_rows.to_string(), window, cx);
             input
         });
         let mk_hk =
@@ -397,6 +397,7 @@ impl SettingsView {
         Self {
             tab: Tab::General,
             host,
+            _launcher_changes: cx.observe(&launcher, |_, _, cx| cx.notify()),
             launcher,
             sync_creds,
             sync_server,
@@ -438,9 +439,6 @@ impl SettingsView {
             self.update_info = super::pending_update(cx);
         }
         if let Ok(dir) = clipboard::data_directory() {
-            if let Ok(state) = LauncherState::read(&dir) {
-                self.launcher = state;
-            }
             if let Ok(creds) = sync::StoredCredentials::read(&dir) {
                 self.sync_creds = creds;
             }
@@ -593,18 +591,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn save_launcher(&mut self, cx: &mut Context<Self>) {
-        match clipboard::data_directory()
-            .map_err(Into::into)
-            .and_then(|d| self.launcher.save(&d))
-        {
-            Ok(()) => {
-                super::reload_launcher_state(cx);
-                self.status =
-                    Some(crate::i18n::tr("启动器设置已保存", "Launcher settings saved").to_owned());
-            }
-            Err(error) => self.status = Some(error.to_string()),
-        }
+    fn change_launcher(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LauncherState)) {
+        self.launcher.update(cx, |model, cx| model.update_settings(change, cx));
+        self.status = Some(tr("启动器设置已应用", "Launcher settings applied").to_owned());
         cx.notify();
     }
 
@@ -623,7 +612,7 @@ impl SettingsView {
                 "The keyword cannot contain whitespace",
             ))
         } else if self
-            .launcher
+            .launcher.read(cx).state
             .search_engines
             .iter()
             .any(|engine| engine.matches_keyword(&keyword))
@@ -645,20 +634,21 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        self.launcher.search_engines.push(SearchEngine {
+        self.change_launcher(cx, |state| state.search_engines.push(SearchEngine {
             name,
             keyword,
             url_template,
-        });
+        }));
         self.adding_engine = false;
         for input in [&self.engine_name, &self.engine_keyword, &self.engine_url] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        self.save_launcher(cx);
     }
 
     fn web_search_settings(&self, cx: &mut Context<Self>) -> Div {
-        let default = self.launcher.selected_web_engine();
+        let state = &self.launcher.read(cx).state;
+        let default = state.selected_web_engine();
+        let engines = &state.search_engines;
         div()
             .flex()
             .flex_col()
@@ -667,10 +657,9 @@ impl SettingsView {
             .child(
                 Checkbox::new("set-web-suggest")
                     .label(tr("显示在线搜索建议", "Show online web search suggestions"))
-                    .checked(self.launcher.web_suggestions)
+                    .checked(self.launcher.read(cx).state.web_suggestions)
                     .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                        view.launcher.web_suggestions = *checked;
-                        view.save_launcher(cx);
+                        view.change_launcher(cx, |state| state.web_suggestions = *checked);
                     })),
             )
             .child(
@@ -681,26 +670,23 @@ impl SettingsView {
                     .child(
                         Checkbox::new("remember-web-search")
                             .label(tr("记住网页搜索", "Remember web searches"))
-                            .checked(self.launcher.remember_web_searches)
+                            .checked(self.launcher.read(cx).state.remember_web_searches)
                             .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                                view.launcher.remember_web_searches = *checked;
-                                view.save_launcher(cx);
+                                view.change_launcher(cx, |state| state.remember_web_searches = *checked);
                             })),
                     )
                     .child(
                         Button::new("clear-web-search")
                             .label(tr("清空", "Clear"))
                             .accessibility_label(tr("清空网页搜索记录", "Clear web search history"))
-                            .disabled(self.launcher.web_search_history.is_empty())
+                            .disabled(self.launcher.read(cx).state.web_search_history.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.launcher.web_search_history.clear();
-                                view.save_launcher(cx);
+                                view.change_launcher(cx, |state| state.web_search_history.clear());
                             })),
                     ),
             )
             .children(
-                self.launcher
-                    .search_engines
+                engines
                     .iter()
                     .enumerate()
                     .map(|(index, engine)| {
@@ -732,9 +718,8 @@ impl SettingsView {
                                             engine.name
                                         ))
                                         .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.launcher.default_search_engine =
-                                                Some(keyword.clone());
-                                            view.save_launcher(cx);
+                                            view.change_launcher(cx, |state| state.default_search_engine =
+                                                Some(keyword.clone()));
                                         })),
                                 )
                             })
@@ -749,10 +734,9 @@ impl SettingsView {
                                     ))
                                     .disabled(is_default)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.launcher
+                                        view.change_launcher(cx, |state| state
                                             .search_engines
-                                            .retain(|engine| !engine.matches_keyword(&removal));
-                                        view.save_launcher(cx);
+                                            .retain(|engine| !engine.matches_keyword(&removal)));
                                     })),
                             )
                     }),
@@ -1258,13 +1242,26 @@ impl Render for SettingsView {
                                             ),
                                     )
                                     .child(
-                                        Button::new("settings-center-close")
-                                            .icon(IconName::X)
-                                            .ghost()
-                                            .small()
-                                            .tooltip(tr("关闭设置（Esc）", "Close settings (Esc)"))
-                                            .accessibility_label(tr("关闭设置", "Close settings"))
-                                            .on_click(cx.listener(|view, _, window, cx| view.hide(window, cx))),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(super::chrome::window_caption_controls(
+                                                "settings-win",
+                                                window,
+                                                true,
+                                            ))
+                                            .child(
+                                                Button::new("settings-center-close")
+                                                    .icon(IconName::X)
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip(tr("关闭设置（Esc）", "Close settings (Esc)"))
+                                                    .accessibility_label(tr("关闭设置", "Close settings"))
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.hide(window, cx)
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(
@@ -1560,15 +1557,14 @@ impl Render for SettingsView {
                                 body.child(
                                     div().flex().items_center().justify_between().child(crate::i18n::tr("图标样式", "Icon Style")).child(
                                         Button::new("set-icon-style")
-                                            .label(self.launcher.icon_style.label())
+                                            .label(self.launcher.read(cx).state.icon_style.label())
                                             .dropdown_menu(move |menu, _, _| {
                                                 IconStyle::ALL.into_iter().fold(menu, |menu, style| {
                                                     let w = w_icon.clone();
                                                     menu.item(PopupMenuItem::new(style.label()).on_click(
                                                         move |_, _, cx| {
                                                             let _ = w.update(cx, |v, cx| {
-                                                                v.launcher.icon_style = style;
-                                                                v.save_launcher(cx);
+                                                                v.change_launcher(cx, |state| state.icon_style = style);
                                                             });
                                                         },
                                                     ))
@@ -1579,10 +1575,9 @@ impl Render for SettingsView {
                                 .child(
                                     Checkbox::new("set-hide-blur")
                                         .label(crate::i18n::tr("启动器失焦时隐藏", "Hide launcher when focus is lost"))
-                                        .checked(self.launcher.hide_on_blur)
+                                        .checked(self.launcher.read(cx).state.hide_on_blur)
                                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                                            v.launcher.hide_on_blur = *checked;
-                                            v.save_launcher(cx);
+                                            v.change_launcher(cx, |state| state.hide_on_blur = *checked);
                                         })),
                                 )
                                 .child(
@@ -1591,12 +1586,11 @@ impl Render for SettingsView {
                                             .children(KeepInput::ALL.into_iter().enumerate().map(|(index, mode)| {
                                                 Button::new(("launcher-input-mode", index))
                                                     .label(mode.label())
-                                                    .selected(self.launcher.keep_input == mode)
+                                                    .selected(self.launcher.read(cx).state.keep_input == mode)
                                             }))
                                             .on_click(cx.listener(|view, choices: &Vec<usize>, _, cx| {
                                                 if let Some(&index) = choices.first() {
-                                                    view.launcher.keep_input = KeepInput::ALL[index];
-                                                    view.save_launcher(cx);
+                                                    view.change_launcher(cx, |state| state.keep_input = KeepInput::ALL[index]);
                                                 }
                                             })),
                                     ),
@@ -1608,12 +1602,11 @@ impl Render for SettingsView {
                                                 let label = if seconds == 0 { tr("关闭", "Off").to_owned() } else { format!("{seconds} s") };
                                                 Button::new(("launcher-auto-attach-seconds", index))
                                                     .label(label)
-                                                    .selected(self.launcher.auto_attach_seconds == seconds)
+                                                    .selected(self.launcher.read(cx).state.auto_attach_seconds == seconds)
                                             }))
                                             .on_click(cx.listener(|view, choices: &Vec<usize>, _, cx| {
                                                 if let Some(&index) = choices.first() {
-                                                    view.launcher.auto_attach_seconds = AUTO_ATTACH_SECONDS[index];
-                                                    view.save_launcher(cx);
+                                                    view.change_launcher(cx, |state| state.auto_attach_seconds = AUTO_ATTACH_SECONDS[index]);
                                                 }
                                             })),
                                     ),
@@ -1633,9 +1626,10 @@ impl Render for SettingsView {
                                                 let r = v.launcher_max_rows.read(cx).value().trim().parse::<usize>();
                                                 match (w, r) {
                                                     (Ok(width), Ok(rows)) if (420..=1200).contains(&width) && (3..=16).contains(&rows) => {
-                                                        v.launcher.width = width as f32;
-                                                        v.launcher.max_rows = rows;
-                                                        v.save_launcher(cx);
+                                                        v.change_launcher(cx, |state| {
+                                                            state.width = width as f32;
+                                                            state.max_rows = rows;
+                                                        });
                                                     }
                                                     _ => {
                                                         v.status = Some(crate::i18n::tr("宽度必须为 420–1200，行数必须为 3–16", "Width must be 420-1200 and rows 3-16").to_owned());
@@ -1646,24 +1640,24 @@ impl Render for SettingsView {
                                         )),
                                 )
                                 .child(crate::i18n::tr_format!("固定应用：{} · 隐藏条目：{} · 别名：{} · 应用快捷键：{}", "Pinned apps: {} · Hidden items: {} · Aliases: {} · App hotkeys: {}",
-                                    self.launcher.pinned.len(),
-                                    self.launcher.hidden.len(),
-                                    self.launcher.aliases.len(),
-                                    self.launcher.app_hotkeys.len()
+                                    self.launcher.read(cx).state.pinned.len(),
+                                    self.launcher.read(cx).state.hidden.len(),
+                                    self.launcher.read(cx).state.aliases.len(),
+                                    self.launcher.read(cx).state.app_hotkeys.len()
                                 ))
-                                .when(!self.launcher.hidden.is_empty(), |col| {
+                                .when(!self.launcher.read(cx).state.hidden.is_empty(), |col| {
                                     col.child(
                                         Button::new("unhide-all")
                                             .label(crate::i18n::tr("恢复所有隐藏条目", "Restore all hidden items"))
                                             .on_click(cx.listener(|v, _, _, cx| {
-                                                v.launcher.hidden.clear();
-                                                v.save_launcher(cx);
+                                                v.change_launcher(cx, |state| state.hidden.clear());
                                             })),
                                     )
                                 })
                                 .child(self.web_search_settings(cx))
                                 .child(crate::i18n::tr("快捷链接", "Quick Links:"))
-                                .children(self.launcher.quick_links.iter().enumerate().map(|(i, ql)| {
+                                .children(self.launcher.read(cx).state.quick_links.iter().enumerate().map(|(i, ql)| {
+                                    let id = ql.id.clone();
                                     div()
                                         .flex()
                                         .justify_between()
@@ -1675,10 +1669,7 @@ impl Render for SettingsView {
                                                 .tooltip(crate::i18n::tr("移除快捷链接", "Remove quick link"))
                                                 .accessibility_label(crate::i18n::tr_format!("移除快捷链接 {}", "Remove quick link {}", ql.name))
                                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                                    if i < v.launcher.quick_links.len() {
-                                                        v.launcher.quick_links.remove(i);
-                                                        v.save_launcher(cx);
-                                                    }
+                                                    v.change_launcher(cx, |state| state.quick_links.retain(|link| link.id != id));
                                                 })),
                                         )
                                 }))
@@ -1695,7 +1686,7 @@ impl Render for SettingsView {
                                                 let keyword = v.ql_keyword.read(cx).value().trim().to_owned();
                                                 let target = v.ql_target.read(cx).value().trim().to_owned();
                                                 if !name.is_empty() && !target.is_empty() {
-                                                    v.launcher.quick_links.push(QuickLink {
+                                                    v.change_launcher(cx, |state| state.quick_links.push(QuickLink {
                                                         id: uuid::Uuid::new_v4().to_string(),
                                                         name,
                                                         keyword,
@@ -1706,8 +1697,7 @@ impl Render for SettingsView {
                                                         },
                                                         target,
                                                         args: String::new(),
-                                                    });
-                                                    v.save_launcher(cx);
+                                                    }));
                                                 }
                                             }),
                                         )),

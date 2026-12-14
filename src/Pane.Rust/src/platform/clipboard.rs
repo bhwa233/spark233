@@ -41,6 +41,50 @@ pub fn current_text() -> io::Result<Option<String>> {
     }
 }
 
+pub fn current_image() -> io::Result<Option<Vec<u8>>> {
+    let png = format("PNG")?;
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _clipboard = OpenClipboardGuard;
+        if let Some(id) = [png, BITMAP_V5, BITMAP]
+            .into_iter()
+            .find(|&id| IsClipboardFormatAvailable(id) != 0)
+        {
+            let raw = read_buffer(id, |bytes| bytes.to_vec())?;
+            drop(_clipboard);
+            return encode_clipboard_image(id == png, raw).map(Some);
+        }
+        if IsClipboardFormatAvailable(FILE_DROP) != 0
+            && let Some(path) = read_first_image_file()?
+        {
+            drop(_clipboard);
+            let image = image::open(&path).map_err(io::Error::other)?;
+            let mut encoded = Cursor::new(Vec::new());
+            image
+                .write_to(&mut encoded, ImageFormat::Png)
+                .map_err(io::Error::other)?;
+            return Ok(Some(encoded.into_inner()));
+        }
+        Ok(None)
+    }
+}
+
+fn encode_clipboard_image(is_png: bool, raw: Vec<u8>) -> io::Result<Vec<u8>> {
+    let image = if is_png {
+        image::load_from_memory_with_format(&raw, ImageFormat::Png)
+    } else {
+        BmpDecoder::new_without_file_header(Cursor::new(raw)).and_then(DynamicImage::from_decoder)
+    }
+    .map_err(io::Error::other)?;
+    let mut encoded = Cursor::new(Vec::new());
+    image
+        .write_to(&mut encoded, ImageFormat::Png)
+        .map_err(io::Error::other)?;
+    Ok(encoded.into_inner())
+}
+
 pub enum Event {
     Changed(u32),
     TaskbarCreated,
@@ -174,18 +218,10 @@ pub fn read(sequence: u32, exclusions: &[String]) -> io::Result<Option<(Content,
         {
             let raw = read_buffer(id, |bytes| bytes.to_vec())?;
             drop(_clipboard);
-            let image = if id == png {
-                image::load_from_memory_with_format(&raw, ImageFormat::Png)
-            } else {
-                BmpDecoder::new_without_file_header(Cursor::new(raw))
-                    .and_then(DynamicImage::from_decoder)
-            }
-            .map_err(io::Error::other)?;
-            let mut encoded = Cursor::new(Vec::new());
-            image
-                .write_to(&mut encoded, ImageFormat::Png)
-                .map_err(io::Error::other)?;
-            return Ok(Some((Content::Image(encoded.into_inner()), program)));
+            return Ok(Some((
+                Content::Image(encode_clipboard_image(id == png, raw)?),
+                program,
+            )));
         }
         let Some(text) = read_unicode_text()? else {
             return Ok(None);
@@ -241,6 +277,30 @@ fn source_program(owner: HWND) -> Option<String> {
         Path::new(&path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    }
+}
+
+fn read_first_image_file() -> io::Result<Option<std::path::PathBuf>> {
+    unsafe {
+        let drop = GetClipboardData(FILE_DROP);
+        if drop.is_null() {
+            return Ok(None);
+        }
+        let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+        for index in 0..count {
+            let length = DragQueryFileW(drop, index, ptr::null_mut(), 0);
+            let mut path = vec![0u16; length as usize + 1];
+            let copied = DragQueryFileW(drop, index, path.as_mut_ptr(), length + 1);
+            if copied == length {
+                let candidate = std::path::PathBuf::from(String::from_utf16_lossy(
+                    &path[..length as usize],
+                ));
+                if crate::notes::is_image_attachment(&candidate) && candidate.is_file() {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

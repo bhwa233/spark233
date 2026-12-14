@@ -421,15 +421,7 @@ fn restore_card(id: i64, bounds: PinBounds, edit: bool, focus_card: bool, cx: &m
     };
     let shared = panel.read(cx).editor_for(id);
     let commands = panel.read(cx).card_commands();
-    let load = cx.background_spawn(async move {
-        let directory = clipboard::data_directory()?;
-        let db = notes::open(&directory.join("notes.sqlite3"))?;
-        let note = notes::list(&db, false)?
-            .into_iter()
-            .find(|note| note.id == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Note was not found"))?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(note)
-    });
+    let load = cx.background_spawn(async move { notes::service::active_note(id) });
     cx.spawn(async move |cx| {
         let result = load.await;
         cx.update(|cx| match result {
@@ -568,7 +560,7 @@ fn position_bar(cx: &mut App) {
                 right: x + width,
                 bottom: y + height,
             };
-            if bar.state.hidden || super::desktop_cards_view::covered(bounds, cx) {
+            if !super::desktop_cards_view::capsule_visible(bounds, bar.state.hidden, cx) {
                 if platform::visible(window) {
                     entity.update(cx, |bar, cx| bar.suppress_hover(cx));
                     WindowHost::hide(window, cx, false);
@@ -601,6 +593,7 @@ struct CapsuleBarView {
     scale: f32,
     state: CapsuleBarState,
     items: Vec<(i64, String, String)>,
+    title_load: Option<Task<()>>,
     monitor: Option<DisplayId>,
     monitor_failed: bool,
     press: Option<Press>,
@@ -638,6 +631,7 @@ impl CapsuleBarView {
             scale: 1.,
             state,
             items: Vec::new(),
+            title_load: None,
             monitor,
             monitor_failed: false,
             press: None,
@@ -749,43 +743,22 @@ impl CapsuleBarView {
 
     fn reload_titles(&mut self, cx: &mut Context<Self>) {
         let ids = self.state.note_ids.clone();
-        let requested = ids.clone();
-        let job = cx.background_spawn(async move {
-            let dir = clipboard::data_directory().ok()?;
-            let db = notes::open(&dir.join("notes.sqlite3")).ok()?;
-            let list = notes::list(&db, false).ok()?;
-            let mut out = Vec::new();
-            for id in ids {
-                if let Some(note) = list.iter().find(|n| n.id == id) {
-                    let preview: String = note.draft.body.clone();
-                    let title = if note.draft.title.trim().is_empty() {
-                        preview
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or(crate::i18n::tr("未命名便签", "Untitled note"))
-                            .to_owned()
-                    } else {
-                        note.draft.title.clone()
-                    };
-                    out.push((note.id, title, preview));
-                }
-            }
-            Some(out)
-        });
-        cx.spawn(async move |view, cx| {
-            if let Some(items) = job.await {
-                let _ = view.update(cx, |bar, cx| {
-                    if requested != bar.state.note_ids {
-                        return;
-                    }
-                    bar.items = items;
+        let job = cx.background_spawn(async move { notes::service::capsule_titles(&ids) });
+        self.title_load = Some(cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |bar, cx| match result {
+                Ok(mut items) => {
+                    bar.items = bar.state.note_ids.iter()
+                        .filter_map(|id| items.remove(id).map(|(title, body)| (*id, title, body)))
+                        .collect();
                     cx.defer(position_bar);
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+                Err(error) => platform::startup_error(error.to_string(), cx).detach(),
+            });
+        }));
     }
+
     fn layout(&self, work: windows_sys::Win32::Foundation::RECT, scale: f32) -> Layout {
         let w = ((work.right - work.left) as f32 / scale).round() as i32;
         let h = ((work.bottom - work.top) as f32 / scale).round() as i32;
@@ -1445,7 +1418,7 @@ fn display_hint(text: &'static str, anchor: (i32, i32), cx: &mut App) {
         width,
         height,
     };
-    if super::desktop_cards_view::covered(bounds, cx) {
+    if !super::desktop_cards_view::capsule_visible(bounds, false, cx) {
         hide_hint(cx);
         return;
     }
@@ -1720,7 +1693,8 @@ fn update_overlay(view: WeakEntity<CapsuleBarView>, cx: &mut App) {
             return;
         }
     };
-    if super::desktop_cards_view::covered(bounds, cx) {
+    if !super::desktop_cards_view::capsule_visible(bounds, bar.state.hidden, cx) {
+        entity.update(cx, |bar, cx| bar.suppress_hover(cx));
         if let Some(host) = cx.try_global::<OverlayHost>() {
             let _ = host.0.update(cx, |_, window, _| platform::hide(window));
         }
@@ -2237,7 +2211,7 @@ impl Render for CapsuleBarView {
                                                 if let Err(e) = panel
                                                     .read(cx)
                                                     .card_commands()
-                                                    .try_send(crate::notes_panel::Command::Recycle(
+                                                    .try_send(crate::notes::service::Command::Recycle(
                                                         id, true,
                                                     ))
                                                 {

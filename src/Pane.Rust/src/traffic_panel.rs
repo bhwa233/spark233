@@ -1756,18 +1756,24 @@ impl Render for TrafficPanel {
                                     .on_click(|_, _, cx| cx.defer(app::toggle_traffic_card)),
                             )
                             .when(!self.embedded, |tools| {
-                                tools.child(
-                                    Button::new("traffic-close")
-                                        .icon(IconName::X)
-                                        .ghost()
-                                        .small()
-                                        .tooltip(crate::i18n::tr("关闭", "Close"))
-                                        .accessibility_label(crate::i18n::tr(
-                                            "关闭流量监控",
-                                            "Close traffic",
-                                        ))
-                                        .on_click(|_, window, cx| close_window(window, cx)),
-                                )
+                                tools
+                                    .child(app::chrome::window_caption_controls(
+                                        "traffic-win",
+                                        window,
+                                        true,
+                                    ))
+                                    .child(
+                                        Button::new("traffic-close")
+                                            .icon(IconName::X)
+                                            .ghost()
+                                            .small()
+                                            .tooltip(crate::i18n::tr("关闭", "Close"))
+                                            .accessibility_label(crate::i18n::tr(
+                                                "关闭流量监控",
+                                                "Close traffic",
+                                            ))
+                                            .on_click(|_, window, cx| close_window(window, cx)),
+                                    )
                             }),
                     ),
             )

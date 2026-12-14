@@ -84,6 +84,7 @@ fn ensure_host(cx: &mut App) -> Result<(AnyWindowHandle, WeakEntity<View>), Stri
             size(px(420.), px(430.)),
             cx,
         ))),
+        window_min_size: Some(size(px(380.), px(340.))),
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };

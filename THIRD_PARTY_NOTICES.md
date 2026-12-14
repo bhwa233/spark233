@@ -27,21 +27,14 @@ entries do not imply that all listed build tools are in this installer.
 
 ### Native capture
 
-The spark233 packages include a separate `NativeCapture/` payload. Component revisions are recorded in
-[`src/Pane.Capture/sources.lock.json`](src/Pane.Capture/sources.lock.json).
+The spark233 packages include a separate `NativeCapture/ScreenCapture.exe` helper built from
+[`src/Pane.Capture.Rust`](src/Pane.Capture.Rust/Cargo.toml).
 
 | Component | Origin and license | Notice in `NativeCapture/` |
 | --- | --- | --- |
-| ScreenCapture and Ling | Pinned upstream trees, MIT | `LICENSE.ScreenCapture.txt`, `LICENSE.Ling.txt` |
-| Session and editable-pin adapters | Galaxy Tools `fd8f11e`, MIT | `LICENSE.galaxy-tools.txt` |
-| Yoga | Vendored by Ling; [upstream MIT](https://github.com/facebook/yoga/blob/042f5013152eb81c1552dec945b88f7b95ca350f/LICENSE) | `LICENSE.Yoga.txt` |
-| cgif | Vendored by ScreenCapture; [upstream MIT](https://github.com/dloebl/cgif/blob/b68f18ac125085923cae83b458e019e89feebe25/LICENSE) | `LICENSE.cgif.txt` |
-| quirc | Vendored by ScreenCapture; [upstream ISC](https://github.com/dlbeer/quirc/blob/542848dd6b9b0eaa9587bbf25b9bc67bd8a71fca/LICENSE) | `LICENSE.quirc.txt` |
-| Lucide toolbar font | `lucide-static` 1.60.0, ISC / MIT; subset embedded in the executable instead of the upstream toolbar font | `LICENSE.Lucide.txt` |
-
-Native capture uses the x64 MSVC runtime statically. Microsoft toolchain notices
-are in `ThirdParty/` as listed above. The optional native build does not link
-gifski and does not ship the Ling demo font.
+| `snow-capture`, `snow-ui-selector`, `snow-stitch-images` | [mg-chao/snow-shot](https://github.com/mg-chao/snow-shot) (`b80f2208`), GPL-3.0-or-later | `LICENSE.snow-shot.txt` |
+| `snow-draw-gpui`, `snow-draw-engine`, `mg-chao/gpui` | [mg-chao/snow-draw-gpui](https://github.com/mg-chao/snow-draw-gpui) (`e838169b`), [mg-chao/snow-draw-engine](https://github.com/mg-chao/snow-draw-engine) (`42bc08f7`), [mg-chao/gpui](https://github.com/mg-chao/gpui) (`2c0bf70b`), Apache-2.0 | `LICENSE.snow-draw.txt`, `NOTICE.snow-draw-gpui.txt` |
+| `rqrr` | Pure Rust QR decoder (`0.10`), MIT / Apache-2.0 | Locked in `src/Pane.Capture.Rust/Cargo.lock` |
 
 ### Legacy Pane installed app payload
 

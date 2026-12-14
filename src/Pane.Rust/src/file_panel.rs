@@ -451,7 +451,7 @@ impl FilePanel {
 }
 
 impl Render for FilePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let results = self.list.read(cx).delegate();
         let active = results
             .selected
@@ -581,6 +581,11 @@ impl Render for FilePanel {
                                     });
                                 }),
                         )
+                        .child(app::chrome::window_caption_controls(
+                            "files-win",
+                            window,
+                            false,
+                        ))
                         .child(
                             Button::new("close-files")
                                 .icon(IconName::X)

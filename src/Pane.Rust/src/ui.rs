@@ -2,10 +2,12 @@ use crate::{
     ai, app, clipboard,
     launcher::{
         self, LauncherState,
-        commands::{self, CommandTarget, SystemCommand},
-        state::{IconStyle, KeepInput, QuickLinkHit, QuickLinkKind, WebSearchHit},
+        commands::{self, CommandTarget},
+        query::{self, FileAttachmentAction, ImageAction, Query, Row, TextAction, TextAttachment,
+            TextTarget, TextTargetAction, TextTargetKind},
+        state::{IconStyle, KeepInput, QuickLinkHit, QuickLinkKind},
     },
-    notes, platform,
+    platform,
     settings::HotkeySpec,
 };
 use gpui_kit::base::Disableable;
@@ -49,132 +51,27 @@ pub(crate) fn form_with_tab_navigation() -> Div {
         .on_action(|_: &FormFocusPrevious, window, cx| window.focus_prev(cx))
 }
 
-#[derive(Clone)]
-enum Row {
-    Calculator(String),
-    Terminal(String),
-    QuickLink(QuickLinkHit),
-    WebSearch(WebSearchHit),
-    WebSuggestion {
-        engine: String,
-        query: String,
-        url: String,
-    },
-    System(&'static SystemCommand),
-    Note {
-        id: i64,
-        title: String,
-        preview: String,
-    },
-    App(usize),
-    File(crate::files::Hit),
-    MoreFiles(i32),
-    Image(ImageAction),
-    AttachedFile(FileAttachmentAction),
-    TextTarget(TextTargetAction),
-    TextAttachment(TextAction),
-    AttachmentAi(ai::Preset),
-}
-
-#[derive(Clone, Copy)]
-enum ImageAction {
-    Save,
-    Copy,
-}
-
-impl ImageAction {
-    fn title(self) -> &'static str {
-        use crate::i18n::tr;
-        match self {
-            Self::Save => tr("另存为…", "Save as…"),
-            Self::Copy => tr("复制图片", "Copy image"),
-        }
-    }
-}
-
 struct ImageAttachment {
     path: PathBuf,
     label: String,
     copied_at: Option<i64>,
 }
 
-#[derive(Clone, Copy)]
-enum FileAttachmentAction {
-    Open,
-    Reveal,
-    CopyPaths,
+#[derive(Default)]
+struct SearchTasks {
+    files: Option<Task<()>>,
+    notes: Option<Task<()>>,
+    suggestions: Option<Task<()>>,
 }
 
-impl FileAttachmentAction {
-    fn title(self) -> &'static str {
-        use crate::i18n::tr;
-        match self {
-            Self::Open => tr("打开", "Open"),
-            Self::Reveal => tr("打开所在文件夹", "Open containing folder"),
-            Self::CopyPaths => tr("复制路径", "Copy path"),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TextTargetAction {
-    Open,
-    Reveal,
-}
-
-impl TextTargetAction {
-    fn title(self, target: &TextTarget) -> String {
-        use crate::i18n::tr;
-        match self {
-            Self::Open => target.path.to_string_lossy().into_owned(),
-            Self::Reveal => tr("在资源管理器中显示", "Show in File Explorer").to_owned(),
-        }
-    }
-}
-
-struct TextTarget {
-    path: PathBuf,
-    kind: TextTargetKind,
-}
-
-enum TextTargetKind {
-    Web,
-    Folder,
-    File,
-}
-
-#[derive(Clone, Copy)]
-enum TextAction {
-    AskAi,
-    Web,
-    Files,
-    SaveNote,
-    DesktopNote,
-}
-
-impl TextAction {
-    fn title(self) -> &'static str {
-        use crate::i18n::tr;
-        match self {
-            Self::AskAi => tr("问 AI", "Ask AI"),
-            Self::Web => tr("网页搜索", "Web search"),
-            Self::Files => tr("搜索文件", "Search files"),
-            Self::SaveNote => tr("保存为便签", "Save as note"),
-            Self::DesktopNote => tr("新建桌面便签", "New desktop note"),
-        }
-    }
-}
-
-struct TextAttachment {
-    text: String,
-    ai_enabled: bool,
-    notes_enabled: bool,
-}
-
-struct Apps {
+pub(crate) struct Apps {
     shortcuts: Vec<launcher::Shortcut>,
     icons: HashMap<String, PathBuf>,
-    state: LauncherState,
+    pub(crate) state: LauncherState,
+    pending_save: Option<Task<()>>,
+    save_revision: u64,
+    save_failed: bool,
+    quit_after_save: bool,
     rows: Vec<Row>,
     image_attachment: Option<ImageAttachment>,
     attached_files: Vec<PathBuf>,
@@ -183,10 +80,9 @@ struct Apps {
     query: String,
     note_hits: Vec<(i64, String, String)>,
     file_preview: Option<crate::files::Page>,
-    file_search_cancel: Option<crate::files::Cancel>,
-    file_search_task: Task<()>,
+    search: SearchTasks,
+    icon_load: Option<Task<()>>,
     web_suggestions: Vec<String>,
-    search: Task<()>,
     prompt: Option<(QuickLinkHit, bool)>,
     power_command_running: bool,
     selected: Option<usize>,
@@ -196,125 +92,23 @@ struct Apps {
 }
 
 impl Apps {
+    fn query_context(&self) -> Query<'_> {
+        Query {
+            query: &self.query,
+            state: &self.state,
+            shortcuts: &self.shortcuts,
+            has_image: self.image_attachment.is_some(),
+            has_files: !self.attached_files.is_empty(),
+            text_target: self.text_target.as_ref(),
+            attached_text: self.attached_text.as_ref(),
+            note_hits: &self.note_hits,
+            file_preview: self.file_preview.as_ref(),
+            web_suggestions: &self.web_suggestions,
+        }
+    }
+
     fn rebuild_rows(&mut self) {
-        let mut rows = Vec::new();
-        let trimmed = self.query.trim();
-        if self.image_attachment.is_some() {
-            let query = trimmed.to_lowercase();
-            self.rows = [ImageAction::Save, ImageAction::Copy]
-                .into_iter()
-                .filter(|action| action.title().to_lowercase().contains(&query))
-                .map(Row::Image)
-                .collect();
-            return;
-        }
-        if !self.attached_files.is_empty() {
-            let query = trimmed.to_lowercase();
-            rows.extend(
-                [
-                    FileAttachmentAction::Open,
-                    FileAttachmentAction::Reveal,
-                    FileAttachmentAction::CopyPaths,
-                ]
-                .into_iter()
-                .filter(|action| action.title().to_lowercase().contains(&query))
-                .map(Row::AttachedFile),
-            );
-            self.rows = rows;
-            return;
-        }
-        if let Some(target) = &self.text_target {
-            let query = trimmed.to_lowercase();
-            rows.extend(
-                [TextTargetAction::Open, TextTargetAction::Reveal]
-                    .into_iter()
-                    .filter(|action| {
-                        matches!(action, TextTargetAction::Open)
-                            || matches!(target.kind, TextTargetKind::File)
-                    })
-                    .filter(|action| action.title(target).to_lowercase().contains(&query))
-                    .map(Row::TextTarget),
-            );
-        }
-        if let Some(attachment) = &self.attached_text {
-            let query = trimmed.to_lowercase();
-            if attachment.ai_enabled {
-                rows.extend(
-                    ai::Preset::ALL
-                        .into_iter()
-                        .filter(|preset| preset.name().to_lowercase().contains(&query))
-                        .map(Row::AttachmentAi),
-                );
-                if !trimmed.is_empty() {
-                    rows.push(Row::TextAttachment(TextAction::AskAi));
-                }
-            }
-            rows.extend(
-                [
-                    (TextAction::Web, true),
-                    (TextAction::Files, true),
-                    (TextAction::SaveNote, attachment.notes_enabled),
-                    (TextAction::DesktopNote, attachment.notes_enabled),
-                ]
-                .into_iter()
-                .filter(|(action, enabled)| {
-                    *enabled && action.title().to_lowercase().contains(&query)
-                })
-                .map(|(action, _)| Row::TextAttachment(action)),
-            );
-            self.rows = rows;
-            return;
-        }
-        if let Some(value) = launcher::calculate(trimmed) {
-            rows.push(Row::Calculator(value));
-        }
-        if let Some(cmd) = trimmed.strip_prefix('>').map(str::trim) {
-            if !cmd.is_empty() {
-                rows.push(Row::Terminal(cmd.to_owned()));
-            }
-            for hist in &self.state.terminal_history {
-                if cmd.is_empty() || hist.to_lowercase().contains(&cmd.to_lowercase()) {
-                    rows.push(Row::Terminal(hist.clone()));
-                }
-            }
-        }
-        for hit in self.state.match_quick_links(trimmed) {
-            rows.push(Row::QuickLink(hit));
-        }
-        if let Some(web) = self.state.match_web_search(trimmed) {
-            rows.push(Row::WebSearch(web));
-        }
-        for cmd in commands::match_system_commands(trimmed) {
-            rows.push(Row::System(cmd));
-        }
-        for index in launcher::search_with_state(&self.shortcuts, trimmed, &self.state) {
-            rows.push(Row::App(index));
-        }
-        for (id, title, preview) in &self.note_hits {
-            rows.push(Row::Note {
-                id: *id,
-                title: title.clone(),
-                preview: preview.clone(),
-            });
-        }
-        if let Some(page) = &self.file_preview {
-            // The original launcher shows three file rows before its View all entry.
-            const INLINE_FILES: usize = 3;
-            rows.extend(page.hits.iter().take(INLINE_FILES).cloned().map(Row::File));
-            if page.total > INLINE_FILES as i32 {
-                rows.push(Row::MoreFiles(page.total));
-            }
-        }
-        for suggestion in &self.web_suggestions {
-            if let Some(hit) = self.state.default_web_search(suggestion) {
-                rows.push(Row::WebSuggestion {
-                    engine: hit.engine,
-                    query: hit.query,
-                    url: hit.url,
-                });
-            }
-        }
-        self.rows = rows;
+        self.rows = self.query_context().rows();
     }
 
     fn selected_app(&self) -> Option<&launcher::Shortcut> {
@@ -325,14 +119,67 @@ impl Apps {
         }
     }
 
-    fn persist_state(&self, cx: &mut Context<Self>) {
+    fn persist_state(&mut self, cx: &mut Context<Self>) {
+        self.save_revision += 1;
+        let revision = self.save_revision;
+        let previous = self.pending_save.take();
         let state = self.state.clone();
-        cx.background_spawn(async move {
-            if let Ok(data) = clipboard::data_directory() {
-                let _ = state.save(&data);
+        self.pending_save = Some(cx.spawn(async move |model, cx| {
+            if let Some(previous) = previous {
+                previous.await;
             }
-        })
-        .detach();
+            let result = cx.background_spawn(async move {
+                state.save(&clipboard::data_directory()?)
+            }).await;
+            let _ = model.update(cx, |list, cx| {
+                if revision != list.save_revision {
+                    return;
+                }
+                list.pending_save = None;
+                let quitting = std::mem::take(&mut list.quit_after_save);
+                match result {
+                    Ok(()) => {
+                        list.save_failed = false;
+                        if quitting {
+                            cx.defer(app::finish_quit);
+                        }
+                    }
+                    Err(error) => {
+                        list.save_failed = true;
+                        if quitting {
+                            app::recover_after_failed_quit(cx);
+                        }
+                        platform::startup_error(error.to_string(), cx).detach();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn flush_for_quit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_save.is_none() && !self.save_failed {
+            cx.defer(app::finish_quit);
+        } else {
+            self.quit_after_save = true;
+            if self.pending_save.is_none() {
+                self.persist_state(cx);
+            }
+        }
+    }
+
+    pub(crate) fn update_settings(
+        &mut self,
+        change: impl FnOnce(&mut LauncherState),
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.state);
+        if !self.state.web_suggestions {
+            self.search.suggestions = None;
+            self.web_suggestions.clear();
+        }
+        self.rebuild_rows();
+        self.persist_state(cx);
     }
 
     fn open_selected_app(
@@ -366,101 +213,84 @@ impl Apps {
         }
     }
 
-    fn perform_search(
-        &mut self,
-        query: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
+    fn refresh_results(&mut self, cx: &mut Context<Self>) {
+        let rows = self.query_context().rows();
+        self.selected = query::selection_after_results(&self.rows, self.selected, &rows);
+        self.rows = rows;
+        cx.notify();
+    }
+
+    fn perform_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search = SearchTasks::default();
         self.query = query.to_owned();
         self.note_hits.clear();
         self.file_preview = None;
-        self.file_search_cancel = None;
         self.web_suggestions.clear();
         if !self.shortcuts.is_empty() {
             self.error = None;
         }
-        self.rebuild_rows();
-        self.selected = (!self.rows.is_empty()).then_some(0);
-        cx.notify();
+        self.selected = None;
+        self.refresh_results(cx);
 
-        let trimmed = query.trim().to_owned();
-        if trimmed.is_empty() || self.image_attachment.is_some() {
-            return Task::ready(());
-        }
-        if !trimmed.starts_with('>')
-            && self.state.match_web_search(&trimmed).is_none()
-            && let Ok((search, cancel)) = crate::files::Search::new()
+        let trimmed = query.trim();
+        if trimmed.is_empty() || self.image_attachment.is_some()
+            || !self.attached_files.is_empty() || self.attached_text.is_some()
         {
-            self.file_search_cancel = Some(cancel);
-            let query = trimmed.clone();
-            let job = cx.background_spawn(async move {
-                let page = search.page(&query, crate::files::Category::All, false, 0);
-                (query, page)
-            });
-            self.file_search_task = cx.spawn(async move |model, cx| {
-                let (query, page) = job.await;
-                let _ = model.update(cx, |model, cx| {
-                    if model.query.trim() == query
-                        && let Ok(page) = page
-                    {
-                        model.file_preview = Some(page);
-                        model.rebuild_rows();
-                        if model.selected.is_none() && !model.rows.is_empty() {
-                            model.selected = Some(0);
-                        }
-                        cx.notify();
-                    }
-                });
-            });
+            return;
         }
-        let want_suggestions = self.state.web_suggestions && !trimmed.starts_with('>');
-        let job = cx.background_spawn(async move {
-            let note_hits = clipboard::data_directory()
-                .ok()
-                .and_then(|dir| notes::open(&dir.join("notes.sqlite3")).ok())
-                .and_then(|db| notes::list(&db, false).ok())
-                .map(|list| {
-                    let needle = trimmed.to_lowercase();
-                    list.into_iter()
-                        .filter(|n| {
-                            n.draft.title.to_lowercase().contains(&needle)
-                                || n.draft.body.to_lowercase().contains(&needle)
-                        })
-                        .take(5)
-                        .map(|n| {
-                            let preview = n.draft.body.lines().next().unwrap_or("").to_owned();
-                            (n.id, n.draft.title, preview)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let suggestions = if want_suggestions {
-                commands::fetch_web_suggestions(&trimmed)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (trimmed, note_hits, suggestions)
-        });
-        cx.spawn_in(window, async move |list, cx| {
-            let (query, note_hits, suggestions) = job.await;
-            let _ = cx.update(|_, cx| {
-                let _ = list.update(cx, |delegate, cx| {
-                    if delegate.query.trim() != query {
-                        return;
-                    }
-                    delegate.note_hits = note_hits;
-                    delegate.web_suggestions = suggestions;
-                    delegate.rebuild_rows();
-                    if delegate.selected.is_none() && !delegate.rows.is_empty() {
-                        delegate.selected = Some(0);
-                    }
-                    cx.notify();
-                });
+        if self.query_context().search_files() {
+            match crate::files::Search::new() {
+                Ok((search, cancel)) => {
+                    let query = trimmed.to_owned();
+                    let job = cx.background_spawn(async move {
+                        search.page(&query, crate::files::Category::All, false, 0)
+                    });
+                    self.search.files = Some(cx.spawn(async move |model, cx| {
+                        let _cancel = cancel;
+                        match job.await {
+                            Ok(page) => {
+                                let _ = model.update(cx, |model, cx| {
+                                    model.file_preview = Some(page);
+                                    model.refresh_results(cx);
+                                });
+                            }
+                            Err(error) => eprintln!("File search failed: {error}"),
+                        }
+                    }));
+                }
+                Err(error) => eprintln!("File search unavailable: {error}"),
+            }
+        }
+        let needle = trimmed.to_owned();
+        let notes = cx.background_spawn(async move { query::search_notes(&needle) });
+        self.search.notes = Some(cx.spawn(async move |model, cx| {
+            match notes.await {
+                Ok(hits) => {
+                    let _ = model.update(cx, |model, cx| {
+                        model.note_hits = hits;
+                        model.refresh_results(cx);
+                    });
+                }
+                Err(error) => eprintln!("Note search failed: {error}"),
+            }
+        }));
+        if self.state.web_suggestions && !trimmed.starts_with('>') {
+            let query = trimmed.to_owned();
+            let suggestions = cx.background_spawn(async move {
+                commands::fetch_web_suggestions(&query).await
             });
-        })
+            self.search.suggestions = Some(cx.spawn(async move |model, cx| {
+                match suggestions.await {
+                    Ok(hits) => {
+                        let _ = model.update(cx, |model, cx| {
+                            model.web_suggestions = hits;
+                            model.refresh_results(cx);
+                        });
+                    }
+                    Err(error) => eprintln!("Web suggestions failed: {error}"),
+                }
+            }));
+        }
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -781,6 +611,7 @@ impl Apps {
 pub(crate) struct Launcher {
     apps: Entity<Apps>,
     text_target_probe: Option<Task<()>>,
+    directory_change: Option<Task<()>>,
     ai_card: Option<launcher_ai::Card>,
     portable_dirs: Vec<std::path::PathBuf>,
     editing_app: Option<(String, String)>,
@@ -800,15 +631,15 @@ pub(crate) struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_state = clipboard::data_directory()
-            .ok()
-            .and_then(|dir| LauncherState::read(&dir).ok())
-            .unwrap_or_default();
+    pub fn new(window: &mut Window, initial_state: LauncherState, cx: &mut Context<Self>) -> Self {
         let apps = cx.new(|_| Apps {
             shortcuts: Vec::new(),
             icons: HashMap::new(),
-            state: initial_state.clone(),
+            state: initial_state,
+            pending_save: None,
+            save_revision: 0,
+            save_failed: false,
+            quit_after_save: false,
             rows: Vec::new(),
             image_attachment: None,
             attached_files: Vec::new(),
@@ -817,10 +648,9 @@ impl Launcher {
             query: String::new(),
             note_hits: Vec::new(),
             file_preview: None,
-            file_search_cancel: None,
-            file_search_task: Task::ready(()),
+            search: SearchTasks::default(),
+            icon_load: None,
             web_suggestions: Vec::new(),
-            search: Task::ready(()),
             prompt: None,
             power_command_running: false,
             selected: None,
@@ -876,6 +706,7 @@ impl Launcher {
             _escape: escape,
             _activation: activation,
             text_target_probe: None,
+            directory_change: None,
             ai_card: None,
             portable_dirs: Vec::new(),
             editing_app: None,
@@ -887,6 +718,11 @@ impl Launcher {
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.query_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    pub(crate) fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        self.text_target_probe = None;
+        self.apps.update(cx, |model, _| model.search = SearchTasks::default());
     }
 
     pub(crate) fn prepare_open(
@@ -917,7 +753,7 @@ impl Launcher {
             self.query_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if had_attachment_rows || !keep && had_query {
+        if had_attachment_rows || had_query {
             self.refresh_attachment_query(window, cx);
         }
         self.focus(window, cx);
@@ -1100,16 +936,8 @@ impl Launcher {
         had_rows
     }
 
-    pub fn reload_state(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(dir) = clipboard::data_directory()
-            && let Ok(state) = LauncherState::read(&dir)
-        {
-            self.apps.update(cx, |list, cx| {
-                list.state = state;
-                list.rebuild_rows();
-                cx.notify();
-            });
-        }
+    pub(crate) fn model(&self) -> Entity<Apps> {
+        self.apps.clone()
     }
 
     pub fn shortcuts_map(&self, cx: &App) -> HashMap<String, PathBuf> {
@@ -1138,6 +966,8 @@ impl Launcher {
             match result {
                 Ok(catalog) => {
                     self.portable_dirs = catalog.portable_directories;
+                    delegate.icon_load = None;
+                    delegate.icons.clear();
                     delegate.shortcuts = catalog.apps;
                     delegate.catalog_errors = catalog.errors;
                     delegate.error = None;
@@ -1159,7 +989,6 @@ impl Launcher {
             .map(|s| (s.id(), s.path.clone()))
             .collect();
         if !targets.is_empty() {
-            let apps = self.apps.clone();
             let job = cx.background_spawn(async move {
                 let mut map = HashMap::new();
                 if let Ok(dir) = clipboard::data_directory() {
@@ -1171,16 +1000,17 @@ impl Launcher {
                 }
                 map
             });
-            cx.spawn(async move |_, cx| {
-                let icons = job.await;
-                apps.update(cx, |list, cx| {
-                    list.icons = icons;
-                    cx.notify();
-                });
-            })
-            .detach();
-            app::reload_app_hotkeys(cx);
+            self.apps.update(cx, |list, cx| {
+                list.icon_load = Some(cx.spawn(async move |model, cx| {
+                    let icons = job.await;
+                    let _ = model.update(cx, |list, cx| {
+                        list.icons = icons;
+                        cx.notify();
+                    });
+                }));
+            });
         }
+        cx.defer(app::reload_app_hotkeys);
     }
 
     fn effective_text(&self, cx: &App) -> Option<String> {
@@ -1240,7 +1070,7 @@ impl Launcher {
                 ),
             })
         });
-        cx.spawn_in(window, async move |view, cx| {
+        self.directory_change = Some(cx.spawn_in(window, async move |view, cx| {
             let selection = if let Some(picker) = picker {
                 picker
                     .await
@@ -1279,8 +1109,7 @@ impl Launcher {
                     Err(error) => view.set_index(Err(error), window, cx),
                 });
             });
-        })
-        .detach();
+        }));
     }
 }
 
@@ -1571,7 +1400,7 @@ impl Render for Launcher {
                                     list.rebuild_rows();
                                     cx.notify();
                                 });
-                                app::reload_app_hotkeys(cx);
+                                cx.defer(app::reload_app_hotkeys);
                                 view.editing_app = None;
                                 cx.notify();
                             }),

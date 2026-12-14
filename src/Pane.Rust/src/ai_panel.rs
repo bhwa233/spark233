@@ -467,12 +467,19 @@ impl Render for AiPanel {
                     cx,
                 )
                 .child(
-                    Button::new("ai-close")
-                        .icon(IconName::X)
-                        .ghost()
-                        .tooltip(crate::i18n::tr("关闭", "Close"))
-                        .accessibility_label(crate::i18n::tr("关闭", "Close"))
-                        .on_click(|_, window, cx| app::dismiss(window, cx, true)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(app::chrome::window_caption_controls("ai-win", window, false))
+                        .child(
+                            Button::new("ai-close")
+                                .icon(IconName::X)
+                                .ghost()
+                                .tooltip(crate::i18n::tr("关闭", "Close"))
+                                .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                                .on_click(|_, window, cx| app::dismiss(window, cx, true)),
+                        ),
                 ),
             )
             .child(div().flex_1().min_h_0().p_4().child(self.edit_settings(cx)))

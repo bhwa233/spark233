@@ -194,7 +194,7 @@ impl Launcher {
                 self.ai_card = None;
                 self.result_scroll.set_offset(point(px(0.), px(0.)));
                 self.apps.update(cx, |model, cx| {
-                    model.search = model.perform_search(&value, window, cx);
+                    model.perform_search(&value, cx);
                 });
             }
             InputEvent::PressEnter { secondary, .. } if self.quick_link_form.is_none() => {

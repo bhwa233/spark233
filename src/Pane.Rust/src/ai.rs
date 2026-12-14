@@ -323,7 +323,7 @@ pub fn translation_prompt(target: &str) -> String {
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Assistant,
 }
 

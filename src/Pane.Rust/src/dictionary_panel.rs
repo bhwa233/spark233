@@ -216,6 +216,11 @@ impl Render for DictionaryPanel {
                                     cx.notify();
                                 })),
                         )
+                        .child(app::chrome::window_caption_controls(
+                            "dictionary-win",
+                            window,
+                            false,
+                        ))
                         .child(
                             Button::new("dictionary-close")
                                 .icon(IconName::X)

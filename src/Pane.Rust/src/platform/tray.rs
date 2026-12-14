@@ -2,10 +2,9 @@ use gpui_kit::Window;
 use std::io;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
-    NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass,
-    Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, RemoveWindowSubclass,
+    SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -146,38 +145,4 @@ pub fn install(window: &Window) -> io::Result<async_channel::Receiver<Command>> 
 
 pub fn remove(window: &Window) {
     unsafe { SendMessageW(super::hwnd(window), UNINSTALL, 0, 0) };
-}
-
-pub fn notify(window: &Window, title: &str, text: &str) -> io::Result<()> {
-    if title.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The notification title contains a null character",
-        ));
-    }
-    let mut data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: super::hwnd(window),
-        uID: TRAY_ICON_ID,
-        uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
-        ..Default::default()
-    };
-    // Windows uses fixed-size, null-terminated UTF-16 fields for tray notifications.
-    let title: Vec<_> = title.encode_utf16().collect();
-    let text: Vec<_> = text.encode_utf16().collect();
-    if title.len() >= data.szInfoTitle.len() || text.len() >= data.szInfo.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The notification title or message exceeds the Windows tray capacity",
-        ));
-    }
-    data.szInfoTitle[..title.len()].copy_from_slice(&title);
-    data.szInfo[..text.len()].copy_from_slice(&text);
-    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
-        return Err(io::Error::other(
-            "Windows could not submit the tray notification",
-        ));
-    }
-    Ok(())
 }

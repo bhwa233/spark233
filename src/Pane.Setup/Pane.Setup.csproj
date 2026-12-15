@@ -14,27 +14,7 @@
     <AssemblyTitle>spark233 Setup</AssemblyTitle>
     <Description>spark233 Setup</Description>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(TrafficPayloadPath)' != ''">
-    <OutputType>Exe</OutputType>
-    <AssemblyName>Pane.TrafficSetup</AssemblyName>
-    <AssemblyTitle>Pane Traffic Setup</AssemblyTitle>
-    <Description>Pane Traffic Setup</Description>
-  </PropertyGroup>
   <ItemGroup Condition="'$(PayloadPath)' != ''">
     <EmbeddedResource Include="$(PayloadPath)" LogicalName="payload.zip" />
   </ItemGroup>
-  <ItemGroup Condition="'$(TrafficPayloadPath)' == ''">
-    <Compile Remove="Traffic*.cs" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(TrafficPayloadPath)' != ''">
-    <Compile Remove="Spark233Setup.cs;SetupFiles.cs" />
-    <Compile Include="../Pane.Traffic/Core/DirectoryGuard.cs" Link="DirectoryGuard.cs" />
-    <EmbeddedResource Include="$(TrafficPayloadPath)" LogicalName="Pane.TrafficService-x64-preview.zip" />
-    <EmbeddedResource Include="$(TrafficPayloadPath).manifest.json" LogicalName="Pane.TrafficService-x64-preview.zip.manifest.json" />
-    <AssemblyMetadata Include="TrafficReleaseSignerSha256" Value="$(TrafficReleaseSignerSha256)" Condition="'$(TrafficReleaseSignerSha256)' != ''" />
-  </ItemGroup>
-  <Target Name="ValidateTrafficReleaseSigner" BeforeTargets="GenerateAssemblyInfo" Condition="'$(TrafficReleaseSignerSha256)' != ''">
-    <Error Condition="'$(TrafficPayloadPath)' == '' Or !$([System.Text.RegularExpressions.Regex]::IsMatch('$(TrafficReleaseSignerSha256)', '^[a-fA-F0-9]{64}$'))"
-           Text="TrafficReleaseSignerSha256 requires an embedded traffic payload and a 64-digit SHA-256 certificate digest." />
-  </Target>
 </Project>

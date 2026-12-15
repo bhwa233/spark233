@@ -17,19 +17,17 @@ pub enum ModuleId {
     Ai,
     FolderJump,
     Words,
-    Traffic,
     Notes,
     Screenshots,
 }
 
 impl ModuleId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Launcher,
         Self::Clipboard,
         Self::Ai,
         Self::FolderJump,
         Self::Words,
-        Self::Traffic,
         Self::Notes,
         Self::Screenshots,
     ];
@@ -42,7 +40,6 @@ impl ModuleId {
             Self::Ai => tr("AI 与翻译", "AI & Translation"),
             Self::FolderJump => tr("文件对话框跳转", "Folder Jump"),
             Self::Words => tr("分词", "Words"),
-            Self::Traffic => tr("流量监控", "Network Traffic"),
             Self::Notes => tr("便签", "Notes"),
             Self::Screenshots => tr("截图与 OCR", "Screenshots & OCR"),
         }
@@ -332,12 +329,13 @@ pub struct HostSettings {
     pub update: UpdateSettings,
 }
 
-// Existing settings and cloud snapshots may still contain the removed module.
+// Existing settings and cloud snapshots may still contain removed modules.
 fn deserialize_modules<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<ModuleId, bool>, D::Error> {
     let mut modules = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
     modules.remove("gestures");
+    modules.remove("traffic");
     serde_json::from_value(serde_json::Value::Object(modules)).map_err(serde::de::Error::custom)
 }
 
@@ -515,6 +513,24 @@ mod tests {
     }
 
     #[test]
+    fn removed_module_does_not_block_other_settings_on_disk_or_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({"modules": {"traffic": true, "notes": false}});
+        fs::write(dir.path().join("host-settings.json"), legacy.to_string()).unwrap();
+        let settings = HostSettings::read(dir.path()).unwrap();
+        assert!(!settings.module_enabled(ModuleId::Notes));
+        assert!(
+            settings.sync_allowlist()["modules"]
+                .get("traffic")
+                .is_none()
+        );
+
+        let mut synced = HostSettings::default();
+        synced.apply_sync_allowlist(&legacy);
+        assert!(!synced.module_enabled(ModuleId::Notes));
+    }
+
+    #[test]
     fn host_settings_roundtrip_and_sync_allowlist_preserve_local_paths() {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = HostSettings {
@@ -523,13 +539,13 @@ mod tests {
             large_files_directory: Some(dir.path().join("assets")),
             ..Default::default()
         };
-        settings.set_module_enabled(ModuleId::Traffic, false);
+        settings.set_module_enabled(ModuleId::Words, false);
         settings.save(dir.path()).unwrap();
 
         let loaded = HostSettings::read(dir.path()).unwrap();
         assert_eq!(loaded.language, Language::ZhHans);
         assert_eq!(loaded.theme, ThemeMode::Dark);
-        assert!(!loaded.module_enabled(ModuleId::Traffic));
+        assert!(!loaded.module_enabled(ModuleId::Words));
         assert!(loaded.module_enabled(ModuleId::Launcher));
 
         let synced = loaded.sync_allowlist();

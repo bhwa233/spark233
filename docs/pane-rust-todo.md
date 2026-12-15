@@ -162,7 +162,7 @@
   GPUI 0.3.15 的 Windows 后端只在进程窗口站具有 `WSF_VISIBLE` 标记时开启窗口模式，应用内的窗口模式切换也会重复检查该标记。Windows 将剪贴板归属到窗口站，同会话 `WinSta0` 上的非活动桌面仍共享剪贴板。可在独立交互式 Windows 会话中使用该会话的 `WinSta0`，再创建非活动桌面运行 UI Automation，以隔离剪贴板并保留应用窗口。此条件也适用于插件的剪贴板验收。 [Windows 窗口站](https://learn.microsoft.com/en-us/windows/win32/winstation/window-stations)
 - [x] 本机验收包在非活动桌面通过 UI Automation 从隔离的截图历史发起 OCR。向测试窗口投递拖选消息后，复制选区按钮从禁用变为可用。通过 UI Automation 归档后，数据库中的两行文字和原 PNG 校验通过。复制写入仍需独立交互会话验证，因为本次桌面与主桌面共享剪贴板。
 
-## 8. 流量监控
+## 8. 流量监控（已移除，以下为历史记录）
 
 - [x] 验证网卡读取、趋势重置及本机 PaneTraffic 身份、租约、快照和释放（本轮复测 3/3 通过，`app-run` 采集质量 `partial`）。
 - [x] 补齐实时进程排行、应用累计、历史筛选、连接查询以及进程文件位置与属性动作（`traffic_panel.rs`、`platform/host.rs`），并经多窗口 UIA 实测验证开启流量详情与卡片双窗及模块停用后实时关闭回收。

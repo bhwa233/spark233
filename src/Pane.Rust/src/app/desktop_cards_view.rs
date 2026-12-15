@@ -202,14 +202,6 @@ fn save_layout(cx: &mut App) {
     super::note_capsules::notify_changed(cx);
 }
 
-pub(super) fn saved_bounds(kind: &CardKind, cx: &App) -> Option<PinBounds> {
-    cx.global::<CardsRuntime>()
-        .state
-        .cards
-        .get(&kind.key())
-        .map(|entry| entry.bounds)
-}
-
 fn update_fullscreen(windows: &mut HashMap<DisplayId, usize>) {
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -379,7 +371,7 @@ fn unpin(kind: &CardKind, cx: &mut App) -> Result<(), String> {
         CardKind::Screenshot { id } => {
             super::screenshot_cards::unpin(id, cx).map_err(|error| error.to_string())
         }
-        CardKind::Traffic | CardKind::Plugin { .. } => {
+        CardKind::Plugin { .. } => {
             let key = kind.key();
             let handle = cx.global::<CardsRuntime>().windows.get(&key).copied();
             if let Some(handle) = handle {
@@ -532,11 +524,6 @@ impl Render for OverviewView {
                             .on_click(|_, _, cx| toggle_cards(cx)),
                     )
                     .child(
-                        Button::new("cards-toggle-traffic")
-                            .label(crate::i18n::tr("切换流量卡片", "Toggle Traffic Card"))
-                            .on_click(|_, _, cx| super::toggle_traffic_card(cx)),
-                    )
-                    .child(
                         Button::new("cards-toggle-capsules")
                             .label(crate::i18n::tr("切换便签胶囊", "Toggle Note Capsules"))
                             .on_click(|_, _, cx| super::note_capsules::toggle_bar(cx)),
@@ -655,7 +642,6 @@ impl Render for OverviewView {
                                             ))
                                             .on_click(move |_, _, cx| match &kind {
                                                 CardKind::Note { id } => super::open_note(*id, cx),
-                                                CardKind::Traffic => super::show_traffic(cx),
                                                 CardKind::Screenshot { .. } => {
                                                     super::open_screenshot_history(cx)
                                                 }

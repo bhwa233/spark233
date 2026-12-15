@@ -2,7 +2,7 @@
 
 本文保留从 Pane 移植期间的记录。测试数据和日志位于原工作区的本地构建目录。
 
-2026-12-15 核对当前源码后，以下插件与鼠标手势计划保留为历史记录。外部插件安装、运行和 RPC 仅在测试构建中编译，正式构建尚无插件运行入口。鼠标手势已取消。本轮不恢复这些能力，当前范围与验收进度以 [开发清单](rust-workspace-clippy-todo.md) 和 [实施进度](implementation-progress-2026-12-15.md) 为准。
+2026-12-15 核对当前源码后，以下插件、鼠标手势和流量监控计划保留为历史记录。外部插件安装、运行和 RPC 仅在测试构建中编译，正式构建尚无插件运行入口。鼠标手势已取消，流量监控及配套服务已移除。本轮不恢复这些能力，当前范围与验收进度以 [开发清单](rust-workspace-clippy-todo.md) 和 [实施进度](implementation-progress-2026-12-15.md) 为准。
 
 ## 目标与范围
 
@@ -12,7 +12,7 @@
 
 - **主程序与进程内库全量迁至 Rust**：包括现版 `Pane.App` 的全部 11 项内置能力、桌面卡片体系、云同步客户端、宿主与设置界面，以及被 `Pane.App` 进程内引用的手势识别库 [Pane.Gestures](https://github.com/bhwa233/Pane/blob/583e371b1ddab05f0b9a8ca83c6222b14799ca04/src/Pane.Gestures/Pane.Gestures.csproj)（无法通过 DLL FFI 复用，直接移植为 Rust 模块）。
 - **插件系统纳入正式范围**：涵盖两层含义——（1）内部 11 项能力与伴随组件统一接入宿主插件/能力契约，保持按需启停、资源回收与零残留；（2）提供面向外部/第三方插件的扩展点、清单规范、进程外运行时与管理界面，支持在不重编主程序的前提下扩展启动器、超级面板、独立面板与桌面卡片。
-- **随首版供应全部配套组件**：[Pane.Native](../src/Pane.Native)（低级钩子、选区、文件选择、Everything IPC 等）、[截图工具](../src/Pane.Capture/README.md)（`ScreenCapture.exe`）、[流量服务](../src/Pane.Traffic/README.md)（`.NET Framework 4.8` ETW 采集服务）、离线 OCR 运行时（`ImageReader.exe` + `PP-OCRv6`）、离线词典（`ecdict.sqlite`）以及 [安装器](../src/Pane.Setup/Pane.Setup.csproj) 可通过 FFI、子进程或命名管道接入。需要单独安装或启用的组件也随同一版本提供，验收其安装入口和启用后的完整功能。
+- **随首版供应全部配套组件**：[Pane.Native](../src/Pane.Native)（低级钩子、选区、文件选择、Everything IPC 等）、[截图工具](../src/Pane.Capture/README.md)（`ScreenCapture.exe`）、离线 OCR 运行时（`ImageReader.exe` + `PP-OCRv6`）、离线词典（`ecdict.sqlite`）以及 [安装器](../src/Pane.Setup/Pane.Setup.csproj) 可通过 FFI、子进程或命名管道接入。需要单独安装或启用的组件也随同一版本提供，验收其安装入口和启用后的完整功能。
 - **同步与数据从新版本起步**。新客户端、同步 Worker 和 `own` 网页使用同一套新协议与加密格式，并使用独立的数据目录、同步空间和新内容密钥。旧 Pane 的数据、凭据、同步协议及更新链均不属于首版兼容范围。
 
 ## 技术选型与依赖治理
@@ -217,8 +217,7 @@ Rust 工程已建于 [src/Pane.Rust/](../src/Pane.Rust/README.md)，与现版 `s
 - [ ] 本机隔离注册表已验证 Win+V 设置变更、恢复重放和保留随后修改的值。实际系统热键接管、Explorer 重启、系统剪贴板体验和卸载恢复仍待验收。
 - [ ] 目录跳转已接入 Ctrl+G、Ctrl+Shift+G 和自动跳转设置。文件对话框能打开带类型筛选的文件搜索窗口。内联搜索、对话框中实际导航、打开和回填仍待验收。
 - [ ] 继续验证剪贴板多选合并的真实回贴、分词的系统选区与拖选、定时关机的提醒操作和托盘菜单。合并格式、分词与定时解析和时钟调整已通过 Windows 单测。
-- [ ] 完成流量排行、累计、历史和连接查询。网卡计数器及重置基线已通过 Windows 测试。详情页与桌面卡已接到同一采样任务。本机 `PaneTraffic` 已验证身份、`own` 状态、租约续期、快照读取和租约释放，采集质量为 `unavailable`，界面和实际进程速率仍待验收。
 - [ ] 随实际能力模块接入启停和重载流程，验证在途任务取消、迟到结果丢弃和子进程回收，完成插件协议与 SQLite 同步事务实现。
 - [ ] 完成窗口和系统集成验收：中文 IME 候选框与提交、Win11 磨砂背景、多窗口不抢焦点置顶与三窗口内存、托盘与剪贴板消息窗共存、混合 DPI、深浅色实时切换，以及首次启动异常耗时复查。
 - [ ] 实现全部内置能力和外部插件系统，逐项对齐完整功能清单，并用同一脚本完成整版性能复测。
-- [ ] 收集并核对 Rust crate、GPUI Kit、伴随原生组件（截图、OCR、词典、流量服务）及插件运行时的第三方许可和声明。Pane 现用 GPL-3.0 与第 7 节附加许可，GPUI Kit 为 Apache-2.0，发布时按实际载荷逐项审核。 [Pane 许可证说明](../LICENSE-EXCEPTION.md) · [第三方声明](../THIRD_PARTY_NOTICES.md) · [GPUI Kit 许可证](https://github.com/longbridge/gpui-kit/blob/v0.12.0/LICENSE-APACHE)
+- [ ] 收集并核对 Rust crate、GPUI Kit、伴随原生组件（截图、OCR、词典）及插件运行时的第三方许可和声明。Pane 现用 GPL-3.0 与第 7 节附加许可，GPUI Kit 为 Apache-2.0，发布时按实际载荷逐项审核。 [Pane 许可证说明](../LICENSE-EXCEPTION.md) · [第三方声明](../THIRD_PARTY_NOTICES.md) · [GPUI Kit 许可证](https://github.com/longbridge/gpui-kit/blob/v0.12.0/LICENSE-APACHE)

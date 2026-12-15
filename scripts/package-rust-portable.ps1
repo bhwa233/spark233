@@ -20,9 +20,6 @@ $requiredNativeFiles = @(
     "Pane.Native.dll",
     "NativeCapture/ScreenCapture.exe",
     "NativeOcr/ImageReader.exe",
-    "TrafficService/Pane.TrafficSetup.exe",
-    "TrafficService/Pane.TrafficService-x64-preview.zip",
-    "TrafficService/Pane.TrafficService-x64-preview.zip.manifest.json",
     "DictionaryData/Pane-ECDICT-v1.zip",
     "DictionaryData/Pane-ECDICT-v1.zip.sha256"
 )
@@ -30,20 +27,6 @@ foreach ($name in $requiredNativeFiles) {
     if (!(Test-Path -LiteralPath (Join-Path $native $name) -PathType Leaf)) {
         throw "The staged native payload is missing $name"
     }
-}
-
-$traffic = Join-Path $native 'TrafficService'
-$trafficArchive = Join-Path $traffic 'Pane.TrafficService-x64-preview.zip'
-$trafficManifest = Get-Content -LiteralPath "$trafficArchive.manifest.json" -Raw | ConvertFrom-Json
-$trafficHash = (Get-FileHash -LiteralPath $trafficArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($trafficManifest.archive -cne (Split-Path $trafficArchive -Leaf) -or $trafficManifest.sha256 -ine $trafficHash) {
-    throw 'The traffic archive does not match its manifest.'
-}
-$helper = Join-Path $traffic 'Pane.TrafficSetup.exe'
-$embedded = & $helper --verify-payload
-if ($LASTEXITCODE -ne 0) { throw "The traffic helper rejected its embedded payload (exit $LASTEXITCODE)." }
-if ($embedded -cne "payloadSha256=$trafficHash") {
-    throw 'The traffic helper embeds a different archive than the staged ZIP.'
 }
 
 if (-not $NoBuild) {
@@ -58,7 +41,7 @@ if (-not $NoBuild) {
 
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 Copy-Item -LiteralPath (Join-Path $target "release/spark233.exe") -Destination $out -Force
-foreach ($component in @("Pane.Native.dll", "NativeCapture", "NativeOcr", "TrafficService", "DictionaryData")) {
+foreach ($component in @("Pane.Native.dll", "NativeCapture", "NativeOcr", "DictionaryData")) {
     Copy-Item -LiteralPath (Join-Path $native $component) -Destination $out -Recurse -Force
 }
 foreach ($doc in @("LICENSE", "LICENSE-EXCEPTION.md", "THIRD_PARTY_NOTICES.md")) {

@@ -8,7 +8,6 @@ use crate::{
     screenshots,
     settings::ModuleId,
     storage,
-    traffic_panel::TrafficPanel,
     translation_panel::TranslationPanel,
 };
 use gpui_kit::assets::IconName;
@@ -125,7 +124,6 @@ pub(super) fn install(launcher: AnyWindowHandle, cx: &mut App) -> Result<(), Str
         {
             runtime.window = None;
             runtime.paste_source = None;
-            super::workspace_traffic(false, cx);
             refresh_trigger(cx);
         }
     })
@@ -290,7 +288,6 @@ pub(super) fn flush_notes(cx: &mut App) {
 enum Item {
     Clipboard,
     Translation,
-    Traffic,
     Note(notes::Note),
     Screenshot(screenshots::Image),
 }
@@ -300,7 +297,6 @@ impl Item {
         let mut catalog = BTreeMap::from([
             ("clipboard".to_owned(), Self::Clipboard),
             ("translation".to_owned(), Self::Translation),
-            ("traffic".to_owned(), Self::Traffic),
         ]);
         let data = crate::storage::data_directory()?;
         let settings = super::host_settings(cx);
@@ -322,7 +318,6 @@ impl Item {
         match self {
             Self::Clipboard => crate::i18n::tr("剪贴板历史", "Clipboard history").into(),
             Self::Translation => crate::i18n::tr("翻译", "Translate").into(),
-            Self::Traffic => crate::i18n::tr("网络流量", "Network traffic").into(),
             Self::Note(note) if note.draft.title.is_empty() => {
                 crate::i18n::tr_format!("便签 #{}", "Note #{}", note.id)
             }
@@ -339,7 +334,6 @@ impl Item {
         match self {
             Self::Clipboard => ModuleId::Clipboard,
             Self::Translation => ModuleId::Ai,
-            Self::Traffic => ModuleId::Traffic,
             Self::Note(_) => ModuleId::Notes,
             Self::Screenshot(_) => ModuleId::Screenshots,
         }
@@ -349,7 +343,6 @@ impl Item {
         match self {
             Self::Clipboard => size(px(540.), px(460.)),
             Self::Translation => size(px(760.), px(460.)),
-            Self::Traffic => size(px(608.), px(500.)),
             Self::Note(_) => size(px(315.), px(255.)),
             Self::Screenshot(image) => size(px(image.width as f32), px(image.height as f32 + 30.)),
         }
@@ -371,7 +364,11 @@ struct Layout(BTreeMap<String, Position>);
 impl Layout {
     fn read() -> crate::storage::Result<Self> {
         match fs::read(crate::storage::data_directory()?.join("card-workspace.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut layout: Self = serde_json::from_slice(&bytes)?;
+                layout.0.remove("traffic");
+                Ok(layout)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -448,11 +445,6 @@ impl Workspace {
                         view.into()
                     }
                     Item::Translation => cx.new(|cx| TranslationPanel::embedded(window, cx)).into(),
-                    Item::Traffic => {
-                        let monitor = cx.global::<super::Traffic>().0.clone();
-                        cx.new(|cx| TrafficPanel::embedded(monitor, window, cx))
-                            .into()
-                    }
                     Item::Note(note) => {
                         let editor = cx.new(|cx| WorkspaceNote::new(note, window, cx));
                         self.note_editors.insert(key.clone(), editor.clone());
@@ -471,7 +463,6 @@ impl Workspace {
                 self.tools.remove(key);
             }
         }
-        super::workspace_traffic(!self.hidden && self.tools.contains_key("traffic"), cx);
     }
 
     fn finish_change(&mut self, cx: &mut Context<Self>) {
@@ -699,7 +690,7 @@ impl Render for Workspace {
         let cfg = super::host_settings(cx);
         let background = cx.theme().background;
         let border = cx.theme().border;
-        let quick_tools: Vec<_> = ["clipboard", "translation", "traffic"]
+        let quick_tools: Vec<_> = ["clipboard", "translation"]
             .into_iter()
             .filter_map(|key| {
                 self.catalog
@@ -712,7 +703,7 @@ impl Render for Workspace {
             .catalog
             .iter()
             .filter(|(key, item)| {
-                !matches!(key.as_str(), "clipboard" | "translation" | "traffic")
+                !matches!(key.as_str(), "clipboard" | "translation")
                     && cfg.module_enabled(item.module())
             })
             .map(|(key, item)| (key.clone(), item.name()))
@@ -881,7 +872,6 @@ impl Render for Workspace {
                                                 cx.defer(move |cx| match outside {
                                                     Item::Clipboard => super::run_builtin_action(crate::launcher::commands::PaneBuiltinAction::OpenClipboard, cx),
                                                     Item::Translation => super::open_translation(None, cx),
-                                                    Item::Traffic => super::show_traffic(cx),
                                                     Item::Note(note) => super::open_note_manager(note.id, cx),
                                                     Item::Screenshot(_) => super::open_screenshot_history(cx),
                                                 });

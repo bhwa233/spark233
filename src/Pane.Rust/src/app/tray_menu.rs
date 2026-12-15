@@ -100,15 +100,6 @@ impl TrayMenu {
                 accent: false,
             });
         }
-        if cfg.module_enabled(ModuleId::Traffic) {
-            entries.push(Entry::Item {
-                icon: IconName::Globe,
-                label: tr("网络流量", "Network traffic").to_owned(),
-                shortcut: None,
-                command: Tray::Traffic,
-                accent: false,
-            });
-        }
         if cfg.module_enabled(ModuleId::Words) {
             entries.push(Entry::Item {
                 icon: IconName::Type,
@@ -188,7 +179,6 @@ impl Render for TrayMenu {
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
         let danger = cx.theme().danger;
-        let success = cx.theme().success;
         div()
             .id("tray-menu")
             .size_full()
@@ -252,7 +242,6 @@ impl Render for TrayMenu {
                     } => {
                         let selected = self.selected == index;
                         let is_quit = matches!(command, Tray::Quit);
-                        let is_traffic = matches!(command, Tray::Traffic);
                         let text_color = if is_quit {
                             danger
                         } else if *is_accent {
@@ -262,8 +251,6 @@ impl Render for TrayMenu {
                         };
                         let icon_color = if is_quit {
                             danger
-                        } else if is_traffic {
-                            success
                         } else if *is_accent {
                             accent
                         } else {

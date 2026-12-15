@@ -2,19 +2,18 @@ use gpui_kit::Window;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
     fs, io,
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ffi::OsStrExt,
+        io::{FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
-        LPARAM, RECT, WAIT_OBJECT_0,
+        ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, LPARAM,
+        RECT, WAIT_OBJECT_0,
     },
     Graphics::{
         Dwm::DwmGetColorizationColor,
@@ -31,15 +30,11 @@ use windows_sys::Win32::{
         },
         Threading::{
             CreateMutexW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     },
     UI::{
-        Shell::{
-            SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
-            SHParseDisplayName, ShellExecuteExW, ShellExecuteW,
-        },
+        Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
@@ -254,76 +249,14 @@ pub fn set_window_region(
     Ok(())
 }
 
-pub fn process_path_for_pid(pid: u32) -> Option<PathBuf> {
-    if pid == 0 {
-        return None;
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return None;
-    }
-    let mut buffer = vec![0u16; 512];
-    let mut len = buffer.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
-    unsafe { CloseHandle(handle) };
-    if ok == 0 || len == 0 {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
-}
-
-pub fn can_terminate_pid(pid: u32) -> bool {
-    pid > 4 && pid != std::process::id()
-}
-
-pub fn terminate_processes(instances: &[(u32, u64)]) -> io::Result<()> {
-    if instances.is_empty() {
-        return Err(io::Error::other("Missing process identity"));
-    }
-    // Hold each verified handle until the whole selection has been checked.
-    // Reopening by PID after confirmation could target a replacement process.
-    let mut handles = Vec::new();
-    for &(pid, expected) in instances {
-        if !can_terminate_pid(pid) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Cannot terminate system or current process",
-            ));
-        }
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid,
-            )
-        };
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        if created_at(raw)? != expected {
-            return Err(io::Error::other(crate::i18n::tr(
-                "进程已变化，请刷新列表后重试",
-                "Process changed. Refresh the list and try again.",
-            )));
-        }
-        handles.push(handle);
-    }
-    for handle in handles {
-        if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod process_tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
 
     #[test]
-    fn a_reused_pid_neither_delays_restore_nor_ends_the_replacement() {
+    fn a_reused_pid_does_not_delay_restore() {
         let mut child = Command::new("more.com")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -333,21 +266,10 @@ mod process_tests {
         let created = created_at(child.as_raw_handle()).unwrap();
         let stale = created - 1;
         wait_for_exit(pid, stale).unwrap();
-        assert!(terminate_processes(&[(pid, stale)]).is_err());
         assert!(child.try_wait().unwrap().is_none());
-        let mut other = Command::new("more.com")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let other_created = created_at(other.as_raw_handle()).unwrap();
-        assert!(terminate_processes(&[(pid, created), (other.id(), other_created - 1)]).is_err());
-        assert!(child.try_wait().unwrap().is_none());
-        assert!(other.try_wait().unwrap().is_none());
-        terminate_processes(&[(pid, created), (other.id(), other_created)]).unwrap();
+        drop(child.stdin.take());
         wait_for_exit(pid, created).unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(1));
-        assert_eq!(other.wait().unwrap().code(), Some(1));
+        child.wait().unwrap();
     }
 }
 pub fn open_target(target: &str, args: Option<&str>, run_as_admin: bool) -> io::Result<()> {
@@ -395,23 +317,6 @@ pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
         CoUninitialize();
         result.map_err(io::Error::other)
     }
-}
-
-pub fn show_file_properties(path: &Path) -> io::Result<()> {
-    let verb: Vec<u16> = "properties".encode_utf16().chain([0]).collect();
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_INVOKEIDLIST,
-        lpVerb: verb.as_ptr(),
-        lpFile: file.as_ptr(),
-        nShow: SW_SHOW,
-        ..Default::default()
-    };
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 pub fn autostart_enabled() -> io::Result<bool> {

@@ -12,7 +12,6 @@ pub enum PaneBuiltinAction {
     CardDesktop,
     CaptureScreenshot,
     ScreenshotHistory,
-    OpenTraffic,
     OpenDictionary,
 }
 
@@ -64,7 +63,6 @@ impl SystemCommand {
                 crate::i18n::tr("spark233 卡片工作台", "spark233 Card Desktop")
             }
             "spark233 Screenshots" => crate::i18n::tr("spark233 截图", "spark233 Screenshots"),
-            "spark233 Traffic" => crate::i18n::tr("spark233 流量监控", "spark233 Traffic"),
             "spark233 Dictionary" => crate::i18n::tr("spark233 词典", "spark233 Dictionary"),
             "spark233 Host" => crate::i18n::tr("spark233 设置中心", "spark233 Host"),
             _ => self.detail,
@@ -281,13 +279,6 @@ pub const SYSTEM_COMMANDS: &[SystemCommand] = &[
         keywords: &["screenshot history", "jtls", "截图历史"],
         detail: "spark233 Screenshots",
         target: CommandTarget::Pane(PaneBuiltinAction::ScreenshotHistory),
-    },
-    SystemCommand {
-        id: "pane:traffic",
-        name: "Network Traffic / 流量监控",
-        keywords: &["traffic", "network monitor", "ll", "流量"],
-        detail: "spark233 Traffic",
-        target: CommandTarget::Pane(PaneBuiltinAction::OpenTraffic),
     },
     SystemCommand {
         id: "pane:dictionary",

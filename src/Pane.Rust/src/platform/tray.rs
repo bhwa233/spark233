@@ -21,7 +21,6 @@ pub enum Command {
     Clipboard,
     Notes,
     Words,
-    Traffic,
     Screenshots,
     Translate,
     Settings,

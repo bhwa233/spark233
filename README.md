@@ -27,7 +27,7 @@ Copy-Item ./out/native-payload/Pane.Native.dll ./target/release/
 
 ## 安装包
 
-独立安装 EXE 使用 .NET 10 SDK 和 NativeAOT。将 x64 截图、OCR、流量服务及词典载荷准备到 `out/native-payload` 后，在同一开发者 PowerShell 执行以下命令。
+独立安装 EXE 使用 .NET 10 SDK 和 NativeAOT。将 x64 截图、OCR 及词典载荷准备到 `out/native-payload` 后，在同一开发者 PowerShell 执行以下命令。
 
 ```powershell
 ./scripts/package-rust-setup.ps1 -NativePayloadRoot ./out/native-payload

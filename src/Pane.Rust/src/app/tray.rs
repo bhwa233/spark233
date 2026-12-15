@@ -88,7 +88,6 @@ pub(super) fn dispatch_tray_command(command: platform::tray::Command, cx: &mut A
                 });
             }
         }
-        Tray::Traffic => show_traffic(cx),
         Tray::Screenshots => open_screenshot_history(cx),
         Tray::Translate => open_translation(None, cx),
         Tray::Settings => open_settings(cx),

@@ -25,7 +25,6 @@ Prepare a single staging directory with the x64 release components below. Instal
 | --- | --- |
 | `Pane.Native.dll` | Run [build-native.ps1](../../scripts/build-native.ps1) from the repository root |
 | `NativeCapture/`, `NativeOcr/` | Complete components from the locked [native capture and OCR build](../Pane.Capture/README.md) |
-| `TrafficService/` | Service ZIP, adjacent manifest, and `Pane.TrafficSetup.exe` from [the traffic build](../Pane.Traffic/README.md) with `-WithSetupPreflight` |
 | `DictionaryData/` | `Pane-ECDICT-v1.zip` and its checksum from [the dictionary packaging script](../../scripts/package-dictionary.ps1) |
 
 The locked ECDICT database can be reproduced on Windows with Python 3.12.7 and its bundled SQLite 3.45.3. Run the [pinned dictionary generator](https://github.com/bhwa233/galaxy-tools/tree/6156e9396873bb8b50440309ec572a362fc8a0d5/scripts/dictionary) with `--source-dir` and `--output <source-directory>/ecdict.sqlite`, then save its generated `provenance.json` with LF line endings. Pass that directory to `package-dictionary.ps1 -SourceDirectory` to verify all three files and create the ZIP.
@@ -35,7 +34,7 @@ The locked ECDICT database can be reproduced on Windows with Python 3.12.7 and i
 ./scripts/package-rust-setup.ps1 -NativePayloadRoot ./out/native-payload
 ```
 
-Use the dictionary panel's **Import dictionary** action to select the bundled ZIP. Open **Network Traffic** and choose **Install process service** when the service is missing. The bundled helper verifies its release signature before Windows requests administrator confirmation for the current account. For release builds, follow the [traffic helper signing procedure](../Pane.Traffic/README.md).
+Use the dictionary panel's **Import dictionary** action to select the bundled ZIP.
 
 ## Install and uninstall
 

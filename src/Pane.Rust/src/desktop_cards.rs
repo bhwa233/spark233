@@ -27,7 +27,6 @@ impl NoteVisibility {
 pub enum CardKind {
     Note { id: i64 },
     Screenshot { id: String },
-    Traffic,
     Plugin { plugin_id: String, view_id: String },
 }
 
@@ -36,7 +35,6 @@ impl CardKind {
         match self {
             Self::Note { id } => format!("note:{id}"),
             Self::Screenshot { id } => format!("screenshot:{id}"),
-            Self::Traffic => "traffic".to_owned(),
             Self::Plugin { plugin_id, view_id } => format!("plugin:{plugin_id}:{view_id}"),
         }
     }
@@ -45,7 +43,6 @@ impl CardKind {
         match self {
             Self::Note { .. } => "Note",
             Self::Screenshot { .. } => "Screenshot",
-            Self::Traffic => "Traffic",
             Self::Plugin { .. } => "Plugin",
         }
     }
@@ -87,7 +84,16 @@ impl Default for DesktopCardsState {
 impl DesktopCardsState {
     pub fn read(data: &Path) -> crate::storage::Result<Self> {
         match fs::read(data.join("desktop-cards.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let mut layout: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(cards) = layout
+                    .get_mut("cards")
+                    .and_then(|value| value.as_object_mut())
+                {
+                    cards.remove("traffic");
+                }
+                Ok(serde_json::from_value(layout)?)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -193,8 +199,10 @@ mod tests {
             folded: false,
         });
         state.upsert(CardEntry {
-            kind: CardKind::Traffic,
-            title: "Traffic".to_owned(),
+            kind: CardKind::Screenshot {
+                id: "sample".into(),
+            },
+            title: "Screenshot".to_owned(),
             bounds: PinBounds {
                 x: -1600,
                 y: -500,
@@ -212,8 +220,12 @@ mod tests {
         });
         state.save(dir.path()).unwrap();
 
+        let mut layout = serde_json::to_value(&state).unwrap();
+        layout["cards"]["traffic"] = layout["cards"]["note:1"].clone();
+        layout["cards"]["traffic"]["kind"] = serde_json::json!({"kind": "traffic"});
+        fs::write(dir.path().join("desktop-cards.json"), layout.to_string()).unwrap();
         let loaded = DesktopCardsState::read(dir.path()).unwrap();
-        assert_eq!(loaded.cards.len(), 2);
+        assert_eq!(loaded, state);
         for card in loaded.cards.values() {
             assert!(card.bounds.x >= 0 && card.bounds.x + card.bounds.width <= 1920);
             assert!(card.bounds.y >= 0 && card.bounds.y + card.bounds.height <= 1040);

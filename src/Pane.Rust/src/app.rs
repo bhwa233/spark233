@@ -14,7 +14,6 @@ mod panels;
 pub(crate) mod screenshot_cards;
 mod screenshot_host;
 pub(crate) mod settings_view;
-mod traffic_host;
 mod tray;
 mod tray_menu;
 
@@ -34,8 +33,6 @@ use screenshot_host::{
     with_screenshots,
 };
 pub(crate) use screenshot_host::{recognize_clipboard_image, show_screenshot_window};
-pub(crate) use traffic_host::{show_traffic, toggle_traffic_card};
-use traffic_host::{start_traffic, workspace_traffic};
 use tray::{dispatch_tray_command, start_tray, sync_tray_visibility};
 pub(crate) mod window_host;
 
@@ -50,7 +47,6 @@ use crate::{
     notes_panel::NotesPanel,
     platform,
     screenshot_panel::ScreenshotPanel,
-    traffic_panel::{Monitor as TrafficMonitor, TrafficPanel},
     translation_panel::TranslationPanel,
     ui, win_v,
     words_panel::{Source as WordsSource, WordsPanel},
@@ -180,17 +176,6 @@ pub(crate) fn apply_host_settings(
         });
     }
 
-    if !settings.module_enabled(ModuleId::Traffic)
-        && let Some(traffic) = cx.try_global::<Traffic>()
-    {
-        let windows = {
-            let m = traffic.0.read(cx);
-            [m.detail, m.card]
-        };
-        for h in windows.into_iter().flatten() {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
-        }
-    }
     if !settings.module_enabled(ModuleId::Ai) {
         if let Some(launcher) = launcher_catalog(cx) {
             launcher.update(cx, |launcher, cx| launcher.stop_attachment_ai(cx));
@@ -387,7 +372,6 @@ pub(crate) fn run_builtin_action(
             with_screenshots(cx, |view, window, cx| view.capture(None, window, cx))
         }
         A::ScreenshotHistory => open_screenshot_history(cx),
-        A::OpenTraffic => show_traffic(cx),
         A::OpenDictionary => open_dictionary(None, cx),
     }
 }
@@ -444,10 +428,6 @@ struct ScreenshotWindow(AnyWindowHandle, WeakEntity<ScreenshotPanel>);
 
 impl Global for ScreenshotWindow {}
 
-struct Traffic(Entity<TrafficMonitor>);
-
-impl Global for Traffic {}
-
 pub fn run(
     hidden: bool,
     window_probe: bool,
@@ -503,17 +483,6 @@ pub fn run(
                 note_reminders::install(notes.0, cx)?;
                 if let Err(error) = note_capsules::install(cx) {
                     platform::startup_error(error, cx).detach();
-                }
-                start_traffic(cx);
-                if !window_probe
-                    && initial_host.module_enabled(crate::settings::ModuleId::Traffic)
-                    && desktop_cards_view::saved_bounds(
-                        &crate::desktop_cards::CardKind::Traffic,
-                        cx,
-                    )
-                    .is_some()
-                {
-                    toggle_traffic_card(cx);
                 }
                 screenshot_cards::install(cx);
                 restore_screenshot_cards(launcher.0, cx);

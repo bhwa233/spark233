@@ -62,10 +62,7 @@ The Windows x64 Rust distribution uses the native `spark233.exe` and `Pane.Nativ
 | Serialization, HTTP/URL, async & utilities (`serde`, `serde_json`, `chrono`, `regex`, `url`, `uuid`, `semver`, `base64`, `libloading`, `async-channel`, `async-process`, `futures-lite`, `tempfile`, `raw-window-handle`) | Locked in `Cargo.lock` | MIT / Apache-2.0 / ISC |
 
 The Rust packages include the `NativeCapture/` notices listed above and the
-ImageReader runtime notices in `NativeOcr/legal/`. The
-`TrafficService/Pane.TrafficService-x64-preview.zip` archive retains the
-sidecar's dependency lockfiles and NuGet notices in `Dependencies/`, along
-with its Galaxy Tools license. [Traffic component sources](src/Pane.Traffic/README.md)
+ImageReader runtime notices in `NativeOcr/legal/`.
 
 `DictionaryData/Pane-ECDICT-v1.zip` includes the derived ECDICT SQLite
 database, its MIT license and its source provenance. [ECDICT source revision](https://github.com/skywind3000/ECDICT/tree/ab22ad36302cafc6349a050e2b60894855208055)

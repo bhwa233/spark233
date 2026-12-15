@@ -1574,7 +1574,6 @@ impl Render for SettingsView {
                                                 ModuleId::Ai => (IconName::Languages, tr("与 AI 对话，翻译选中的文本", "Chat with AI and translate text")),
                                                 ModuleId::FolderJump => (IconName::FolderOpen, tr("在打开和保存窗口中快速切换目录", "Jump to folders in file dialogs")),
                                                 ModuleId::Words => (IconName::Type, tr("拆分选中文本，按词选择和复制", "Select and copy individual words")),
-                                                ModuleId::Traffic => (IconName::Globe, tr("查看实时网速和流量用量", "View network speed and data usage")),
                                                 ModuleId::Notes => (IconName::FilePen, tr("在桌面记录便签并设置提醒", "Keep desktop notes and reminders")),
                                                 ModuleId::Screenshots => (IconName::Camera, tr("截取屏幕区域，识别图片文字", "Capture a region and extract text")),
                                             };

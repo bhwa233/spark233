@@ -82,7 +82,82 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             [],
         )?;
     }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_remote_versions (
+            context TEXT NOT NULL,
+            sync_id TEXT NOT NULL,
+            field TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            PRIMARY KEY(context,sync_id,field)
+        );
+        CREATE TABLE IF NOT EXISTS note_sync_pending (
+            context TEXT NOT NULL,
+            note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            revision TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            category TEXT NOT NULL,
+            deleted INTEGER NOT NULL,
+            PRIMARY KEY(context,note_id)
+        );
+        CREATE TABLE IF NOT EXISTS note_sync_scoped_map (
+            context TEXT NOT NULL,
+            note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            sync_id TEXT NOT NULL,
+            PRIMARY KEY(context,note_id),
+            UNIQUE(context,sync_id)
+        );
+        CREATE TABLE IF NOT EXISTS note_sync_conflicts (
+            context TEXT NOT NULL,
+            sync_id TEXT NOT NULL,
+            field TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            local_json TEXT NOT NULL,
+            remote_json TEXT,
+            PRIMARY KEY(context,sync_id,field,version)
+        );",
+    )?;
     Ok(db)
+}
+
+pub(crate) fn track_sync(db: &Connection, context: &str) -> rusqlite::Result<()> {
+    // TEMP triggers belong to this local writer's connection. Remote application
+    // uses a separate connection, so it cannot enqueue an echo or switch our context.
+    db.execute_batch("CREATE TEMP TABLE current_note_sync_context(context TEXT NOT NULL);")?;
+    db.execute(
+        "INSERT INTO current_note_sync_context VALUES (?1)",
+        [context],
+    )?;
+    // An edited note follows its original pairing even when another space is
+    // active. Before the first transfer only its pending row identifies the owner.
+    // If older data links the note to several spaces, only an associated active
+    // pairing can identify the destination. Guessing would disclose the edit.
+    db.execute_batch(
+        "CREATE TEMP TRIGGER queue_note_insert AFTER INSERT ON main.notes BEGIN
+            INSERT INTO note_sync_pending(context,note_id,revision,title,body,category,deleted)
+            VALUES ((SELECT context FROM current_note_sync_context),NEW.id,lower(hex(randomblob(16))),
+                    NEW.title,NEW.body,NEW.category,NEW.deleted)
+            ON CONFLICT(context,note_id) DO UPDATE SET revision=excluded.revision,
+                title=excluded.title,body=excluded.body,category=excluded.category,deleted=excluded.deleted;
+        END;
+        CREATE TEMP TRIGGER queue_note_update AFTER UPDATE OF title,body,category,deleted ON main.notes
+        WHEN OLD.title<>NEW.title OR OLD.body<>NEW.body OR OLD.category<>NEW.category OR OLD.deleted<>NEW.deleted
+        BEGIN
+            INSERT INTO note_sync_pending(context,note_id,revision,title,body,category,deleted)
+            SELECT CASE
+                WHEN count(*)=0 THEN (SELECT context FROM current_note_sync_context)
+                WHEN count(*)=1 THEN min(context)
+                WHEN max(context=(SELECT context FROM current_note_sync_context)) THEN (SELECT context FROM current_note_sync_context)
+                ELSE RAISE(ABORT,'Multiple note owners. Select an associated sync space before editing.')
+            END,NEW.id,lower(hex(randomblob(16))),NEW.title,NEW.body,NEW.category,NEW.deleted
+            FROM (
+                SELECT context FROM note_sync_scoped_map WHERE note_id=NEW.id
+                UNION SELECT context FROM note_sync_pending WHERE note_id=NEW.id
+            ) AS owners WHERE true
+            ON CONFLICT(context,note_id) DO UPDATE SET revision=excluded.revision,
+                title=excluded.title,body=excluded.body,category=excluded.category,deleted=excluded.deleted;
+        END;",
+    )
 }
 
 pub fn list(db: &Connection, deleted: bool) -> rusqlite::Result<Vec<Note>> {
@@ -173,7 +248,8 @@ pub fn save_body(
     new_title: Option<&str>,
     body: &str,
     checkpoint: bool,
-) -> rusqlite::Result<()> {
+    image: Option<(&Path, &[u8])>,
+) -> crate::storage::Result<()> {
     let tx = db.transaction()?;
     let (title, previous): (String, String) = tx.query_row(
         "SELECT title,body FROM notes WHERE id=?1 AND deleted=0",
@@ -189,7 +265,16 @@ pub fn save_body(
             params![body, id, new_title],
         )?;
     }
-    tx.commit()
+    let attachment = image
+        .map(|(directory, bytes)| add_attachment_bytes(directory, &tx, id, "png", bytes))
+        .transpose()?;
+    if let Err(error) = tx.commit() {
+        if let Some(attachment) = attachment {
+            std::fs::remove_file(attachment.path)?;
+        }
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn create_card(
@@ -199,7 +284,7 @@ pub(crate) fn create_card(
     bounds: PinBounds,
     directory: &Path,
     image: Option<&[u8]>,
-) -> crate::clipboard::Result<i64> {
+) -> crate::storage::Result<i64> {
     let tx = db.transaction()?;
     let id = tx.query_row(
         "INSERT INTO notes (title, body, updated) VALUES (?2, ?1, unixepoch()) RETURNING id",
@@ -207,10 +292,15 @@ pub(crate) fn create_card(
         |row| row.get(0),
     )?;
     set_card(&tx, id, Some(bounds))?;
-    if let Some(bytes) = image {
-        add_attachment_bytes(directory, &tx, id, "png", bytes)?;
+    let attachment = image
+        .map(|bytes| add_attachment_bytes(directory, &tx, id, "png", bytes))
+        .transpose()?;
+    if let Err(error) = tx.commit() {
+        if let Some(attachment) = attachment {
+            std::fs::remove_file(attachment.path)?;
+        }
+        return Err(error.into());
     }
-    tx.commit()?;
     Ok(id)
 }
 
@@ -247,7 +337,8 @@ pub fn cards(db: &Connection) -> rusqlite::Result<Vec<(Note, PinBounds)>> {
 
 pub fn set_card(db: &Connection, id: i64, bounds: Option<PinBounds>) -> rusqlite::Result<()> {
     if let Some(bounds) = bounds {
-        db.execute("INSERT INTO note_cards(note_id,x,y,width,height) VALUES(?1,?2,?3,?4,?5)
+        db.execute("INSERT INTO note_cards(note_id,x,y,width,height)
+            SELECT id,?2,?3,?4,?5 FROM notes WHERE id=?1 AND deleted=0
             ON CONFLICT(note_id) DO UPDATE SET x=excluded.x,y=excluded.y,width=excluded.width,height=excluded.height",
             params![id,bounds.x,bounds.y,bounds.width,bounds.height])?;
     } else {
@@ -282,7 +373,7 @@ mod card_tests {
             }),
         )
         .unwrap();
-        save_body(&mut connection, note, None, "Second", true).unwrap();
+        save_body(&mut connection, note, None, "Second", true, None).unwrap();
         let metadata = Draft {
             title: "Updated title".into(),
             category: "Work".into(),
@@ -301,6 +392,10 @@ mod card_tests {
         set_card(&connection, note, None).unwrap();
         assert!(cards(&connection).unwrap().is_empty());
         assert_eq!(list(&connection, false).unwrap()[0].draft.body, "Second");
+        set_deleted(&connection, note, true).unwrap();
+        set_card(&connection, note, Some(pinned[0].1)).unwrap();
+        set_deleted(&connection, note, false).unwrap();
+        assert!(cards(&connection).unwrap().is_empty());
     }
 }
 
@@ -309,7 +404,7 @@ pub fn restore(
     id: i64,
     version: i64,
     expected: &Draft,
-) -> crate::clipboard::Result<()> {
+) -> crate::storage::Result<()> {
     let tx = db.transaction()?;
     let current = tx.query_row(
         "SELECT title, body FROM notes WHERE id = ?1 AND deleted = 0",
@@ -391,20 +486,28 @@ pub fn set_reminder(db: &Connection, note: i64, due: Option<i64>) -> rusqlite::R
     Ok(())
 }
 
-pub fn next_reminder(db: &Connection) -> rusqlite::Result<Option<Reminder>> {
-    db.query_row(
+pub fn reminder_schedule(
+    db: &Connection,
+    now: i64,
+) -> rusqlite::Result<(Vec<Reminder>, Option<i64>)> {
+    let mut query = db.prepare(
         "SELECT n.id,n.title,r.due FROM note_reminders r JOIN notes n ON n.id=r.note_id
-        WHERE n.deleted=0 ORDER BY r.due,n.id LIMIT 1",
-        [],
-        |row| {
-            Ok(Reminder {
-                note: row.get(0)?,
-                title: row.get(1)?,
-                due: row.get(2)?,
-            })
-        },
-    )
-    .optional()
+        WHERE n.deleted=0 ORDER BY r.due,n.id",
+    )?;
+    let mut rows = query.query([])?;
+    let mut ready = Vec::new();
+    while let Some(row) = rows.next()? {
+        let due = row.get(2)?;
+        if due > now {
+            return Ok((ready, Some(due)));
+        }
+        ready.push(Reminder {
+            note: row.get(0)?,
+            title: row.get(1)?,
+            due,
+        });
+    }
+    Ok((ready, None))
 }
 
 pub fn acknowledge_reminder(db: &Connection, note: i64, due: i64) -> rusqlite::Result<()> {
@@ -437,15 +540,36 @@ mod reminder_tests {
         set_reminder(&db, id, Some(100)).unwrap();
         drop(db);
         let db = open(&path).unwrap();
-        assert_eq!(next_reminder(&db).unwrap().unwrap().due, 100);
+        assert_eq!(reminder_schedule(&db, 100).unwrap().0[0].due, 100);
         set_reminder(&db, id, Some(200)).unwrap();
         acknowledge_reminder(&db, id, 100).unwrap();
         assert_eq!(reminder(&db, id).unwrap(), Some(200));
         assert!(versions(&db, id).unwrap().is_empty());
         set_deleted(&db, id, true).unwrap();
         set_deleted(&db, id, false).unwrap();
-        assert!(next_reminder(&db).unwrap().is_none());
+        assert!(reminder_schedule(&db, 200).unwrap().0.is_empty());
         assert!(reminder(&db, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn later_reminders_arrive_while_the_first_is_unacknowledged() {
+        let mut db = open(Path::new(":memory:")).unwrap();
+        let first = save(&mut db, None, &Draft::default(), false).unwrap();
+        let second = save(&mut db, None, &Draft::default(), false).unwrap();
+        set_reminder(&db, first, Some(100)).unwrap();
+        set_reminder(&db, second, Some(200)).unwrap();
+        let (ready, next) = reminder_schedule(&db, 100).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].note, first);
+        assert_eq!(next, Some(200));
+        let (ready, next) = reminder_schedule(&db, 200).unwrap();
+        assert_eq!(
+            ready.iter().map(|r| r.note).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(next, None);
+        acknowledge_reminder(&db, second, 200).unwrap();
+        assert_eq!(reminder_schedule(&db, 201).unwrap().0[0].note, first);
     }
 }
 
@@ -457,7 +581,7 @@ pub fn replace_category(db: &Connection, from: &str, to: &str) -> rusqlite::Resu
     Ok(())
 }
 
-pub fn import_txt(db: &mut Connection, path: &Path) -> crate::clipboard::Result<i64> {
+pub fn import_txt(db: &mut Connection, path: &Path) -> crate::storage::Result<i64> {
     if !is_txt(path) {
         return Err(io::Error::other("Select a .txt file").into());
     }
@@ -483,7 +607,7 @@ pub fn import_txt(db: &mut Connection, path: &Path) -> crate::clipboard::Result<
     )?)
 }
 
-pub fn export_txt(path: &Path, body: &str) -> crate::clipboard::Result<()> {
+pub fn export_txt(path: &Path, body: &str) -> crate::storage::Result<()> {
     if !is_txt(path) {
         return Err(io::Error::other("Use a .txt file name").into());
     }
@@ -553,11 +677,11 @@ pub fn suggested_file_name(title: &str, body: &str) -> String {
     format!("{}{name}.txt", if reserved { "_" } else { "" })
 }
 
-pub fn ensure_sync_id(db: &Connection, note_id: i64) -> rusqlite::Result<String> {
+pub fn ensure_sync_id(db: &Connection, note_id: i64, context: &str) -> rusqlite::Result<String> {
     if let Some(existing) = db
         .query_row(
-            "SELECT sync_id FROM note_sync_map WHERE note_id = ?1",
-            [note_id],
+            "SELECT sync_id FROM note_sync_scoped_map WHERE note_id = ?1 AND context=?2",
+            params![note_id, context],
             |row| row.get::<_, String>(0),
         )
         .optional()?
@@ -566,14 +690,162 @@ pub fn ensure_sync_id(db: &Connection, note_id: i64) -> rusqlite::Result<String>
     }
     let sync_id = uuid::Uuid::new_v4().to_string();
     db.execute(
-        "INSERT OR IGNORE INTO note_sync_map (note_id, sync_id) VALUES (?1, ?2)",
-        params![note_id, sync_id],
+        "INSERT OR IGNORE INTO note_sync_scoped_map (note_id, sync_id,context) VALUES (?1, ?2,?3)",
+        params![note_id, sync_id, context],
     )?;
     db.query_row(
-        "SELECT sync_id FROM note_sync_map WHERE note_id = ?1",
-        [note_id],
+        "SELECT sync_id FROM note_sync_scoped_map WHERE note_id = ?1 AND context=?2",
+        params![note_id, context],
         |row| row.get(0),
     )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NoteConflict {
+    pub context: String,
+    pub sync_id: String,
+    pub version: i64,
+    pub local: Draft,
+    pub local_recycled: bool,
+    pub remote: Option<Draft>,
+    pub remote_recycled: bool,
+    note_id: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConflictChoice {
+    Local,
+    Remote,
+    Both,
+}
+
+pub(crate) fn conflicts(
+    db: &Connection,
+    context: &str,
+) -> crate::storage::Result<Vec<NoteConflict>> {
+    let mut query = db.prepare(
+        "SELECT n.id,n.title,n.body,n.category,n.deleted,c.sync_id,c.version,c.field,c.remote_json
+         FROM note_sync_conflicts c
+         JOIN note_sync_scoped_map m ON m.context=c.context AND m.sync_id=c.sync_id
+         JOIN notes n ON n.id=m.note_id WHERE c.context=?1 ORDER BY c.sync_id,c.version",
+    )?;
+    let mut rows = query.query([context])?;
+    let mut result = Vec::<NoteConflict>::new();
+    while let Some(row) = rows.next()? {
+        let sync_id: String = row.get(5)?;
+        if result.last().is_none_or(|item| item.sync_id != sync_id) {
+            let note = read_note(row)?;
+            result.push(NoteConflict {
+                context: context.to_owned(),
+                sync_id,
+                note_id: note.id,
+                version: row.get(6)?,
+                local: note.draft.clone(),
+                local_recycled: row.get(4)?,
+                remote: Some(note.draft),
+                remote_recycled: row.get(4)?,
+            });
+        }
+        let item = result.last_mut().expect("current conflict group");
+        item.version = row.get(6)?;
+        let field: String = row.get(7)?;
+        let raw: Option<String> = row.get(8)?;
+        let Some(raw) = raw else {
+            item.remote = None;
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        match field.as_str() {
+            "content" => {
+                item.remote = Some(Draft {
+                    title: value["title"].as_str().unwrap_or("Synced Note").into(),
+                    body: value["body"].as_str().unwrap_or("").into(),
+                    category: value["category"].as_str().unwrap_or("").into(),
+                });
+            }
+            "category" => {
+                if let Some(draft) = &mut item.remote {
+                    draft.category = value["category"]
+                        .as_str()
+                        .or_else(|| value.as_str())
+                        .ok_or_else(|| io::Error::other("Invalid note category"))?
+                        .into();
+                }
+            }
+            "recycled" => {
+                item.remote_recycled = value["recycled"]
+                    .as_bool()
+                    .or_else(|| value.as_bool())
+                    .ok_or_else(|| io::Error::other("Invalid recycle state"))?
+            }
+            _ => return Err(io::Error::other(format!("Unsupported note field: {field}")).into()),
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn resolve_conflict(
+    db: &mut Connection,
+    item: &NoteConflict,
+    choice: ConflictChoice,
+) -> crate::storage::Result<()> {
+    use ConflictChoice::*;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !conflicts(&tx, &item.context)?.contains(item) {
+        return Err(io::Error::other(crate::i18n::tr(
+            "便签已变化，请刷新冲突列表",
+            "Note changed. Refresh conflicts.",
+        ))
+        .into());
+    }
+    let id = item.note_id;
+    let context = &item.context;
+    if matches!(choice, Both) {
+        let draft = &item.local;
+        let copy: i64 = tx.query_row(
+            "INSERT INTO notes(title,body,category,updated) VALUES(?1,?2,?3,unixepoch()) RETURNING id",
+            params![draft.title,draft.body,draft.category], |row| row.get(0))?;
+        tx.execute(
+            "INSERT INTO note_sync_pending SELECT ?1,id,lower(hex(randomblob(16))),title,body,category,deleted
+             FROM notes WHERE id=?2", params![context,copy])?;
+    }
+    tx.execute(
+        "DELETE FROM note_sync_pending WHERE context=?1 AND note_id=?2",
+        params![context, id],
+    )?;
+    if item.remote.is_none() {
+        // A deleted remote identity cannot accept an ordinary update. A retained
+        // local note receives a fresh identity when its journal is transferred.
+        tx.execute(
+            "DELETE FROM note_sync_scoped_map WHERE context=?1 AND note_id=?2",
+            params![context, id],
+        )?;
+    }
+    match choice {
+        Local => {
+            tx.execute(
+                "INSERT INTO note_sync_pending SELECT ?1,id,lower(hex(randomblob(16))),title,body,category,deleted
+                 FROM notes WHERE id=?2", params![context,id])?;
+        }
+        Remote | Both => {
+            if let Some(draft) = &item.remote {
+                record_version(&tx, id, &item.local.title, &item.local.body)?;
+                tx.execute("UPDATE notes SET title=?2,body=?3,category=?4,deleted=?5,updated=unixepoch() WHERE id=?1",
+                params![id,draft.title,draft.body,draft.category,item.remote_recycled])?;
+            } else {
+                tx.execute(
+                    "UPDATE notes SET deleted=1,updated=unixepoch() WHERE id=?1",
+                    [id],
+                )?;
+            }
+        }
+    }
+    tx.execute(
+        "DELETE FROM note_sync_conflicts WHERE context=?1 AND sync_id=?2",
+        params![context, item.sync_id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn apply_sync_record(
@@ -581,79 +853,126 @@ pub fn apply_sync_record(
     sync_id: &str,
     field: &str,
     payload_json: Option<&str>,
-) -> crate::clipboard::Result<()> {
-    let tx = db.transaction()?;
-    let existing_id: Option<i64> = tx
+    context: &str,
+    version: i64,
+    upload_pending: bool,
+) -> crate::storage::Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let applied: Option<i64> = tx
         .query_row(
-            "SELECT note_id FROM note_sync_map WHERE sync_id = ?1",
-            [sync_id],
+            "SELECT version FROM note_remote_versions WHERE context=?1 AND sync_id=?2 AND field=?3",
+            params![context, sync_id, field],
             |row| row.get(0),
         )
         .optional()?;
-    match field {
-        "content" => match payload_json {
-            None => {
-                if let Some(id) = existing_id {
-                    tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
-                }
-            }
-            Some(raw) => {
-                let val: serde_json::Value = serde_json::from_str(raw)?;
-                let title = val["title"].as_str().unwrap_or("Synced Note");
-                let body = val["body"].as_str().unwrap_or("");
-                let category = val["category"].as_str().unwrap_or("");
-                if let Some(id) = existing_id {
-                    tx.execute(
-                        "UPDATE notes SET title = ?2, body = ?3, updated = unixepoch(), deleted = 0 WHERE id = ?1",
-                        params![id, title, body],
-                    )?;
-                    if !category.is_empty() {
+    if applied.is_some_and(|applied| applied >= version) {
+        return Ok(false);
+    }
+    let existing_id: Option<i64> = tx
+        .query_row(
+            "SELECT note_id FROM note_sync_scoped_map WHERE sync_id = ?1 AND context=?2",
+            params![sync_id, context],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut conflicted = false;
+    if let Some(id) = existing_id {
+        let local_pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_sync_pending WHERE context=?1 AND note_id=?2
+              UNION ALL SELECT 1 FROM note_sync_conflicts WHERE context=?1 AND sync_id=?3)",
+            params![context, id, sync_id],
+            |row| row.get(0),
+        )?;
+        if upload_pending || local_pending {
+            let local: String = tx.query_row(
+                "SELECT json_object('title',title,'body',body,'category',category,'deleted',deleted) FROM notes WHERE id=?1",
+                [id], |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO note_sync_conflicts(context,sync_id,field,version,local_json,remote_json)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![context,sync_id,field,version,local,payload_json],
+            )?;
+            conflicted = true;
+        }
+    }
+    if !conflicted {
+        match field {
+            "content" => match payload_json {
+                None => {
+                    if let Some(id) = existing_id {
+                        // Deleting the shared row would cascade into other spaces'
+                        // mappings, attachments and pending edits.
                         tx.execute(
-                            "UPDATE notes SET category = ?2 WHERE id = ?1",
-                            params![id, category],
+                            "DELETE FROM note_sync_scoped_map WHERE context=?1 AND note_id=?2",
+                            params![context, id],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM notes WHERE id=?1
+                            AND NOT EXISTS(SELECT 1 FROM note_sync_scoped_map WHERE note_id=?1)
+                            AND NOT EXISTS(SELECT 1 FROM note_sync_pending WHERE note_id=?1)",
+                            [id],
                         )?;
                     }
-                } else {
-                    let id: i64 = tx.query_row(
+                }
+                Some(raw) => {
+                    let val: serde_json::Value = serde_json::from_str(raw)?;
+                    let title = val["title"].as_str().unwrap_or("Synced Note");
+                    let body = val["body"].as_str().unwrap_or("");
+                    let category = val["category"].as_str().unwrap_or("");
+                    if let Some(id) = existing_id {
+                        tx.execute(
+                            "UPDATE notes SET title = ?2, body = ?3, category = ?4,
+                         updated = unixepoch(), deleted = 0 WHERE id = ?1",
+                            params![id, title, body, category],
+                        )?;
+                    } else {
+                        let id: i64 = tx.query_row(
                         "INSERT INTO notes (title, body, updated, category) VALUES (?1, ?2, unixepoch(), ?3) RETURNING id",
                         params![title, body, category],
                         |row| row.get(0),
                     )?;
+                        tx.execute(
+                        "INSERT INTO note_sync_scoped_map (note_id, sync_id,context) VALUES (?1, ?2,?3)",
+                        params![id, sync_id, context],
+                    )?;
+                    }
+                }
+            },
+            "category" => {
+                if let (Some(id), Some(raw)) = (existing_id, payload_json) {
+                    let val: serde_json::Value = serde_json::from_str(raw)?;
+                    if let Some(cat) = val["category"].as_str().or_else(|| val.as_str()) {
+                        tx.execute(
+                            "UPDATE notes SET category = ?2 WHERE id = ?1",
+                            params![id, cat],
+                        )?;
+                    }
+                }
+            }
+            "recycled" => {
+                if let (Some(id), Some(raw)) = (existing_id, payload_json) {
+                    let val: serde_json::Value = serde_json::from_str(raw)?;
+                    let recycled = val["recycled"]
+                        .as_bool()
+                        .or_else(|| val.as_bool())
+                        .unwrap_or(false);
                     tx.execute(
-                        "INSERT INTO note_sync_map (note_id, sync_id) VALUES (?1, ?2)",
-                        params![id, sync_id],
+                        "UPDATE notes SET deleted = ?2 WHERE id = ?1",
+                        params![id, i32::from(recycled)],
                     )?;
                 }
             }
-        },
-        "category" => {
-            if let (Some(id), Some(raw)) = (existing_id, payload_json) {
-                let val: serde_json::Value = serde_json::from_str(raw)?;
-                if let Some(cat) = val["category"].as_str().or_else(|| val.as_str()) {
-                    tx.execute(
-                        "UPDATE notes SET category = ?2 WHERE id = ?1",
-                        params![id, cat],
-                    )?;
-                }
-            }
+            _ => {}
         }
-        "recycled" => {
-            if let (Some(id), Some(raw)) = (existing_id, payload_json) {
-                let val: serde_json::Value = serde_json::from_str(raw)?;
-                let recycled = val["recycled"]
-                    .as_bool()
-                    .or_else(|| val.as_bool())
-                    .unwrap_or(false);
-                tx.execute(
-                    "UPDATE notes SET deleted = ?2 WHERE id = ?1",
-                    params![id, i32::from(recycled)],
-                )?;
-            }
-        }
-        _ => {}
     }
+    tx.execute(
+        "INSERT INTO note_remote_versions(context,sync_id,field,version) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(context,sync_id,field) DO UPDATE SET version=excluded.version",
+        params![context, sync_id, field, version],
+    )?;
     tx.commit()?;
-    Ok(())
+    Ok(conflicted)
 }
 
 pub fn add_attachment(
@@ -661,7 +980,7 @@ pub fn add_attachment(
     db: &Connection,
     note_id: i64,
     source: &Path,
-) -> crate::clipboard::Result<Attachment> {
+) -> crate::storage::Result<Attachment> {
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -677,17 +996,28 @@ pub fn add_attachment_bytes(
     note_id: i64,
     ext: &str,
     bytes: &[u8],
-) -> crate::clipboard::Result<Attachment> {
+) -> crate::storage::Result<Attachment> {
     let dir = data_dir.join("note-attachments");
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
     crate::storage::write_atomic(&target, bytes)?;
-    let stored = target.to_string_lossy().into_owned();
-    let id: i64 = db.query_row(
-        "INSERT INTO note_attachments (note_id, path, created_at) VALUES (?1, ?2, unixepoch()) RETURNING id",
+    let stored = target
+        .file_name()
+        .expect("generated attachment filename")
+        .to_string_lossy()
+        .into_owned();
+    let id: i64 = match db.query_row(
+        "INSERT INTO note_attachments (note_id, path, created_at)
+         SELECT id, ?2, unixepoch() FROM notes WHERE id=?1 AND deleted=0 RETURNING id",
         params![note_id, stored],
         |row| row.get(0),
-    )?;
+    ) {
+        Ok(id) => id,
+        Err(error) => {
+            std::fs::remove_file(&target)?;
+            return Err(error.into());
+        }
+    };
     Ok(Attachment { id, path: target })
 }
 
@@ -701,31 +1031,65 @@ pub fn is_image_attachment(path: &Path) -> bool {
 }
 
 pub fn attachments(db: &Connection, note_id: i64) -> rusqlite::Result<Vec<Attachment>> {
+    let directory = Path::new(db.path().expect("notes are stored in a file"))
+        .parent()
+        .expect("notes database directory");
     let mut stmt =
         db.prepare("SELECT id, path FROM note_attachments WHERE note_id = ?1 ORDER BY id ASC")?;
     stmt.query_map([note_id], |row| {
+        let stored = PathBuf::from(row.get::<_, String>(1)?);
+        let name = stored
+            .file_name()
+            .ok_or_else(|| rusqlite::Error::InvalidPath(stored.clone()))?;
         Ok(Attachment {
             id: row.get(0)?,
-            path: PathBuf::from(row.get::<_, String>(1)?),
+            // Older databases contain an absolute path. Attachments belong to this
+            // database's data directory, including after restoring on another PC.
+            path: directory.join("note-attachments").join(name),
         })
     })?
     .collect()
 }
 
-pub fn remove_attachment(db: &Connection, attachment_id: i64) -> crate::clipboard::Result<()> {
-    let path: Option<String> = db
-        .query_row(
-            "SELECT path FROM note_attachments WHERE id = ?1",
-            [attachment_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    db.execute(
-        "DELETE FROM note_attachments WHERE id = ?1",
-        [attachment_id],
+pub fn remove_attachment(
+    db: &Connection,
+    note_id: i64,
+    attachment: &Attachment,
+) -> crate::storage::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    // SQLite can reuse a deleted row ID. The immutable filename distinguishes
+    // a stale click from a later paste, including after a directory restore.
+    let current = attachments(&tx, note_id)?
+        .into_iter()
+        .find(|item| item.id == attachment.id && item.path == attachment.path);
+    let Some(current) = current else {
+        return Ok(());
+    };
+    // Reserve delete access before committing the database change. Windows
+    // rejects this while another process holds a non-delete-sharing handle.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    let _access = match std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .open(&current.path)
+    {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(io::Error::other(format!("{}: {error}", current.path.display())).into());
+        }
+    };
+    tx.execute(
+        "DELETE FROM note_attachments WHERE note_id=?1 AND id=?2",
+        params![note_id, current.id],
     )?;
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path);
+    tx.commit()?;
+    match std::fs::remove_file(&current.path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io::Error::other(format!("{}: {error}", current.path.display())).into());
+        }
     }
     Ok(())
 }
@@ -735,18 +1099,101 @@ mod attachment_sync_tests {
     use super::*;
 
     #[test]
+    fn locked_attachment_stays_linked_until_delete_access_is_available() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(&dir.path().join("notes.sqlite3")).unwrap();
+        let id = save(&mut db, None, &Draft::default(), false).unwrap();
+        let image = add_attachment_bytes(dir.path(), &db, id, "png", b"fixture").unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&image.path)
+            .unwrap();
+        assert!(remove_attachment(&db, id, &image).is_err());
+        assert_eq!(attachments(&db, id).unwrap()[0].path, image.path);
+        assert!(image.path.exists());
+        drop(locked);
+        remove_attachment(&db, id, &image).unwrap();
+        assert!(attachments(&db, id).unwrap().is_empty());
+        assert!(!image.path.exists());
+    }
+
+    #[test]
+    fn failed_attachment_insert_rolls_back_existing_card_and_removes_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(&dir.path().join("notes.sqlite3")).unwrap();
+        let id = save(
+            &mut db,
+            None,
+            &Draft {
+                body: "old".into(),
+                ..Draft::default()
+            },
+            false,
+        )
+        .unwrap();
+        track_sync(&db, "space").unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fixture_reject BEFORE INSERT ON note_attachments
+            BEGIN SELECT RAISE(ABORT,'fixture attachment failure'); END;",
+        )
+        .unwrap();
+        let error =
+            save_body(&mut db, id, None, "new", true, Some((dir.path(), b"image"))).unwrap_err();
+        assert!(error.to_string().contains("fixture attachment failure"));
+        assert_eq!(list(&db, false).unwrap()[0].draft.body, "old");
+        assert!(versions(&db, id).unwrap().is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM note_sync_pending", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("note-attachments"))
+                .unwrap()
+                .count(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER fixture_reject").unwrap();
+        save_body(&mut db, id, None, "new", true, Some((dir.path(), b"image"))).unwrap();
+        assert_eq!(attachments(&db, id).unwrap().len(), 1);
+        assert_eq!(list(&db, false).unwrap()[0].draft.body, "new");
+    }
+
+    #[test]
     fn image_only_card_commits_with_its_attachment_or_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = open(&dir.path().join("notes.sqlite3")).unwrap();
-        let bounds = PinBounds { x: 10, y: 20, width: 300, height: 200 };
+        track_sync(&db, "test").unwrap();
+        let bounds = PinBounds {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
         let invalid = dir.path().join("notes.sqlite3");
         assert!(create_card(&mut db, "", "", bounds, &invalid, Some(b"image")).is_err());
         assert!(list(&db, false).unwrap().is_empty());
         assert!(cards(&db).unwrap().is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM note_sync_pending", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         let id = create_card(&mut db, "", "", bounds, dir.path(), Some(b"image")).unwrap();
         assert_eq!(cards(&db).unwrap()[0].0.id, id);
         let items = attachments(&db, id).unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM note_sync_pending", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
         assert_eq!(std::fs::read(&items[0].path).unwrap(), b"image");
     }
 
@@ -771,18 +1218,26 @@ mod attachment_sync_tests {
         let att = add_attachment(dir.path(), &db, note_id, &src_img).unwrap();
         assert!(att.path.exists());
         assert_eq!(attachments(&db, note_id).unwrap().len(), 1);
-        remove_attachment(&db, att.id).unwrap();
+        remove_attachment(&db, note_id, &att).unwrap();
         assert!(attachments(&db, note_id).unwrap().is_empty());
         assert!(!att.path.exists());
+        let replacement = add_attachment(dir.path(), &db, note_id, &src_img).unwrap();
+        assert_eq!(replacement.id, att.id);
+        remove_attachment(&db, note_id, &att).unwrap();
+        assert_eq!(attachments(&db, note_id).unwrap()[0].path, replacement.path);
+        assert!(replacement.path.exists());
 
-        let sync_id = ensure_sync_id(&db, note_id).unwrap();
-        assert_eq!(sync_id, ensure_sync_id(&db, note_id).unwrap());
+        let sync_id = ensure_sync_id(&db, note_id, "test").unwrap();
+        assert_eq!(sync_id, ensure_sync_id(&db, note_id, "test").unwrap());
 
         apply_sync_record(
             &mut db,
             "remote-sync-1",
             "content",
             Some(r#"{"title":"Remote","body":"From cloud","category":"Sync"}"#),
+            "test",
+            1,
+            false,
         )
         .unwrap();
         let active = list(&db, false).unwrap();
@@ -792,7 +1247,16 @@ mod attachment_sync_tests {
                 .any(|n| n.draft.title == "Remote" && n.draft.body == "From cloud")
         );
 
-        apply_sync_record(&mut db, "remote-sync-1", "recycled", Some("true")).unwrap();
+        apply_sync_record(
+            &mut db,
+            "remote-sync-1",
+            "recycled",
+            Some("true"),
+            "test",
+            2,
+            false,
+        )
+        .unwrap();
         assert!(
             !list(&db, false)
                 .unwrap()
@@ -806,7 +1270,7 @@ mod attachment_sync_tests {
                 .any(|n| n.draft.title == "Remote")
         );
 
-        apply_sync_record(&mut db, "remote-sync-1", "content", None).unwrap();
+        apply_sync_record(&mut db, "remote-sync-1", "content", None, "test", 3, false).unwrap();
         assert!(
             !list(&db, true)
                 .unwrap()

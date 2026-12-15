@@ -1,4 +1,3 @@
-use crate::clipboard;
 use rusqlite::{Connection, params};
 use std::{fs, path::Path};
 
@@ -99,7 +98,7 @@ pub struct Entry {
 // Preserve the translation window's existing retention count.
 const HISTORY_ENTRIES: i64 = 200;
 
-fn open(data: &Path) -> clipboard::Result<Connection> {
+fn open(data: &Path) -> crate::storage::Result<Connection> {
     fs::create_dir_all(data)?;
     let db = Connection::open(data.join("translation.sqlite3"))?;
     db.execute_batch(
@@ -115,7 +114,7 @@ fn open(data: &Path) -> clipboard::Result<Connection> {
     Ok(db)
 }
 
-pub fn history(data: &Path) -> clipboard::Result<(bool, Vec<Entry>)> {
+pub fn history(data: &Path) -> crate::storage::Result<(bool, Vec<Entry>)> {
     let db = open(data)?;
     let enabled = db.query_row(
         "SELECT remember FROM translation_settings WHERE id=1",
@@ -136,7 +135,7 @@ pub fn history(data: &Path) -> clipboard::Result<(bool, Vec<Entry>)> {
     Ok((enabled, entries))
 }
 
-pub fn set_remember(data: &Path, remember: bool) -> clipboard::Result<()> {
+pub fn set_remember(data: &Path, remember: bool) -> crate::storage::Result<()> {
     open(data)?.execute(
         "UPDATE translation_settings SET remember=?1 WHERE id=1",
         [remember],
@@ -144,7 +143,7 @@ pub fn set_remember(data: &Path, remember: bool) -> clipboard::Result<()> {
     Ok(())
 }
 
-pub fn remember(data: &Path, entry: &Entry) -> clipboard::Result<()> {
+pub fn remember(data: &Path, entry: &Entry) -> crate::storage::Result<()> {
     let mut db = open(data)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let written = tx.execute(
@@ -163,7 +162,7 @@ pub fn remember(data: &Path, entry: &Entry) -> clipboard::Result<()> {
     Ok(())
 }
 
-pub fn remove(data: &Path, entry: Option<&Entry>) -> clipboard::Result<()> {
+pub fn remove(data: &Path, entry: Option<&Entry>) -> crate::storage::Result<()> {
     let db = open(data)?;
     if let Some(entry) = entry {
         db.execute(

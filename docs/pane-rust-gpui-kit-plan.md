@@ -2,6 +2,8 @@
 
 本文保留从 Pane 移植期间的记录。测试数据和日志位于原工作区的本地构建目录。
 
+2026-12-15 核对当前源码后，以下插件与鼠标手势计划保留为历史记录。外部插件安装、运行和 RPC 仅在测试构建中编译，正式构建尚无插件运行入口。鼠标手势已取消。本轮不恢复这些能力，当前范围与验收进度以 [开发清单](rust-workspace-clippy-todo.md) 和 [实施进度](implementation-progress-2026-12-15.md) 为准。
+
 ## 目标与范围
 
 将 Pane 的 Windows 11 x64 桌面主程序迁移到 Rust 与 GPUI Kit，在**完整复刻现版 Pane 全部功能**的基础上，补齐**可扩展的插件系统**。迁移的核心动机是降低常驻内存与面板唤出延迟，减少 WinUI 3 与 Windows App SDK 运行时开销，同时将领域逻辑与 Windows API 解耦，为后续跨平台保留边界。 [现版功能](../README.md) · [现版迁移基线](https://github.com/bhwa233/Pane/blob/583e371b1ddab05f0b9a8ca83c6222b14799ca04/docs/pane-migration-plan.md)

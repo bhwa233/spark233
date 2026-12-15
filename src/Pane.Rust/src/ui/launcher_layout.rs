@@ -24,9 +24,24 @@ impl Band {
     }
 }
 
+fn result_height(bands: &[Band], max_rows: usize) -> f32 {
+    // The launcher setting counts visual rows, including tile rows. Headers
+    // occupy space but do not consume a row, and all results remain scrollable.
+    let mut rows = 0;
+    let mut height = 0.;
+    for band in bands {
+        if rows == max_rows {
+            break;
+        }
+        height += band.height();
+        rows += usize::from(band.label.is_none());
+    }
+    height
+}
+
 pub(super) fn bands(model: &Apps) -> Vec<Band> {
     use crate::i18n::tr;
-    let columns = ((model.state.width.clamp(420., 960.) - 16.) / TILE_WIDTH).floor() as usize;
+    let columns = ((model.state.width.clamp(420., 1200.) - 16.) / TILE_WIDTH).floor() as usize;
     let mut groups = Vec::new();
     let empty = model.query.trim().is_empty();
     let mut sections: Vec<(&'static str, bool, Vec<usize>)> = vec![
@@ -46,7 +61,7 @@ pub(super) fn bands(model: &Apps) -> Vec<Band> {
     for (index, row) in model.rows.iter().enumerate() {
         let group = match row {
             Row::Calculator(_) => 0,
-            Row::App(index) if empty => {
+            Row::App { index, .. } if empty => {
                 let id = model.shortcuts[*index].id();
                 if model.state.is_pinned(&id) {
                     1
@@ -56,7 +71,7 @@ pub(super) fn bands(model: &Apps) -> Vec<Band> {
                     3
                 }
             }
-            Row::App(_) => 3,
+            Row::App { .. } => 3,
             Row::Note { .. } => 5,
             Row::File(_) | Row::MoreFiles(_) | Row::AttachedFile(_) => 6,
             Row::WebSuggestion { .. } => 7,
@@ -368,7 +383,7 @@ impl Launcher {
                 let column = if rows[row].1.tiles {
                     column
                 } else {
-                    let width = self.apps.read(cx).state.width.clamp(420., 960.) - 16.;
+                    let width = self.apps.read(cx).state.width.clamp(420., 1200.) - 16.;
                     (width / (2. * TILE_WIDTH)).ceil() as usize - 1
                 };
                 (next, column)
@@ -391,11 +406,11 @@ impl Launcher {
 
     pub(super) fn dimensions(&self, window: &Window, cx: &App) -> Dimensions {
         let model = self.apps.read(cx);
-        let width = model.state.width.clamp(420., 960.);
+        let width = model.state.width.clamp(420., 1200.);
         let work_height = launcher_work_height(window);
         // Pane's results viewport uses 70% of the monitor work area, with a 300 DIP minimum.
         let available = ((work_height * 0.7).floor() - SEARCH_HEIGHT - FOOT_HEIGHT - 1.).max(300.);
-        let result_height = self.result_bands.iter().map(Band::height).sum::<f32>();
+        let result_height = result_height(&self.result_bands, model.state.max_rows);
         let results = if result_height > 0. {
             (result_height + 12.).min(available)
         } else if model.query.is_empty() {
@@ -963,7 +978,7 @@ fn row_text(model: &Apps, row: &Row) -> Option<(String, Option<String>, IconName
             (action.title().to_owned(), None, icon)
         }
         Row::AttachmentAi(preset) => (preset.label().to_owned(), None, IconName::LayoutDashboard),
-        Row::App(index) => (
+        Row::App { index, .. } => (
             model.shortcuts.get(*index)?.name.clone(),
             None,
             IconName::LayoutDashboard,
@@ -1016,7 +1031,7 @@ fn result_button(
     };
     let side = if tile { 40. } else { 32. };
     let picture = match row {
-        Row::App(index) => model.icons.get(&model.shortcuts[*index].id()).cloned(),
+        Row::App { index, .. } => model.icons.get(&model.shortcuts[*index].id()).cloned(),
         _ => None,
     };
     let graphic = div()
@@ -1094,7 +1109,7 @@ fn result_button(
                         .px(px(2.))
                         .gap(px(6.))
                         .when(
-                            !matches!(row, Row::App(_))
+                            !matches!(row, Row::App { .. })
                                 || model.state.icon_style != IconStyle::Hidden,
                             |item| item.child(graphic),
                         )
@@ -1141,7 +1156,9 @@ fn result_button(
                         _ => None,
                     };
                     let app_hotkey = match row {
-                        Row::App(app_index) => model.shortcuts.get(*app_index).and_then(|app| {
+                        Row::App {
+                            index: app_index, ..
+                        } => model.shortcuts.get(*app_index).and_then(|app| {
                             let id = app.id();
                             model
                                 .state
@@ -1195,4 +1212,50 @@ fn result_button(
                 });
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, ROW_HEIGHT, TILE_HEIGHT, result_height};
+    #[test]
+    fn max_rows_counts_tile_and_list_rows_without_hiding_results() {
+        let header = || Band {
+            label: Some("Section"),
+            rows: vec![],
+            tiles: false,
+        };
+        let bands = [
+            header(),
+            Band {
+                label: None,
+                rows: vec![0, 1, 2],
+                tiles: true,
+            },
+            header(),
+            Band {
+                label: None,
+                rows: vec![3],
+                tiles: false,
+            },
+            Band {
+                label: None,
+                rows: vec![4],
+                tiles: false,
+            },
+            header(),
+            Band {
+                label: None,
+                rows: vec![5],
+                tiles: false,
+            },
+        ];
+        assert_eq!(
+            result_height(&bands, 3),
+            44. + TILE_HEIGHT + 2. * ROW_HEIGHT
+        );
+        assert_eq!(
+            result_height(&bands, 8),
+            66. + TILE_HEIGHT + 3. * ROW_HEIGHT
+        );
+    }
 }

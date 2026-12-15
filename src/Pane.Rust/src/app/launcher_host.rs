@@ -16,7 +16,7 @@ pub(super) fn start_launcher(
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
-    let initial_state = clipboard::data_directory()
+    let initial_state = crate::storage::data_directory()
         .map_err(Into::into)
         .and_then(|dir| launcher::LauncherState::read(&dir))
         .map_err(|error| error.to_string())?;
@@ -26,7 +26,7 @@ pub(super) fn start_launcher(
     })?;
     let index = cx.background_spawn(async {
         launcher::index(
-            &clipboard::data_directory()?,
+            &crate::storage::data_directory()?,
             &platform::programs_folders()?,
             None,
         )

@@ -1,4 +1,3 @@
-use crate::clipboard;
 #[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(test)]
@@ -44,7 +43,7 @@ pub struct ContentKey {
 
 impl ContentKey {
     #[cfg(test)]
-    pub fn generate(space: impl Into<String>) -> clipboard::Result<Self> {
+    pub fn generate(space: impl Into<String>) -> crate::storage::Result<Self> {
         let rng = SystemRandom::new();
         let mut bytes = [0u8; KEY_SIZE];
         rng.fill(&mut bytes)
@@ -62,7 +61,7 @@ impl ContentKey {
         kind: &str,
         entity: &str,
         field: &str,
-    ) -> clipboard::Result<Vec<u8>> {
+    ) -> crate::storage::Result<Vec<u8>> {
         let aad = format!("{}\0{kind}\0{entity}\0{field}", self.space);
         let sealed = seal(&self.bytes, plaintext, aad.as_bytes())?;
         let mut envelope = Vec::with_capacity(HEADER_SIZE + sealed.len());
@@ -78,7 +77,7 @@ impl ContentKey {
         kind: &str,
         entity: &str,
         field: &str,
-    ) -> clipboard::Result<Vec<u8>> {
+    ) -> crate::storage::Result<Vec<u8>> {
         if envelope.len() < HEADER_SIZE + NONCE_SIZE + TAG_SIZE
             || envelope[0] != ENVELOPE_FORMAT
             || &envelope[1..17] != self.key_id.as_bytes()
@@ -94,7 +93,7 @@ impl ContentKey {
     }
 
     #[cfg(test)]
-    pub fn wrap(&self, passphrase: &str, iterations: u32) -> clipboard::Result<WrappedKey> {
+    pub fn wrap(&self, passphrase: &str, iterations: u32) -> crate::storage::Result<WrappedKey> {
         let iterations = iterations.max(MIN_PBKDF2_ITERATIONS);
         let rng = SystemRandom::new();
         let mut salt = [0u8; SALT_SIZE];
@@ -113,7 +112,11 @@ impl ContentKey {
     }
 
     #[cfg(test)]
-    pub fn unwrap(space: &str, passphrase: &str, wrapped: &WrappedKey) -> clipboard::Result<Self> {
+    pub fn unwrap(
+        space: &str,
+        passphrase: &str,
+        wrapped: &WrappedKey,
+    ) -> crate::storage::Result<Self> {
         if wrapped.format != ENVELOPE_FORMAT || wrapped.iterations < MIN_PBKDF2_ITERATIONS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -158,7 +161,11 @@ fn derive_key(passphrase: &str, salt: &[u8], iterations: u32) -> [u8; KEY_SIZE] 
     out
 }
 
-fn seal(key_bytes: &[u8; KEY_SIZE], plaintext: &[u8], aad: &[u8]) -> clipboard::Result<Vec<u8>> {
+fn seal(
+    key_bytes: &[u8; KEY_SIZE],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> crate::storage::Result<Vec<u8>> {
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     rng.fill(&mut nonce_bytes)
@@ -181,7 +188,7 @@ fn seal(key_bytes: &[u8; KEY_SIZE], plaintext: &[u8], aad: &[u8]) -> clipboard::
     Ok(out)
 }
 
-fn open(key_bytes: &[u8; KEY_SIZE], cipher: &[u8], aad: &[u8]) -> clipboard::Result<Vec<u8>> {
+fn open(key_bytes: &[u8; KEY_SIZE], cipher: &[u8], aad: &[u8]) -> crate::storage::Result<Vec<u8>> {
     if cipher.len() < NONCE_SIZE + TAG_SIZE {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Ciphertext too short").into());
     }

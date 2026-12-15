@@ -9,7 +9,11 @@ use gpui_kit::*;
 
 /// Standard Windows caption buttons (Minimize + Maximize/Restore) for `WindowKind::Normal`
 /// tool windows. Place immediately before the window's Close button.
-pub(crate) fn window_caption_controls(id_prefix: &'static str, window: &Window, small: bool) -> Div {
+pub(crate) fn window_caption_controls(
+    id_prefix: &'static str,
+    window: &Window,
+    small: bool,
+) -> Div {
     let maximized = window.is_maximized();
     div()
         .flex()

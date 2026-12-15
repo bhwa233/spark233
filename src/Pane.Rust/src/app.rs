@@ -2,7 +2,7 @@ pub(crate) mod card_workspace;
 pub(crate) mod chrome;
 pub(crate) mod desktop_cards_view;
 mod folder_jump_view;
-pub(crate) use folder_jump_view::dialog_search_opens_files;
+pub(crate) use folder_jump_view::{dialog_search_opens_files, folder_hotkeys};
 mod clipboard_host;
 mod hotkeys;
 mod launcher_host;
@@ -150,18 +150,13 @@ pub(crate) fn apply_host_settings(
     cx: &mut App,
 ) -> Result<(), String> {
     use crate::settings::ModuleId;
-    let dir = clipboard::data_directory().map_err(|e| e.to_string())?;
-    settings.save(&dir).map_err(|e| e.to_string())?;
-    if queue_sync
-        && crate::sync::StoredCredentials::read(&dir)
-            .ok()
-            .flatten()
-            .is_some()
-        && let Ok(mut store) = crate::sync::SyncStore::open(&dir)
-        && let Ok(payload) = serde_json::to_string(&settings.sync_allowlist())
-    {
-        let _ = store.enqueue_record("setting", "host", "general", Some(&payload), false);
+    let dir = crate::storage::data_directory().map_err(|e| e.to_string())?;
+    if queue_sync {
+        settings.save(&dir)
+    } else {
+        settings.save_with_sync(&dir, false)
     }
+    .map_err(|e| e.to_string())?;
     crate::i18n::set_language(settings.language);
     cx.refresh_windows();
     cx.set_global(HostState(settings.clone()));
@@ -175,6 +170,16 @@ pub(crate) fn apply_host_settings(
     }
     folder_jump_view::set_module_enabled(settings.module_enabled(ModuleId::FolderJump), cx);
 
+    if !settings.module_enabled(ModuleId::Screenshots)
+        && let Some(ScreenshotWindow(handle, view)) = cx.try_global::<ScreenshotWindow>()
+    {
+        let (handle, view) = (*handle, view.clone());
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |view, cx| view.stop(cx));
+            WindowHost::hide(window, cx, false);
+        });
+    }
+
     if !settings.module_enabled(ModuleId::Traffic)
         && let Some(traffic) = cx.try_global::<Traffic>()
     {
@@ -187,13 +192,19 @@ pub(crate) fn apply_host_settings(
         }
     }
     if !settings.module_enabled(ModuleId::Ai) {
+        if let Some(launcher) = launcher_catalog(cx) {
+            launcher.update(cx, |launcher, cx| launcher.stop_attachment_ai(cx));
+        }
         if let Some(AiWindow(h, _)) = cx.try_global::<AiWindow>() {
             let h = *h;
             let _ = h.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
         }
-        if let Some(TranslationWindow(h, _)) = cx.try_global::<TranslationWindow>() {
-            let h = *h;
-            let _ = h.update(cx, |_, window, cx| WindowHost::hide(window, cx, false));
+        if let Some(TranslationWindow(h, view)) = cx.try_global::<TranslationWindow>() {
+            let (h, view) = (*h, view.clone());
+            let _ = h.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |view, cx| view.stop(window, cx));
+                WindowHost::hide(window, cx, false);
+            });
         }
     }
 
@@ -288,17 +299,23 @@ pub(crate) fn open_note_from_launcher(id: i64, cx: &mut App) {
     open_note(id, cx);
 }
 
+pub(crate) fn refresh_notes_after_sync(cx: &mut App) {
+    note_reminders::reschedule(cx);
+    let Some(NotesWindow(handle, view)) = cx.try_global::<NotesWindow>() else {
+        return;
+    };
+    let (handle, view) = (*handle, view.clone());
+    let _ = handle.update(cx, |_, _, cx| {
+        let _ = view.update(cx, |view, cx| view.refresh_after_sync(cx));
+    });
+}
+
 pub(crate) fn save_attachment_note(
     text: String,
     desktop: bool,
     cx: &mut App,
 ) -> Result<(), String> {
-    let notes = cx
-        .global::<NotesWindow>()
-        .1
-        .upgrade()
-        .ok_or("The notes service is unavailable")?;
-    let commands = notes.read(cx).card_commands();
+    let commands = cx.global::<notes_host::NotesService>().commands.clone();
     let (reply, receipt) = async_channel::bounded(1);
     commands
         .try_send(NoteCommand::CreateNote(
@@ -393,6 +410,12 @@ fn open_note(id: i64, cx: &mut App) {
 }
 
 fn open_note_manager(id: i64, cx: &mut App) {
+    if cx.global::<NotesWindow>().1.upgrade().is_none()
+        && let Err(error) = start_notes(cx)
+    {
+        platform::startup_error(error, cx).detach();
+        return;
+    }
     let NotesWindow(handle, view) = cx.global::<NotesWindow>();
     let (handle, view) = (*handle, view.clone());
     let _ = handle.update(cx, |_, window, cx| {
@@ -430,6 +453,16 @@ pub fn run(
     window_probe: bool,
     restore_notice: Option<String>,
 ) -> Option<BackupToRestore> {
+    let initial_host = match crate::storage::data_directory()
+        .map_err(Into::into)
+        .and_then(|directory| crate::settings::HostSettings::read(&directory))
+    {
+        Ok(settings) => settings,
+        Err(error) => {
+            platform::show_startup_message(format!("Could not load spark233 settings: {error}"));
+            return None;
+        }
+    };
     let restored_on_exit = Rc::new(RefCell::new(None));
     let after_exit = restored_on_exit.clone();
     gpui_kit::application()
@@ -437,10 +470,6 @@ pub fn run(
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::bind_keys(cx);
-            let initial_host = clipboard::data_directory()
-                .ok()
-                .and_then(|d| crate::settings::HostSettings::read(&d).ok())
-                .unwrap_or_default();
             crate::i18n::set_language(initial_host.language);
             cx.set_global(HostState(initial_host.clone()));
             cx.set_global(WindowProbe(window_probe));
@@ -466,7 +495,7 @@ pub fn run(
             cx.set_global(Quitting::default());
             let started = (|| {
                 let launcher = start_launcher(cx)?;
-                desktop_cards_view::install(launcher.0, cx);
+                desktop_cards_view::install(launcher.0, cx)?;
                 card_workspace::install(launcher.0, cx)?;
                 let clipboard = start_clipboard(window_probe, cx)?;
                 cx.set_global(ClipboardWindow(clipboard.0, clipboard.1.clone()));

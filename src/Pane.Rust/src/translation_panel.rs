@@ -1,5 +1,5 @@
 use crate::{
-    ai, app, clipboard,
+    ai, app,
     translation::{self, Entry, Language},
     ui,
 };
@@ -105,6 +105,12 @@ impl TranslationPanel {
     }
 
     fn translate(&mut self, typed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !app::host_settings(cx).module_enabled(crate::settings::ModuleId::Ai) {
+            self.stop(window, cx);
+            self.error = Some(crate::i18n::tr("AI 模块已停用", "AI is disabled").to_owned());
+            cx.notify();
+            return;
+        }
         self.request = None;
         self.error = None;
         self.partial.clear();
@@ -123,7 +129,7 @@ impl TranslationPanel {
             if let Some(delay) = delay {
                 delay.await;
             }
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             let settings = ai::Settings::read(&data)?;
             let endpoint = settings.endpoint(settings.active);
             let prompt = ai::translation_prompt(target);
@@ -178,7 +184,7 @@ impl TranslationPanel {
         cx.notify();
     }
 
-    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request.take().is_some() {
             let text = std::mem::take(&mut self.partial);
             self.result
@@ -189,7 +195,7 @@ impl TranslationPanel {
 
     fn change_history(&mut self, change: HistoryChange, cx: &mut Context<Self>) {
         let job = cx.background_spawn(async move {
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             match change {
                 HistoryChange::Read => {}
                 HistoryChange::Record(enabled) => translation::set_remember(&data, enabled)?,
@@ -599,13 +605,13 @@ impl Render for TranslationPanel {
                                     Button::new("translation-close")
                                         .icon(IconName::X)
                                         .ghost()
-                                    .tooltip(crate::i18n::tr("关闭", "Close"))
-                                    .accessibility_label(crate::i18n::tr("关闭", "Close"))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.stop(window, cx);
-                                        app::dismiss(window, cx, true);
-                                    })),
-                            )
+                                        .tooltip(crate::i18n::tr("关闭", "Close"))
+                                        .accessibility_label(crate::i18n::tr("关闭", "Close"))
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.stop(window, cx);
+                                            app::dismiss(window, cx, true);
+                                        })),
+                                )
                         }),
                 ),
             )

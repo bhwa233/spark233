@@ -1,4 +1,4 @@
-use crate::{clipboard, platform};
+use crate::platform;
 use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,7 +354,7 @@ pub fn execute_terminal(command: &str) -> io::Result<()> {
     platform::host::open_target("cmd.exe", Some(&args), false)
 }
 
-pub async fn fetch_web_suggestions(query: &str) -> clipboard::Result<Vec<String>> {
+pub async fn fetch_web_suggestions(query: &str) -> crate::storage::Result<Vec<String>> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());

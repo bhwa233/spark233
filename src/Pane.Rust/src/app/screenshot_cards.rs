@@ -1,5 +1,5 @@
 use super::{Mode, WindowHost, edit_screenshot};
-use crate::{clipboard, platform, screenshots};
+use crate::{platform, screenshots};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::prelude::*;
@@ -27,8 +27,7 @@ pub(crate) fn show(
     let (img_w, img_h) = (image.width, image.height);
     let size = size(px(img_w as f32), px(img_h as f32));
     let initial = Bounds::centered(None, size, cx);
-    let card_title =
-        crate::i18n::tr_format!("截图 {}", "Screenshot {}", &id[..id.len().min(8)]);
+    let card_title = crate::i18n::tr_format!("截图 {}", "Screenshot {}", &id[..id.len().min(8)]);
     let key = crate::desktop_cards::CardKind::Screenshot { id: id.clone() }.key();
     let pinned = super::desktop_cards_view::card_topmost(&key, cx);
     let options = WindowOptions {
@@ -100,7 +99,7 @@ pub(crate) fn show(
                             cx,
                         );
                         screenshots::save_bounds(
-                            &clipboard::data_directory()?,
+                            &crate::storage::data_directory()?,
                             &view.image.id,
                             bounds,
                         )
@@ -157,8 +156,8 @@ pub(crate) fn close(id: &str, cx: &mut App) {
     );
 }
 
-pub(super) fn unpin(id: &str, cx: &mut App) -> clipboard::Result<()> {
-    screenshots::set_pinned(&clipboard::data_directory()?, id, false)?;
+pub(super) fn unpin(id: &str, cx: &mut App) -> crate::storage::Result<()> {
+    screenshots::set_pinned(&crate::storage::data_directory()?, id, false)?;
     close(id, cx);
     Ok(())
 }

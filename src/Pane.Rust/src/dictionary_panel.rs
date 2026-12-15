@@ -1,4 +1,4 @@
-use crate::{app, clipboard, dictionary};
+use crate::{app, dictionary};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -67,7 +67,7 @@ impl DictionaryPanel {
             return;
         }
         let job = cx.background_spawn(async move {
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             let found = dictionary::find(&dictionary::path(&data), &query)?;
             if let Some(entry) = found.first() {
                 dictionary::remember(&data, &entry.word)?;
@@ -114,7 +114,7 @@ impl DictionaryPanel {
                 let path = picker.await??.and_then(|paths| paths.into_iter().next());
                 if let Some(path) = path {
                     cx.background_spawn(async move {
-                        dictionary::import(&clipboard::data_directory()?, &path)
+                        dictionary::import(&crate::storage::data_directory()?, &path)
                     })
                     .await?;
                     return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(true);
@@ -141,7 +141,7 @@ impl DictionaryPanel {
 
     fn reload_history(&mut self, remove: Option<Option<String>>, cx: &mut Context<Self>) {
         let job = cx.background_spawn(async move {
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             if let Some(word) = remove {
                 dictionary::remove_history(&data, word.as_deref())?;
             }

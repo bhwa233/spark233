@@ -314,7 +314,7 @@ fn bind_screenshot_history_hotkey(
     Ok(())
 }
 
-fn bind_aux_hotkeys(hotkeys: &crate::settings::HotkeysConfig, cx: &mut App) {
+fn bind_aux_hotkeys(hotkeys: &crate::settings::HotkeysConfig, cx: &mut App) -> Result<(), String> {
     let probe = cx.try_global::<WindowProbe>().is_some_and(|p| p.0);
     if !cx.has_global::<AuxHotkeys>() {
         cx.set_global(AuxHotkeys::default());
@@ -322,7 +322,15 @@ fn bind_aux_hotkeys(hotkeys: &crate::settings::HotkeysConfig, cx: &mut App) {
     // Drop old hotkeys before registering new ones so overlapping rebinds succeed.
     cx.global_mut::<AuxHotkeys>().desktop_cards = None;
 
-    if !probe && let Ok((hk, presses)) = platform::Hotkey::register_spec(hotkeys.desktop_cards) {
+    if !probe {
+        let (hk, presses) =
+            platform::Hotkey::register_spec(hotkeys.desktop_cards).map_err(|error| {
+                format!(
+                    "{} {}: {error}",
+                    crate::i18n::tr("桌面卡片", "Desktop Cards"),
+                    hotkeys.desktop_cards.format()
+                )
+            })?;
         let task = cx.spawn(async move |cx| {
             while presses.recv().await.is_ok() {
                 cx.update(desktop_cards_view::open_overview);
@@ -330,6 +338,7 @@ fn bind_aux_hotkeys(hotkeys: &crate::settings::HotkeysConfig, cx: &mut App) {
         });
         cx.global_mut::<AuxHotkeys>().desktop_cards = Some((hk, task));
     }
+    Ok(())
 }
 
 pub(crate) fn reload_app_hotkeys(cx: &mut App) {
@@ -354,21 +363,32 @@ pub(crate) fn reload_app_hotkeys(cx: &mut App) {
     }
     let shortcuts = view.read(cx).shortcuts_map(cx);
     let mut active = Vec::new();
+    let mut errors = Vec::new();
     for binding in bindings {
         let target = shortcuts
             .get(&binding.app_id)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or(binding.app_id);
-        if let Ok((hk, presses)) = platform::Hotkey::register_spec(binding.spec) {
-            let task = cx.spawn(async move |_| {
-                while presses.recv().await.is_ok() {
-                    let _ = platform::host::open_target(&target, None, false);
-                }
-            });
-            active.push((hk, task));
+        match platform::Hotkey::register_spec(binding.spec) {
+            Ok((hk, presses)) => {
+                let task = cx.spawn(async move |_| {
+                    while presses.recv().await.is_ok() {
+                        let _ = platform::host::open_target(&target, None, false);
+                    }
+                });
+                active.push((hk, task));
+            }
+            Err(error) => errors.push(format!(
+                "{} {}: {error}",
+                binding.name,
+                binding.spec.format()
+            )),
         }
     }
     cx.global_mut::<AppHotkeys>().0 = active;
+    if !errors.is_empty() {
+        platform::startup_error(errors.join("\n"), cx).detach();
+    }
 }
 
 #[derive(Default)]
@@ -460,7 +480,9 @@ pub(super) fn bind_host_hotkeys(
     ) {
         warnings.push(e);
     }
-    bind_aux_hotkeys(&settings.hotkeys, cx);
+    if let Err(error) = bind_aux_hotkeys(&settings.hotkeys, cx) {
+        warnings.push(error);
+    }
     if let Err(error) = bind_screenshot_history_hotkey(
         settings.hotkeys.screenshot_history,
         settings.module_enabled(ModuleId::Screenshots),
@@ -546,7 +568,7 @@ pub(super) fn start_win_v(
                 binding = None;
             }
             let result = cx.background_spawn(async move {
-                win_v::configure(&clipboard::data_directory()?, action)
+                win_v::configure(&crate::storage::data_directory()?, action)
             }).await;
             let mut error = None;
             match result {

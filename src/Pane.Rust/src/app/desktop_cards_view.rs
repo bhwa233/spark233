@@ -1,6 +1,5 @@
 use super::{Mode, WindowHost};
 use crate::{
-    clipboard,
     desktop_cards::{CardEntry, CardKind, DesktopCardsState, NoteVisibility},
     platform,
     screenshots::PinBounds,
@@ -59,7 +58,7 @@ fn covered(bounds: PinBounds, cx: &App) -> bool {
 pub(super) fn card_topmost(key: &str, cx: &App) -> bool {
     cx.try_global::<CardsRuntime>()
         .and_then(|rt| rt.state.cards.get(key))
-        .map_or(true, |entry| entry.topmost)
+        .is_none_or(|entry| entry.topmost)
 }
 
 pub(super) fn effective_topmost(key: &str, bounds: PinBounds, cx: &App) -> bool {
@@ -113,7 +112,8 @@ pub(super) fn cards_hidden(cx: &App) -> bool {
 }
 
 pub(super) fn show_card(window: &mut Window, cx: &mut App) {
-    if platform::pin_bounds(window).is_ok_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
+    if platform::pin_bounds(window)
+        .is_ok_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
     {
         recover_card_bounds(window, cx);
         WindowHost::show(window, cx);
@@ -121,9 +121,7 @@ pub(super) fn show_card(window: &mut Window, cx: &mut App) {
 }
 
 pub(super) fn is_minimized(window: &Window) -> bool {
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(platform::hwnd(window)) != 0
-    }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(platform::hwnd(window)) != 0 }
 }
 
 fn recover_card_bounds(window: &mut Window, cx: &mut App) {
@@ -150,9 +148,12 @@ pub(super) fn toggle_cards(cx: &mut App) {
     }
     runtime.hidden = !runtime.hidden;
     let hidden = runtime.hidden;
-    let handles: Vec<_> = runtime.windows.iter()
+    let handles: Vec<_> = runtime
+        .windows
+        .iter()
         .filter(|(key, _)| !key.starts_with("note:"))
-        .map(|(_, handle)| *handle).collect();
+        .map(|(_, handle)| *handle)
+        .collect();
     super::note_cards::sync_visibility(true, cx);
     for handle in handles {
         let _ = handle.update(cx, |_, window, cx| {
@@ -186,11 +187,14 @@ fn save_layout(cx: &mut App) {
         if let Some(previous) = previous {
             previous.await;
         }
-        if let Err(error) = clipboard::data_directory()
+        if let Err(error) = crate::storage::data_directory()
             .map_err(Into::into)
             .and_then(|directory| state.save(&directory))
         {
-            eprintln!("Could not save desktop cards: {error}");
+            platform::show_startup_message(crate::i18n::tr_format!(
+                "无法保存桌面卡片布局：{error}",
+                "Could not save desktop card layout: {error}"
+            ));
         }
     });
     cx.global_mut::<CardsRuntime>().pending_save = Some(pending);
@@ -207,7 +211,7 @@ pub(super) fn saved_bounds(kind: &CardKind, cx: &App) -> Option<PinBounds> {
 }
 
 fn update_fullscreen(windows: &mut HashMap<DisplayId, usize>) {
-    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
@@ -228,13 +232,16 @@ fn update_fullscreen(windows: &mut HashMap<DisplayId, usize>) {
     }
 }
 
-pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) {
+pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) -> Result<(), String> {
     let mut fullscreen = HashMap::new();
     update_fullscreen(&mut fullscreen);
-    let state = clipboard::data_directory()
-        .ok()
-        .and_then(|d| DesktopCardsState::read(&d).ok())
-        .unwrap_or_default();
+    let directory = crate::storage::data_directory().map_err(|error| error.to_string())?;
+    let state = DesktopCardsState::read(&directory).map_err(|error| {
+        format!(
+            "{}: {error}",
+            directory.join("desktop-cards.json").display()
+        )
+    })?;
     cx.set_global(CardsRuntime {
         state,
         hidden: false,
@@ -307,6 +314,7 @@ pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) {
         }
     });
     WindowHost::hold(owner, watch, cx);
+    Ok(())
 }
 
 pub(crate) fn record_card(
@@ -322,17 +330,13 @@ pub(crate) fn record_card(
     let key = kind.key();
     let rt = cx.global::<CardsRuntime>();
     let handle = window.window_handle();
-    let saved_topmost = rt
-        .state
-        .cards
-        .get(&key)
-        .map_or_else(
-            || match &kind {
-                CardKind::Note { id } => super::note_capsules::is_topmost(*id, cx),
-                _ => true,
-            },
-            |entry| entry.topmost,
-        );
+    let saved_topmost = rt.state.cards.get(&key).map_or_else(
+        || match &kind {
+            CardKind::Note { id } => super::note_capsules::is_topmost(*id, cx),
+            _ => true,
+        },
+        |entry| entry.topmost,
+    );
     let topmost = saved_topmost && cards_topmost(bounds, cx);
     if rt.windows.get(&key).map(|old| old.window_id()) != Some(handle.window_id())
         || rt

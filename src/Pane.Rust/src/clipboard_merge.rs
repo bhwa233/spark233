@@ -6,14 +6,14 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 
-pub fn merge(history: &History, selection: &[i64]) -> clipboard::Result<Option<i64>> {
+pub fn merge(history: &History, selection: &[i64]) -> crate::storage::Result<Option<i64>> {
     if selection.len() < 2 {
         return Err(io::Error::other("Select at least two entries").into());
     }
     let selected = selection
         .iter()
         .map(|&id| history.content(id, false))
-        .collect::<clipboard::Result<Vec<_>>>()?;
+        .collect::<crate::storage::Result<Vec<_>>>()?;
     let content = if selected
         .iter()
         .any(|item| matches!(item, Content::Files { .. }))
@@ -25,7 +25,7 @@ pub fn merge(history: &History, selection: &[i64]) -> clipboard::Result<Option<i
     history.record(&content, None, clipboard::RecordMode::SeparateText)
 }
 
-fn merge_files(selected: Vec<Content>) -> clipboard::Result<Content> {
+fn merge_files(selected: Vec<Content>) -> crate::storage::Result<Content> {
     let mut seen = HashSet::new();
     let mut display = Vec::new();
     let mut paths = Vec::new();

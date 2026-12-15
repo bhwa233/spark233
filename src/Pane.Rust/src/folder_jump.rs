@@ -1,4 +1,4 @@
-use crate::{clipboard, platform, settings::HotkeySpec, storage};
+use crate::{platform, settings::HotkeySpec, storage};
 use std::{
     cell::RefCell,
     ffi::{OsString, c_void},
@@ -86,7 +86,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn read(data: &Path) -> clipboard::Result<Self> {
+    pub fn read(data: &Path) -> crate::storage::Result<Self> {
         match fs::read(data.join("folder-jump.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -94,7 +94,7 @@ impl Settings {
         }
     }
 
-    pub fn write(self, data: &Path) -> clipboard::Result<()> {
+    pub fn write(self, data: &Path) -> crate::storage::Result<()> {
         fs::create_dir_all(data)?;
         storage::write_atomic(&data.join("folder-jump.json"), &serde_json::to_vec(&self)?)?;
         Ok(())
@@ -115,7 +115,7 @@ pub struct Native {
 static EVENTS: Mutex<Option<async_channel::Sender<Event>>> = Mutex::new(None);
 
 impl Native {
-    pub fn start() -> clipboard::Result<(Self, async_channel::Receiver<Event>)> {
+    pub fn start() -> crate::storage::Result<(Self, async_channel::Receiver<Event>)> {
         let program = std::env::current_exe()?;
         let root = program
             .parent()
@@ -123,7 +123,7 @@ impl Native {
         Self::start_from(&root.join("Pane.Native.dll"))
     }
 
-    fn start_from(path: &Path) -> clipboard::Result<(Self, async_channel::Receiver<Event>)> {
+    fn start_from(path: &Path) -> crate::storage::Result<(Self, async_channel::Receiver<Event>)> {
         type Start = unsafe extern "C" fn(Trigger) -> *mut c_void;
         let lib = unsafe { libloading::Library::new(path) }?;
         let (start, stop, apply, entries, jump, auto, navigate) = unsafe {

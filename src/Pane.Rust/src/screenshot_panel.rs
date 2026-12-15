@@ -58,7 +58,11 @@ impl ScreenshotPanel {
             let key = &event.keystroke;
             let escape = key.key == "escape" && key.modifiers == Modifiers::default();
             let close = key.key == "w"
-                && key.modifiers == (Modifiers { control: true, ..Modifiers::default() });
+                && key.modifiers
+                    == (Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    });
             if window.window_handle().window_id() == window_id && (escape || close) {
                 app::dismiss(window, cx, true);
                 window.prevent_default();
@@ -86,6 +90,11 @@ impl ScreenshotPanel {
     }
 
     pub fn recognize(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        if !app::host_settings(cx).module_enabled(crate::settings::ModuleId::Screenshots) {
+            self.error = Some(crate::i18n::tr("截图模块已停用", "Screenshots are disabled").into());
+            cx.notify();
+            return;
+        }
         if self.operation.is_some() || self.capture.is_some() {
             return;
         }
@@ -120,7 +129,7 @@ impl ScreenshotPanel {
     fn history_action(&mut self, action: HistoryAction, window: &Window, cx: &mut Context<Self>) {
         self.error = None;
         let job = cx.background_spawn(async move {
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             match action {
                 HistoryAction::List => Ok(HistoryUpdate::List(ocr_history::list(&data)?)),
                 HistoryAction::Archive(original) => {
@@ -139,7 +148,7 @@ impl ScreenshotPanel {
             }
         });
         self.operation = Some(cx.spawn_in(window, async move |view, cx| {
-            let update: clipboard::Result<HistoryUpdate> = job.await;
+            let update: crate::storage::Result<HistoryUpdate> = job.await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |view, cx| {
                     view.operation = None;
@@ -233,7 +242,7 @@ impl ScreenshotPanel {
                     return Ok(None);
                 };
                 cx.background_spawn(async move {
-                    let data = clipboard::data_directory()?;
+                    let data = crate::storage::data_directory()?;
                     if restore {
                         ocr_history::restore(&data, &target)?;
                         Ok(Some(ocr_history::list(&data)?))
@@ -244,7 +253,7 @@ impl ScreenshotPanel {
                 })
                 .await
             };
-            let result: clipboard::Result<Option<Vec<ocr_history::Entry>>> = transfer.await;
+            let result: crate::storage::Result<Option<Vec<ocr_history::Entry>>> = transfer.await;
             let _ = view.update(cx, |view, cx| {
                 view.operation = None;
                 match result {
@@ -320,7 +329,7 @@ impl ScreenshotPanel {
         self.error = None;
         let removed = id.clone();
         let job = cx.background_spawn(async move {
-            screenshots::remove(&clipboard::data_directory()?, &removed)
+            screenshots::remove(&crate::storage::data_directory()?, &removed)
         });
         self.operation = Some(cx.spawn(async move |view, cx| {
             let result = job.await;
@@ -338,7 +347,7 @@ impl ScreenshotPanel {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let job =
-            cx.background_spawn(async { screenshots::history(&clipboard::data_directory()?) });
+            cx.background_spawn(async { screenshots::history(&crate::storage::data_directory()?) });
         self.load = Some(cx.spawn(async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |view, cx| {
@@ -356,7 +365,20 @@ impl ScreenshotPanel {
         cx.notify();
     }
 
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancel_capture {
+            cancel.store(true, Ordering::Release);
+        }
+        self.recognizing = None;
+        cx.notify();
+    }
+
     pub fn capture(&mut self, editing: Option<String>, window: &Window, cx: &mut Context<Self>) {
+        if !app::host_settings(cx).module_enabled(crate::settings::ModuleId::Screenshots) {
+            self.error = Some(crate::i18n::tr("截图模块已停用", "Screenshots are disabled").into());
+            cx.notify();
+            return;
+        }
         if self.capture.is_some() || self.recognizing.is_some() || self.operation.is_some() {
             return;
         }
@@ -366,7 +388,7 @@ impl ScreenshotPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_capture = Some(cancel.clone());
         let job = cx.background_spawn(async move {
-            screenshots::Session::start(clipboard::data_directory()?, editing)?
+            screenshots::Session::start(crate::storage::data_directory()?, editing)?
                 .finish(timer, offers, cancel)
                 .await
         });
@@ -375,7 +397,16 @@ impl ScreenshotPanel {
             while let Ok(request) = requests.recv().await {
                 let _ = view.update(cx, |view, cx| match request {
                     screenshots::PinOffer::Show(image, bounds, response) => {
-                        let result = app::screenshot_cards::show(image, bounds, cx);
+                        let result = if app::host_settings(cx)
+                            .module_enabled(crate::settings::ModuleId::Screenshots)
+                        {
+                            app::screenshot_cards::show(image, bounds, cx)
+                        } else {
+                            Err(
+                                crate::i18n::tr("截图模块已停用", "Screenshots are disabled")
+                                    .into(),
+                            )
+                        };
                         let _ = response.try_send(result);
                     }
                     screenshots::PinOffer::Close(id) => app::screenshot_cards::close(&id, cx),
@@ -393,6 +424,8 @@ impl ScreenshotPanel {
                     view.capture = None;
                     view.cancel_capture = None;
                     view.pin_watcher = None;
+                    let enabled = app::host_settings(cx)
+                        .module_enabled(crate::settings::ModuleId::Screenshots);
                     match result {
                         Ok(Some(capture)) => {
                             let image = capture.image;
@@ -408,12 +441,12 @@ impl ScreenshotPanel {
                             if image.editable {
                                 app::screenshot_cards::update(&image, cx);
                             }
-                            if capture.recognize {
+                            if capture.recognize && enabled {
                                 app::show_screenshot_window(window, cx);
                                 view.recognize(image.path, window, cx);
                             }
                             let cleanup = cx.background_spawn(async {
-                                screenshots::trim_unpinned(&clipboard::data_directory()?)
+                                screenshots::trim_unpinned(&crate::storage::data_directory()?)
                             });
                             cx.spawn(async move |view, cx| {
                                 let result = cleanup.await;
@@ -429,13 +462,15 @@ impl ScreenshotPanel {
                             return;
                         }
                         Ok(None) => {
-                            if restore_on_cancel {
+                            if restore_on_cancel && enabled {
                                 app::show_screenshot_window(window, cx);
                             }
                         }
                         Err(error) => {
                             view.error = Some(error.to_string());
-                            app::show_screenshot_window(window, cx);
+                            if enabled {
+                                app::show_screenshot_window(window, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -461,9 +496,14 @@ impl Render for ScreenshotPanel {
 }
 
 impl ScreenshotPanel {
-    fn recognition_view(&mut self, window: &mut Window, cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
-            let archived = self.archived.as_ref().map(|(id, _)| *id);
-            return crate::ui::form_with_tab_navigation()
+    fn recognition_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        busy: bool,
+    ) -> impl IntoElement {
+        let archived = self.archived.as_ref().map(|(id, _)| *id);
+        crate::ui::form_with_tab_navigation()
                 .size_full()
                 .bg(cx.theme().background)
                 .flex()
@@ -692,111 +732,108 @@ impl ScreenshotPanel {
                 })
                 .when_some(self.error.clone(), |pane, error| {
                     pane.child(div().text_sm().child(error))
-                });
-        }
-    fn ocr_history_view(&self, entries: &[ocr_history::Entry], cx: &mut Context<Self>, busy: bool) -> impl IntoElement {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("back-to-screenshot-history")
-                                .icon(IconName::ArrowLeft)
-                                .ghost()
-                                .tooltip(crate::i18n::tr("返回截图", "Back to screenshots"))
-                                .accessibility_label(crate::i18n::tr(
-                                    "返回截图",
-                                    "Back to screenshots",
-                                ))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ocr_history = None;
-                                    this.error = None;
-                                    this.reload(cx);
-                                })),
-                        )
-                        .child(
+                })
+    }
+    fn ocr_history_view(
+        &self,
+        entries: &[ocr_history::Entry],
+        cx: &mut Context<Self>,
+        busy: bool,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("back-to-screenshot-history")
+                            .icon(IconName::ArrowLeft)
+                            .ghost()
+                            .tooltip(crate::i18n::tr("返回截图", "Back to screenshots"))
+                            .accessibility_label(crate::i18n::tr("返回截图", "Back to screenshots"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ocr_history = None;
+                                this.error = None;
+                                this.reload(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(crate::i18n::tr("OCR 历史", "OCR history")),
+                    )
+                    .child(
+                        Button::new("backup-ocr")
+                            .icon(IconName::Download)
+                            .ghost()
+                            .tooltip(crate::i18n::tr("备份 OCR 历史", "Back up OCR history"))
+                            .accessibility_label(crate::i18n::tr(
+                                "备份 OCR 历史",
+                                "Back up OCR history",
+                            ))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.transfer_ocr_backup(false, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("restore-ocr")
+                            .icon(IconName::Upload)
+                            .ghost()
+                            .tooltip(crate::i18n::tr(
+                                "从备份替换 OCR 历史",
+                                "Replace OCR history from backup",
+                            ))
+                            .accessibility_label(crate::i18n::tr(
+                                "从备份替换 OCR 历史",
+                                "Replace OCR history from backup",
+                            ))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.transfer_ocr_backup(true, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ocr-archive-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .children(entries.iter().map(|entry| {
+                        let id = entry.id;
+                        Button::new(("archived-ocr-result", id as usize))
+                            .label(entry.label.clone())
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.history_action(HistoryAction::Open(id), window, cx);
+                            }))
+                    }))
+                    .when(entries.is_empty(), |pane| {
+                        pane.child(
                             div()
-                                .flex_1()
-                                .child(crate::i18n::tr("OCR 历史", "OCR history")),
+                                .id("ocr-history-empty")
+                                .role(Role::Status)
+                                .aria_label(crate::i18n::tr("没有归档结果", "No archived results"))
+                                .child(crate::i18n::tr("没有归档结果", "No archived results")),
                         )
-                        .child(
-                            Button::new("backup-ocr")
-                                .icon(IconName::Download)
-                                .ghost()
-                                .tooltip(crate::i18n::tr("备份 OCR 历史", "Back up OCR history"))
-                                .accessibility_label(crate::i18n::tr(
-                                    "备份 OCR 历史",
-                                    "Back up OCR history",
-                                ))
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.transfer_ocr_backup(false, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("restore-ocr")
-                                .icon(IconName::Upload)
-                                .ghost()
-                                .tooltip(crate::i18n::tr(
-                                    "从备份替换 OCR 历史",
-                                    "Replace OCR history from backup",
-                                ))
-                                .accessibility_label(crate::i18n::tr(
-                                    "从备份替换 OCR 历史",
-                                    "Replace OCR history from backup",
-                                ))
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.transfer_ocr_backup(true, cx)
-                                    }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("ocr-archive-list")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .children(entries.iter().map(|entry| {
-                            let id = entry.id;
-                            Button::new(("archived-ocr-result", id as usize))
-                                .label(entry.label.clone())
-                                .ghost()
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.history_action(HistoryAction::Open(id), window, cx);
-                                }))
-                        }))
-                        .when(entries.is_empty(), |pane| {
-                            pane.child(
-                                div()
-                                    .id("ocr-history-empty")
-                                    .role(Role::Status)
-                                    .aria_label(crate::i18n::tr(
-                                        "没有归档结果",
-                                        "No archived results",
-                                    ))
-                                    .child(crate::i18n::tr("没有归档结果", "No archived results")),
-                            )
-                        }),
-                )
-                .when_some(self.error.clone(), |pane, error| {
-                    pane.child(div().text_sm().child(error))
-                });
-        }
+                    }),
+            )
+            .when_some(self.error.clone(), |pane, error| {
+                pane.child(div().text_sm().child(error))
+            })
+    }
     fn history_view(
         &mut self,
         window: &Window,

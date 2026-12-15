@@ -170,7 +170,12 @@ pub struct HoverRegionWorker {
 
 impl HoverRegionWorker {
     /// Starts the worker and snapshots UIA windows before the capture overlay appears.
-    pub fn start(virtual_left: i32, virtual_top: i32, virtual_width: u32, virtual_height: u32) -> Self {
+    pub fn start(
+        virtual_left: i32,
+        virtual_top: i32,
+        virtual_width: u32,
+        virtual_height: u32,
+    ) -> Self {
         let shared = Arc::new(HoverShared {
             pending: Mutex::new(None),
             wake: Condvar::new(),
@@ -219,8 +224,13 @@ impl HoverRegionWorker {
                         HitTestMode::UiElement,
                         &control,
                         &mut |partial: &[ElementRect]| {
-                            progress_rects =
-                                convert_rects(partial, virtual_left, virtual_top, virtual_width, virtual_height);
+                            progress_rects = convert_rects(
+                                partial,
+                                virtual_left,
+                                virtual_top,
+                                virtual_width,
+                                virtual_height,
+                            );
                         },
                     );
                     if cancel() {
@@ -230,7 +240,13 @@ impl HoverRegionWorker {
                         Ok(result) => result
                             .path
                             .map(|path| {
-                                convert_rects(&path, virtual_left, virtual_top, virtual_width, virtual_height)
+                                convert_rects(
+                                    &path,
+                                    virtual_left,
+                                    virtual_top,
+                                    virtual_width,
+                                    virtual_height,
+                                )
                             })
                             .unwrap_or(progress_rects),
                         Err(_) => Vec::new(),

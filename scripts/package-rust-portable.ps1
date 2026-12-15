@@ -7,7 +7,14 @@ $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 $out = Join-Path $root $OutDir
 $crate = Join-Path $root "src/Pane.Rust"
-$target = Join-Path $crate "target"
+Push-Location $root
+try {
+    $metadata = & cargo metadata --no-deps --format-version 1 --locked --manifest-path (Join-Path $crate 'Cargo.toml') | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'Cannot locate Cargo build output.' }
+    $target = $metadata.target_directory
+} finally {
+    Pop-Location
+}
 $native = (Resolve-Path -LiteralPath $NativePayloadRoot).Path
 $requiredNativeFiles = @(
     "Pane.Native.dll",
@@ -40,9 +47,9 @@ if ($embedded -cne "payloadSha256=$trafficHash") {
 }
 
 if (-not $NoBuild) {
-    Push-Location $crate
+    Push-Location $root
     try {
-        & cargo build --release --locked --target-dir $target
+        & cargo build --release --locked -p spark233 --target-dir $target
         if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed" }
     } finally {
         Pop-Location

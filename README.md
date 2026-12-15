@@ -4,19 +4,24 @@ spark233 是基于 Rust 和 GPUI Kit 的 Windows x64 工具箱，集成应用启
 
 本仓库从 Pane 的 Rust 版本独立导入，包含基线提交及导入时工作区中的 spark233 改动。 [导入基线](https://github.com/bhwa233/Pane/tree/583e371b1ddab05f0b9a8ca83c6222b14799ca04) · [Pane 上游](https://github.com/LBEILC/Pane)
 
+当前产品范围以源码中的入口为准。外部插件的安装、执行与 RPC 运行时仅在测试构建中启用，正式构建保留清单、权限及设置同步支持，尚未提供插件运行入口。鼠标手势已取消，历史迁移文档中的相关计划不代表当前能力。开发与验收状态见 [开发清单](docs/rust-workspace-clippy-todo.md)。
+
 ## 构建和运行
 
 安装 Rustup、PowerShell 7、Visual Studio C++ 桌面开发组件和 Windows SDK。在 x64 Visual Studio Developer PowerShell 中，从仓库根目录执行以下命令。Rustup 会读取项目的工具链锁定文件。
 
 ```powershell
-Push-Location src/Pane.Rust
-cargo build --release --locked
-cargo test --release --locked
-Pop-Location
+cargo build --workspace --release --locked
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo lint
 ./scripts/build-native.ps1
-Copy-Item ./out/native-payload/Pane.Native.dll ./src/Pane.Rust/target/release/
-./src/Pane.Rust/target/release/spark233.exe
+Copy-Item ./out/native-payload/Pane.Native.dll ./target/release/
+./src/Pane.Capture/build.ps1 -StageDirectory ./target/release/NativeCapture
+./target/release/spark233.exe
 ```
+
+根 Cargo 工作区包含主程序和独立截图工具，共用 Rust 1.100.1、锁文件及 `target` 目录。根发布配置统一使用 Thin LTO。截图构建脚本负责将 `ScreenCapture.exe` 和许可文件放入 `NativeCapture`，便携包仍需完整的原生组件暂存目录。`cargo metadata --no-deps --format-version 1 --locked` 可查看当前产物目录，打包脚本也据此定位，支持已有的 `CARGO_TARGET_DIR` 配置。
 
 用 `Alt+Space` 打开启动器，`Alt+V` 打开剪贴板历史。托盘菜单提供其他功能入口。 [快捷键和数据目录](src/Pane.Rust/README.md)
 

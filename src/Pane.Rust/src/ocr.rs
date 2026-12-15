@@ -1,4 +1,3 @@
-use crate::clipboard;
 use image::{DynamicImage, imageops::FilterType};
 use std::io;
 use std::path::Path;
@@ -72,7 +71,7 @@ impl Recognition {
     }
 }
 
-pub async fn from_path(path: &Path) -> clipboard::Result<Recognition> {
+pub async fn from_path(path: &Path) -> crate::storage::Result<Recognition> {
     let preview = preview(std::fs::read(path)?)?;
     let source = image::load_from_memory(&preview.bytes)?;
     let exe = std::env::current_exe()?;
@@ -98,14 +97,14 @@ pub async fn from_path(path: &Path) -> clipboard::Result<Recognition> {
     })
 }
 
-fn windows_recognize(source: DynamicImage) -> clipboard::Result<Vec<Line>> {
+fn windows_recognize(source: DynamicImage) -> crate::storage::Result<Vec<Line>> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let result = windows_ocr(source);
     unsafe { RoUninitialize() };
     result
 }
 
-async fn native(source: &DynamicImage, directory: &Path) -> clipboard::Result<Vec<Line>> {
+async fn native(source: &DynamicImage, directory: &Path) -> crate::storage::Result<Vec<Line>> {
     let program = directory.join("ImageReader.exe");
     if !program.try_exists()? {
         return Err(io::Error::new(io::ErrorKind::NotFound, "ImageReader is missing").into());
@@ -219,7 +218,7 @@ impl NativeFragment {
     }
 }
 
-pub fn preview(bytes: Vec<u8>) -> clipboard::Result<Arc<gpui_kit::Image>> {
+pub fn preview(bytes: Vec<u8>) -> crate::storage::Result<Arc<gpui_kit::Image>> {
     let format = image::guess_format(&bytes)?;
     let preview = match format {
         image::ImageFormat::Png => gpui_kit::ImageFormat::Png,
@@ -233,7 +232,7 @@ pub fn preview(bytes: Vec<u8>) -> clipboard::Result<Arc<gpui_kit::Image>> {
     Ok(Arc::new(gpui_kit::Image::from_bytes(preview, bytes)))
 }
 
-fn windows_ocr(source: DynamicImage) -> clipboard::Result<Vec<Line>> {
+fn windows_ocr(source: DynamicImage) -> crate::storage::Result<Vec<Line>> {
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .or_else(|_| {
             let languages = OcrEngine::AvailableRecognizerLanguages()?;

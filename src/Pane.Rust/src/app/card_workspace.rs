@@ -1,6 +1,6 @@
 use super::{Mode, WindowHost};
 use crate::{
-    clipboard, notes,
+    notes,
     notes::service::{CardNote, Command},
     notes_panel::{AUTOSAVE_DELAY, HISTORY_INTERVAL},
     platform,
@@ -296,13 +296,13 @@ enum Item {
 }
 
 impl Item {
-    fn catalog(cx: &App) -> clipboard::Result<BTreeMap<String, Self>> {
+    fn catalog(cx: &App) -> crate::storage::Result<BTreeMap<String, Self>> {
         let mut catalog = BTreeMap::from([
             ("clipboard".to_owned(), Self::Clipboard),
             ("translation".to_owned(), Self::Translation),
             ("traffic".to_owned(), Self::Traffic),
         ]);
-        let data = clipboard::data_directory()?;
+        let data = crate::storage::data_directory()?;
         let settings = super::host_settings(cx);
         if settings.module_enabled(ModuleId::Notes) {
             let db = notes::open(&data.join("notes.sqlite3"))?;
@@ -369,16 +369,16 @@ struct Position {
 struct Layout(BTreeMap<String, Position>);
 
 impl Layout {
-    fn read() -> clipboard::Result<Self> {
-        match fs::read(clipboard::data_directory()?.join("card-workspace.json")) {
+    fn read() -> crate::storage::Result<Self> {
+        match fs::read(crate::storage::data_directory()?.join("card-workspace.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn save(&self) -> clipboard::Result<()> {
-        let data = clipboard::data_directory()?;
+    fn save(&self) -> crate::storage::Result<()> {
+        let data = crate::storage::data_directory()?;
         fs::create_dir_all(&data)?;
         storage::write_atomic(
             &data.join("card-workspace.json"),
@@ -513,7 +513,7 @@ impl Workspace {
         self.creating_note = true;
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let result: clipboard::Result<notes::Note> = response
+            let result: crate::storage::Result<notes::Note> = response
                 .recv()
                 .await
                 .map_err(Into::into)
@@ -639,7 +639,7 @@ impl WorkspaceNote {
         }
         let previous = std::mem::replace(&mut self.submitted, body.clone());
         cx.spawn(async move |view, cx| {
-            let result: clipboard::Result<Option<i64>> = response
+            let result: crate::storage::Result<Option<i64>> = response
                 .recv()
                 .await
                 .map_err(Into::into)

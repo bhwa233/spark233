@@ -1,4 +1,3 @@
-use crate::clipboard;
 use icu_normalizer::ComposingNormalizer;
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -24,7 +23,7 @@ pub fn path(data: &Path) -> PathBuf {
     data.join("DictionaryData").join("ecdict.sqlite")
 }
 
-fn open(path: &Path) -> clipboard::Result<Connection> {
+fn open(path: &Path) -> crate::storage::Result<Connection> {
     if !path.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -48,7 +47,7 @@ fn open(path: &Path) -> clipboard::Result<Connection> {
     Ok(db)
 }
 
-pub fn find(path: &Path, input: &str) -> clipboard::Result<Vec<Entry>> {
+pub fn find(path: &Path, input: &str) -> crate::storage::Result<Vec<Entry>> {
     let normalizer = ComposingNormalizer::new_nfkc();
     let term = normalizer.normalize(input).trim().to_lowercase();
     if term.is_empty() {
@@ -97,7 +96,7 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-pub fn import(data: &Path, source: &Path) -> clipboard::Result<()> {
+pub fn import(data: &Path, source: &Path) -> crate::storage::Result<()> {
     let destination = path(data);
     let parent = destination
         .parent()
@@ -219,7 +218,7 @@ fn extract_sqlite_from_zip(zip_path: &Path, out: &mut std::fs::File) -> io::Resu
     ))
 }
 
-fn history_db(data: &Path) -> clipboard::Result<Connection> {
+fn history_db(data: &Path) -> crate::storage::Result<Connection> {
     std::fs::create_dir_all(data)?;
     let db = Connection::open(data.join("dictionary-history.sqlite3"))?;
     db.execute_batch(
@@ -230,7 +229,7 @@ fn history_db(data: &Path) -> clipboard::Result<Connection> {
     Ok(db)
 }
 
-pub fn history(data: &Path) -> clipboard::Result<Vec<String>> {
+pub fn history(data: &Path) -> crate::storage::Result<Vec<String>> {
     let db = history_db(data)?;
     let mut query = db.prepare("SELECT word FROM dictionary_history ORDER BY sequence DESC")?;
     Ok(query
@@ -238,7 +237,7 @@ pub fn history(data: &Path) -> clipboard::Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn remember(data: &Path, word: &str) -> clipboard::Result<()> {
+pub fn remember(data: &Path, word: &str) -> crate::storage::Result<()> {
     let mut db = history_db(data)?;
     let tx = db.transaction()?;
     tx.execute(
@@ -256,7 +255,7 @@ pub fn remember(data: &Path, word: &str) -> clipboard::Result<()> {
     Ok(())
 }
 
-pub fn remove_history(data: &Path, word: Option<&str>) -> clipboard::Result<()> {
+pub fn remove_history(data: &Path, word: Option<&str>) -> crate::storage::Result<()> {
     let db = history_db(data)?;
     if let Some(word) = word {
         db.execute("DELETE FROM dictionary_history WHERE word=?1", [word])?;

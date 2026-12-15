@@ -1,4 +1,3 @@
-use crate::clipboard;
 use crate::notes::{self, Attachment, Draft, Note, Version};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +12,7 @@ pub enum CardNote {
 pub enum Command {
     FinishQuit,
     List(bool),
+    Refresh(bool),
     Save(Option<i64>, Draft, bool),
     Metadata(i64, Draft),
     Recycle(i64, bool),
@@ -27,16 +27,16 @@ pub enum Command {
         String,
         bool,
         Option<Vec<u8>>,
-        async_channel::Sender<crate::clipboard::Result<Option<i64>>>,
+        async_channel::Sender<crate::storage::Result<Option<i64>>>,
     ),
     CardLayout(i64, Option<crate::screenshots::PinBounds>),
-    CreateNote(Draft, async_channel::Sender<crate::clipboard::Result<Note>>),
-    UnpinCard(i64, async_channel::Sender<crate::clipboard::Result<()>>),
+    CreateNote(Draft, async_channel::Sender<crate::storage::Result<Note>>),
+    UnpinCard(i64, async_channel::Sender<crate::storage::Result<()>>),
     ReadReminder(i64),
     SetReminder(i64, Option<i64>),
     LoadAttachments(i64),
     AddAttachment(i64, PathBuf),
-    RemoveAttachment(i64, i64),
+    RemoveAttachment(i64, Attachment),
 }
 
 pub enum Response {
@@ -51,31 +51,32 @@ pub enum Response {
     Attachments(i64, Vec<Attachment>),
 }
 
-pub(crate) fn execute(directory: &Path, command: &Command) -> clipboard::Result<Response> {
+pub(crate) fn execute(directory: &Path, command: &Command) -> crate::storage::Result<Response> {
     std::fs::create_dir_all(directory)?;
     let mut db = notes::open(&directory.join("notes.sqlite3"))?;
+    if let Some(credentials) = crate::sync::StoredCredentials::read(directory)? {
+        notes::track_sync(&db, &credentials.context_id())?;
+    }
     match command {
         Command::FinishQuit => unreachable!(),
-        Command::List(deleted) => Ok(Response::Notes(notes::list(&db, *deleted)?)),
+        Command::List(deleted) | Command::Refresh(deleted) => {
+            Ok(Response::Notes(notes::list(&db, *deleted)?))
+        }
         Command::Save(id, draft, checkpoint) => {
             let id = notes::save(&mut db, *id, draft, *checkpoint)?;
-            enqueue_note_sync(directory, &db, id, false);
             Ok(Response::Saved(id, notes::list(&db, false)?))
         }
         Command::Metadata(id, draft) => {
             notes::save_metadata(&db, *id, draft)?;
-            enqueue_note_sync(directory, &db, *id, false);
             Ok(Response::Saved(*id, notes::list(&db, false)?))
         }
         Command::Recycle(id, deleted) => {
             notes::set_deleted(&db, *id, *deleted)?;
-            enqueue_note_sync(directory, &db, *id, *deleted);
             Ok(Response::Notes(notes::list(&db, !*deleted)?))
         }
         Command::History(id) => Ok(Response::Versions(notes::versions(&db, *id)?)),
         Command::Restore(id, version, expected) => {
             notes::restore(&mut db, *id, *version, expected)?;
-            enqueue_note_sync(directory, &db, *id, false);
             Ok(Response::Notes(notes::list(&db, false)?))
         }
         Command::Import(paths) => {
@@ -131,13 +132,16 @@ pub(crate) fn execute(directory: &Path, command: &Command) -> clipboard::Result<
                 saved.store(id, Ordering::Release);
                 id
             } else {
-                notes::save_body(&mut db, existing, title.as_deref(), body, *checkpoint)?;
-                if let Some(bytes) = image {
-                    notes::add_attachment_bytes(directory, &db, existing, "png", bytes)?;
-                }
+                notes::save_body(
+                    &mut db,
+                    existing,
+                    title.as_deref(),
+                    body,
+                    *checkpoint,
+                    image.as_deref().map(|bytes| (directory, bytes)),
+                )?;
                 existing
             };
-            enqueue_note_sync(directory, &db, id, false);
             Ok(Response::CardSaved(Some(id), notes::list(&db, false)?))
         }
         Command::CardLayout(id, bounds) => {
@@ -146,7 +150,6 @@ pub(crate) fn execute(directory: &Path, command: &Command) -> clipboard::Result<
         }
         Command::CreateNote(draft, _) => {
             let id = notes::save(&mut db, None, draft, false)?;
-            enqueue_note_sync(directory, &db, id, false);
             Ok(Response::Saved(id, notes::list(&db, false)?))
         }
         Command::UnpinCard(id, _) => {
@@ -165,8 +168,8 @@ pub(crate) fn execute(directory: &Path, command: &Command) -> clipboard::Result<
             notes::add_attachment(directory, &db, *id, source)?;
             Ok(Response::Attachments(*id, notes::attachments(&db, *id)?))
         }
-        Command::RemoveAttachment(note_id, attachment_id) => {
-            notes::remove_attachment(&db, *attachment_id)?;
+        Command::RemoveAttachment(note_id, attachment) => {
+            notes::remove_attachment(&db, *note_id, attachment)?;
             Ok(Response::Attachments(
                 *note_id,
                 notes::attachments(&db, *note_id)?,
@@ -175,8 +178,8 @@ pub(crate) fn execute(directory: &Path, command: &Command) -> clipboard::Result<
     }
 }
 
-pub(crate) fn active_note(id: i64) -> clipboard::Result<Note> {
-    let db = notes::open(&clipboard::data_directory()?.join("notes.sqlite3"))?;
+pub(crate) fn active_note(id: i64) -> crate::storage::Result<Note> {
+    let db = notes::open(&crate::storage::data_directory()?.join("notes.sqlite3"))?;
     Ok(db.query_row(
         "SELECT id, title, body, category FROM notes WHERE id = ?1 AND deleted = 0",
         [id],
@@ -186,9 +189,9 @@ pub(crate) fn active_note(id: i64) -> clipboard::Result<Note> {
 
 pub(crate) fn capsule_titles(
     ids: &[i64],
-) -> clipboard::Result<std::collections::HashMap<i64, (String, String)>> {
+) -> crate::storage::Result<std::collections::HashMap<i64, (String, String)>> {
     use rusqlite::OptionalExtension;
-    let db = notes::open(&clipboard::data_directory()?.join("notes.sqlite3"))?;
+    let db = notes::open(&crate::storage::data_directory()?.join("notes.sqlite3"))?;
     let mut query = db.prepare("SELECT title, body FROM notes WHERE id = ?1 AND deleted = 0")?;
     let mut items = std::collections::HashMap::new();
     for &id in ids {
@@ -211,40 +214,10 @@ pub(crate) fn capsule_titles(
     Ok(items)
 }
 
-pub(crate) fn restore_cards() -> clipboard::Result<Vec<(Note, crate::screenshots::PinBounds)>> {
-    let db = notes::open(&clipboard::data_directory()?.join("notes.sqlite3"))?;
+pub(crate) fn restore_cards() -> crate::storage::Result<Vec<(Note, crate::screenshots::PinBounds)>>
+{
+    let db = notes::open(&crate::storage::data_directory()?.join("notes.sqlite3"))?;
     Ok(notes::cards(&db)?)
-}
-
-fn enqueue_note_sync(directory: &Path, db: &rusqlite::Connection, note_id: i64, deleted: bool) {
-    if crate::sync::StoredCredentials::read(directory)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return;
-    }
-    let Ok(sync_id) = notes::ensure_sync_id(db, note_id) else {
-        return;
-    };
-    let Ok(mut store) = crate::sync::SyncStore::open(directory) else {
-        return;
-    };
-    if deleted {
-        let _ = store.enqueue_record("note", &sync_id, "recycled", Some("true"), false);
-        return;
-    }
-    if let Ok(all) = notes::list(db, false)
-        && let Some(note) = all.into_iter().find(|n| n.id == note_id)
-    {
-        let payload = serde_json::json!({
-            "title": note.draft.title,
-            "body": note.draft.body,
-            "category": note.draft.category,
-        })
-        .to_string();
-        let _ = store.enqueue_record("note", &sync_id, "content", Some(&payload), false);
-    }
 }
 
 #[cfg(test)]
@@ -285,7 +258,7 @@ mod tests {
         assert_eq!(notes::cards(&db).unwrap().len(), 1);
         let items = notes::attachments(&db, id).unwrap();
         assert_eq!(items.len(), 2);
-        let remove = Command::RemoveAttachment(id, items[0].id);
+        let remove = Command::RemoveAttachment(id, items[0].clone());
         let Response::Attachments(note_id, remaining) = execute(dir.path(), &remove).unwrap()
         else {
             panic!("expected attachment list");

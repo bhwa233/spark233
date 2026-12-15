@@ -3,7 +3,7 @@ use crate::launcher::{
     commands::{self, SystemCommand},
     state::{QuickLinkHit, WebSearchHit},
 };
-use crate::{ai, clipboard, notes};
+use crate::{ai, notes};
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -23,7 +23,10 @@ pub(crate) enum Row {
         title: String,
         preview: String,
     },
-    App(usize),
+    App {
+        index: usize,
+        id: String,
+    },
     File(crate::files::Hit),
     MoreFiles(i32),
     Image(ImageAction),
@@ -230,7 +233,10 @@ impl Query<'_> {
             rows.push(Row::System(cmd));
         }
         for index in launcher::search_with_state(self.shortcuts, trimmed, self.state) {
-            rows.push(Row::App(index));
+            rows.push(Row::App {
+                index,
+                id: self.shortcuts[index].id(),
+            });
         }
         for (id, title, preview) in self.note_hits {
             rows.push(Row::Note {
@@ -268,6 +274,9 @@ pub(crate) fn selection_after_results(
     let first = (!rows.is_empty()).then_some(0);
     let Some(index) = selected else { return first };
     let position = match previous.get(index)? {
+        Row::App { id, .. } => rows
+            .iter()
+            .position(|row| matches!(row, Row::App { id: next, .. } if next == id)),
         Row::Note { id, .. } => rows
             .iter()
             .position(|row| matches!(row, Row::Note { id: next, .. } if next == id)),
@@ -283,8 +292,8 @@ pub(crate) fn selection_after_results(
     position.or(first)
 }
 
-pub(crate) fn search_notes(trimmed: &str) -> clipboard::Result<Vec<(i64, String, String)>> {
-    let db = notes::open(&clipboard::data_directory()?.join("notes.sqlite3"))?;
+pub(crate) fn search_notes(trimmed: &str) -> crate::storage::Result<Vec<(i64, String, String)>> {
+    let db = notes::open(&crate::storage::data_directory()?.join("notes.sqlite3"))?;
     let needle = trimmed.to_lowercase();
     Ok(notes::list(&db, false)?
         .into_iter()
@@ -325,6 +334,37 @@ mod tests {
         assert_eq!(selection_after_results(&previous, Some(1), &rows), Some(2));
         assert_eq!(selection_after_results(&[], None, &rows), Some(0));
         assert_eq!(selection_after_results(&previous, Some(1), &[]), None);
+    }
+
+    #[test]
+    fn catalog_reordering_keeps_the_selected_application_identity() {
+        let old = [
+            Row::App {
+                index: 0,
+                id: "app-a".into(),
+            },
+            Row::App {
+                index: 1,
+                id: "app-b".into(),
+            },
+        ];
+        let new = [
+            Row::Note {
+                id: 42,
+                title: "Note".into(),
+                preview: String::new(),
+            },
+            Row::App {
+                index: 0,
+                id: "app-b".into(),
+            },
+            Row::App {
+                index: 1,
+                id: "app-a".into(),
+            },
+        ];
+        assert_eq!(selection_after_results(&old, Some(0), &new), Some(2));
+        assert_eq!(selection_after_results(&old, Some(1), &new), Some(1));
     }
 
     #[test]

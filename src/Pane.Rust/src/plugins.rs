@@ -1,4 +1,3 @@
-use crate::clipboard;
 use manifest::Manifest;
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,7 +65,7 @@ impl Plugin {
     }
 }
 
-pub fn list(data: &Path) -> clipboard::Result<Vec<Plugin>> {
+pub fn list(data: &Path) -> crate::storage::Result<Vec<Plugin>> {
     let root = data.join("plugins");
     let items = match fs::read_dir(&root) {
         Ok(items) => items,
@@ -87,7 +86,7 @@ pub fn list(data: &Path) -> clipboard::Result<Vec<Plugin>> {
     Ok(installed)
 }
 
-fn read_plugin(directory: &Path) -> clipboard::Result<Plugin> {
+fn read_plugin(directory: &Path) -> crate::storage::Result<Plugin> {
     let bytes = fs::read(directory.join("manifest.json"))?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     if manifest.id.is_empty()

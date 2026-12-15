@@ -1,6 +1,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=release-version.txt");
-    println!("cargo:rustc-env=SPARK233_RELEASE_VERSION={}", include_str!("release-version.txt").trim());
+    println!(
+        "cargo:rustc-env=SPARK233_RELEASE_VERSION={}",
+        include_str!("release-version.txt").trim()
+    );
     println!("cargo:rerun-if-changed=native/Effect.cpp");
     println!("cargo:rerun-if-changed=native/GlassHost.cpp");
     println!("cargo:rerun-if-changed=native/GlassScene.h");

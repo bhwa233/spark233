@@ -255,7 +255,7 @@ impl WindowHost {
     pub(super) fn listen_panel_keys(
         window: &Window,
         cx: &mut App,
-    ) -> crate::clipboard::Result<async_channel::Receiver<platform::panel_keys::Press>> {
+    ) -> crate::storage::Result<async_channel::Receiver<platform::panel_keys::Press>> {
         let (keys, presses) = platform::panel_keys::PanelKeys::listen(window)?;
         cx.global_mut::<Self>()
             .windows
@@ -269,9 +269,9 @@ impl WindowHost {
         window: &Window,
         size: (f32, f32),
         cx: &mut App,
-    ) -> crate::clipboard::Result<async_channel::Receiver<platform::launcher_position::DragEvent>>
+    ) -> crate::storage::Result<async_channel::Receiver<platform::launcher_position::DragEvent>>
     {
-        let path = crate::clipboard::data_directory()?.join("launcher-position.json");
+        let path = crate::storage::data_directory()?.join("launcher-position.json");
         let position = platform::launcher_position::LauncherPosition::load(path)?;
         let events = platform::launcher_position::listen(window)?;
         let hosted = cx
@@ -312,7 +312,7 @@ impl WindowHost {
         window: &Window,
         event: platform::launcher_position::DragEvent,
         cx: &mut App,
-    ) -> crate::clipboard::Result<()> {
+    ) -> crate::storage::Result<()> {
         use platform::launcher_position::DragEvent;
         let size = cx.global::<Self>().windows[&window.window_handle().window_id()].launcher_size;
         match event {
@@ -382,7 +382,9 @@ impl WindowHost {
             let handle = hosted.handle;
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    if !platform::visible(window) && let Some(view) = super::launcher_catalog(cx) {
+                    if !platform::visible(window)
+                        && let Some(view) = super::launcher_catalog(cx)
+                    {
                         view.update(cx, |view, cx| view.cancel_search(cx));
                     }
                 });

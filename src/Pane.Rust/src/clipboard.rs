@@ -1,13 +1,12 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::error::Error;
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+use crate::storage::Result;
 
 // The existing Pane gallery enforces these import limits.
 pub const GALLERY_BATCH_LIMIT: usize = 32;
@@ -636,15 +635,6 @@ fn gallery_png(path: &Path) -> Result<Vec<u8>> {
 
 pub fn normalize_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-pub fn data_directory() -> io::Result<PathBuf> {
-    if let Some(directory) = std::env::var_os("PANE_RUST_DATA_DIR") {
-        return Ok(PathBuf::from(directory));
-    }
-    std::env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("PaneRust"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))
 }
 
 #[cfg(test)]

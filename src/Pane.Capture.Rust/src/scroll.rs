@@ -34,11 +34,7 @@ pub struct ScrollSession {
 }
 
 impl ScrollSession {
-    pub fn start(
-        region: CaptureRegion,
-        max_side: u32,
-        max_pixels: u64,
-    ) -> Result<Self> {
+    pub fn start(region: CaptureRegion, max_side: u32, max_pixels: u64) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let auto_scroll = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new(ScrollStatus {
@@ -67,11 +63,9 @@ impl ScrollSession {
                 let mut capture = system
                     .open_session(CaptureTarget::Region(region), CaptureOptions::default())
                     .context("open scroll capture session")?;
-                let mut stitcher = Stitcher::new_with_pixel_limit(
-                    StitchOptions::default(),
-                    effective_max_pixels,
-                )
-                .map_err(|e| anyhow!("init stitcher: {e}"))?;
+                let mut stitcher =
+                    Stitcher::new_with_pixel_limit(StitchOptions::default(), effective_max_pixels)
+                        .map_err(|e| anyhow!("init stitcher: {e}"))?;
 
                 let center_x = region.x + (region.width as i32) / 2;
                 let center_y = region.y + (region.height as i32) / 2;
@@ -88,7 +82,14 @@ impl ScrollSession {
                 let _ = stitcher
                     .push(first_frame)
                     .map_err(|e| anyhow!("push initial stitch frame: {e}"))?;
-                update_status(&worker_status, &stitcher, 1, worker_auto.load(Ordering::Acquire), false, None);
+                update_status(
+                    &worker_status,
+                    &stitcher,
+                    1,
+                    worker_auto.load(Ordering::Acquire),
+                    false,
+                    None,
+                );
 
                 let mut frames = 1u32;
                 let mut stagnant = 0u32;
@@ -130,8 +131,10 @@ impl ScrollSession {
                     };
                     match stitcher.push(stitch_frame) {
                         Ok(Some(decision)) => {
-                            if matches!(decision.branch, StitchBranch::Append | StitchBranch::Prepend)
-                            {
+                            if matches!(
+                                decision.branch,
+                                StitchBranch::Append | StitchBranch::Prepend
+                            ) {
                                 frames = frames.saturating_add(1);
                                 stagnant = 0;
                             } else {
@@ -158,7 +161,9 @@ impl ScrollSession {
                         }
                     }
 
-                    let (cur_w, cur_h) = stitcher.image_dimensions().unwrap_or((region.width, region.height));
+                    let (cur_w, cur_h) = stitcher
+                        .image_dimensions()
+                        .unwrap_or((region.width, region.height));
                     let hit_side_limit = cur_h >= max_side || cur_w >= max_side;
                     // Auto-pause auto-scroll after 4 consecutive no-movement frames (~720ms)
                     // so the user knows the page reached the end and can finish or scroll manually.

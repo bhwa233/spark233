@@ -2,13 +2,16 @@
 
 This Windows preview implements the first parts of the [Pane migration plan](../../docs/pane-rust-gpui-kit-plan.md). The crate follows the [GPUI Kit getting-started scaffold](https://github.com/longbridge/gpui-kit/blob/v0.12.0/website/docs/getting-started.md). It uses Kit's application bootstrap, root view, search input, and virtualized list. The launcher indexes the current user's and all users' Start menu shortcuts.
 
+External plugin installation, execution, and RPC sessions currently compile only for tests. Production builds retain manifest, permission, and settings sync support without an entry point for running external plugins. Mouse gestures were removed from the current product scope. Historical migration plans describe earlier goals. The [current checklist](../../docs/rust-workspace-clippy-todo.md) records implementation and acceptance status.
+
 ## Build
 
 Use Rustup and an x64 Visual Studio Developer PowerShell with the C++ desktop workload and Windows SDK installed. Run this from the repository root.
 
 ```powershell
-Set-Location src/Pane.Rust
-cargo build --release --locked
+cargo build --workspace --release --locked
+cargo test --workspace --locked
+cargo lint
 .\target\release\spark233.exe
 ```
 
@@ -53,7 +56,7 @@ $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.T
 "$hash  $name" | Set-Content -LiteralPath (Join-Path $release.FullName 'SHA256SUMS.txt') -Encoding Ascii
 ```
 
-The client looks for stable spark233 tags in Releases on bhwa233/spark233. A configured mirror can return a single GitHub-style release object with the same assets.
+The client looks for stable spark233 tags in Releases on bhwa233/spark233. An HTTPS mirror can return a single GitHub-style release object with a stable `spark233-v<version>` tag and HTTPS asset URLs. The client opens the official GitHub release page and fetches `SHA256SUMS.txt` directly from that tag on GitHub, including for mirrored downloads. Installation requires access to this official checksum file.
 
 The client verifies the setup EXE against its SHA-256 before quitting. Setup waits for the old process, installs the full payload into the registered installation or the active portable directory, and restarts spark233. An existing manual install keeps its registered directory and sign-in preference.
 

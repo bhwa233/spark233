@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 license = "GPL-3.0-only"
 
+[lints]
+workspace = true
+
 [build-dependencies]
 cc = "1"
 
@@ -64,10 +67,3 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[profile.release]
-strip = "debuginfo"
-
-[patch.crates-io]
-# AccessKit 0.35.2 omits UIA IsOffscreen. Keep the fix local until upstream provides it.
-accesskit_windows = { path = "vendor/accesskit_windows" }

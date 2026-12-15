@@ -55,11 +55,20 @@ fn main() {
             else {
                 return;
             };
-            pending_restore = Some((path, parent));
+            let Some(created) = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
+            else {
+                platform::show_startup_message(
+                    "Backup restart is missing the parent process creation time".into(),
+                );
+                return;
+            };
+            pending_restore = Some((path, parent, created));
         }
         if arg == "--restore-winv" {
             let result = (|| {
-                let data_dir = clipboard::data_directory()?;
+                let data_dir = crate::storage::data_directory()?;
                 let _instance = platform::host::SingleInstance::acquire(&data_dir)?
                     .ok_or_else(|| std::io::Error::other("Quit spark233 before restoring Win+V"))?;
                 win_v::configure(&data_dir, win_v::Action::Disable)
@@ -73,77 +82,82 @@ fn main() {
         hidden |= arg == "--autostart";
         window_probe |= arg == "--window-probe";
     }
-    if let Some((_, parent)) = &pending_restore
-        && let Err(error) = platform::host::wait_for_exit(*parent)
+    if let Some((_, parent, created)) = &pending_restore
+        && let Err(error) = platform::host::wait_for_exit(*parent, *created)
     {
         platform::show_startup_message(format!("Could not wait for spark233 to exit: {error}"));
         return;
     }
-    if let Ok(data_dir) = clipboard::data_directory() {
-        platform::host::install_crash_hook(data_dir.clone());
-        let _instance = if !window_probe {
-            match platform::host::SingleInstance::acquire(&data_dir) {
-                Ok(Some(guard)) => Some(guard),
-                Ok(None) => return,
-                Err(error) => {
-                    platform::show_startup_message(format!(
-                        "Could not lock spark233 data: {error}"
-                    ));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let mut restore_notice = match data_transfer::recover_interrupted_import(&data_dir) {
-            Ok(notice) => notice,
-            Err(error) => {
-                platform::show_startup_message(format!(
-                    "Could not recover the interrupted backup restore: {error}"
-                ));
-                return;
-            }
-        };
-        if let Some((path, _)) = pending_restore {
-            restore_notice = Some(match data_transfer::apply_staged_import(&data_dir, &path) {
-                Ok(summary) => format!(
-                    "Restored {} file(s) ({} bytes)",
-                    summary.files, summary.bytes
-                ),
-                Err(error) => match data_transfer::import_recovery_pending(&data_dir) {
-                    Ok(false) => format!("Could not restore backup: {error}"),
-                    Ok(true) | Err(_) => {
+    match crate::storage::data_directory() {
+        Ok(data_dir) => {
+            platform::host::install_crash_hook(data_dir.clone());
+            let _instance = if !window_probe {
+                match platform::host::SingleInstance::acquire(&data_dir) {
+                    Ok(Some(guard)) => Some(guard),
+                    Ok(None) => return,
+                    Err(error) => {
                         platform::show_startup_message(format!(
-                            "Backup recovery is pending: {error}"
+                            "Could not lock spark233 data: {error}"
                         ));
                         return;
                     }
-                },
-            });
-        }
-        if let Some(restore) = app::run(hidden, window_probe, restore_notice) {
-            let restart = std::env::current_exe().and_then(|exe| {
-                let path = restore.keep()?;
-                let mut command = std::process::Command::new(exe);
-                command
-                    .arg("--apply-backup")
-                    .arg(&path)
-                    .arg(std::process::id().to_string());
-                if window_probe {
-                    command.arg("--window-probe");
                 }
-                if let Err(error) = command.spawn() {
-                    std::fs::remove_file(path)?;
-                    return Err(error);
+            } else {
+                None
+            };
+            let mut restore_notice = match data_transfer::recover_interrupted_import(&data_dir) {
+                Ok(notice) => notice,
+                Err(error) => {
+                    platform::show_startup_message(format!(
+                        "Could not recover the interrupted backup restore: {error}"
+                    ));
+                    return;
                 }
-                Ok(())
-            });
-            if let Err(error) = restart {
-                platform::show_startup_message(format!("Could not restart spark233: {error}"));
+            };
+            if let Some((path, _, _)) = pending_restore {
+                restore_notice = Some(match data_transfer::apply_staged_import(&data_dir, &path) {
+                    Ok(summary) => format!(
+                        "Restored {} file(s) ({} bytes)",
+                        summary.files, summary.bytes
+                    ),
+                    Err(error) => match data_transfer::import_recovery_pending(&data_dir) {
+                        Ok(false) => format!("Could not restore backup: {error}"),
+                        Ok(true) | Err(_) => {
+                            platform::show_startup_message(format!(
+                                "Backup recovery is pending: {error}"
+                            ));
+                            return;
+                        }
+                    },
+                });
             }
+            if let Some(restore) = app::run(hidden, window_probe, restore_notice) {
+                let restart = std::env::current_exe().and_then(|exe| {
+                    let created = platform::host::current_process_creation()?;
+                    let path = restore.keep()?;
+                    let mut command = std::process::Command::new(exe);
+                    command
+                        .arg("--apply-backup")
+                        .arg(&path)
+                        .arg(std::process::id().to_string())
+                        .arg(created.to_string());
+                    if window_probe {
+                        command.arg("--window-probe");
+                    }
+                    if let Err(error) = command.spawn() {
+                        std::fs::remove_file(path)?;
+                        return Err(error);
+                    }
+                    Ok(())
+                });
+                if let Err(error) = restart {
+                    platform::show_startup_message(format!("Could not restart spark233: {error}"));
+                }
+            }
+            drop(_instance);
         }
-        drop(_instance);
-        return;
+        Err(error) => platform::show_startup_message(format!(
+            "Could not open spark233 data directory: {error}"
+        )),
     }
-    app::run(hidden, window_probe, None);
 }

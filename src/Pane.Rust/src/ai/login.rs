@@ -1,5 +1,4 @@
 use crate::{
-    clipboard,
     platform::{credentials, http},
     storage,
 };
@@ -71,7 +70,7 @@ impl LoginRecord {
     }
 }
 
-pub fn load(data: &Path) -> clipboard::Result<LoginRecord> {
+pub fn load(data: &Path) -> crate::storage::Result<LoginRecord> {
     let path = data.join("ai-account.bin");
     match fs::read(&path) {
         Ok(encrypted) => {
@@ -86,7 +85,7 @@ pub fn load(data: &Path) -> clipboard::Result<LoginRecord> {
     }
 }
 
-pub fn save(data: &Path, record: &LoginRecord) -> clipboard::Result<()> {
+pub fn save(data: &Path, record: &LoginRecord) -> crate::storage::Result<()> {
     fs::create_dir_all(data)?;
     let plain = serde_json::to_vec(record)?;
     let encrypted = credentials::protect(&plain)?;
@@ -98,7 +97,7 @@ pub async fn sign_out(
     data: &Path,
     proxy: Option<&str>,
     issuer_override: Option<&str>,
-) -> clipboard::Result<()> {
+) -> crate::storage::Result<()> {
     let (refresh, client_id) = {
         let _account = ACCOUNT_WRITE.lock().await;
         let mut record = load(data)?;
@@ -113,7 +112,7 @@ pub async fn sign_out(
     let Some(refresh) = refresh else {
         return Ok(());
     };
-    let revoked: clipboard::Result<()> = async {
+    let revoked: crate::storage::Result<()> = async {
         let client_id = client_id.ok_or_else(|| io::Error::other("Missing OAuth client id"))?;
         let issuer = issuer_override
             .unwrap_or(DEFAULT_ISSUER)
@@ -146,7 +145,7 @@ pub async fn sign_out(
     })
 }
 
-fn random_b64url(len: usize) -> clipboard::Result<String> {
+fn random_b64url(len: usize) -> crate::storage::Result<String> {
     let rng = SystemRandom::new();
     let mut buf = vec![0u8; len];
     rng.fill(&mut buf)
@@ -166,7 +165,7 @@ pub async fn access_token(
     data: &Path,
     proxy: Option<&str>,
     issuer_override: Option<&str>,
-) -> clipboard::Result<String> {
+) -> crate::storage::Result<String> {
     let _account = ACCOUNT_WRITE.lock().await;
     let mut record = load(data)?;
     let now = chrono::Utc::now().timestamp();
@@ -228,7 +227,7 @@ pub async fn sign_in(
     proxy: Option<&str>,
     issuer_override: Option<&str>,
     open_browser: impl FnOnce(&str) -> io::Result<()>,
-) -> clipboard::Result<LoginRecord> {
+) -> crate::storage::Result<LoginRecord> {
     let issuer = issuer_override
         .unwrap_or(DEFAULT_ISSUER)
         .trim_end_matches('/');
@@ -302,7 +301,7 @@ pub async fn sign_in(
     })
     .await?;
 
-    let result: clipboard::Result<LoginRecord> = async {
+    let result: crate::storage::Result<LoginRecord> = async {
         let _account = ACCOUNT_WRITE.lock().await;
         let mut latest = load(data)?;
         latest.host_id.clone_from(&record.host_id);
@@ -459,7 +458,7 @@ async fn reply(stream: &mut Async<TcpStream>, body: &str) -> io::Result<()> {
 fn apply_token_response(
     record: &mut LoginRecord,
     body: &serde_json::Value,
-) -> clipboard::Result<()> {
+) -> crate::storage::Result<()> {
     let access = body["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -494,7 +493,7 @@ fn extract_id_claims(
     client_id: &str,
     expected_nonce: &str,
     record: &mut LoginRecord,
-) -> clipboard::Result<()> {
+) -> crate::storage::Result<()> {
     let parts: Vec<_> = id_token.split('.').collect();
     let [header, payload, signature] = parts.as_slice() else {
         return Err(io::Error::other("Malformed JWT id_token").into());

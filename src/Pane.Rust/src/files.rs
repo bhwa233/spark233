@@ -1,4 +1,3 @@
-use crate::clipboard;
 use chrono::{DateTime, Utc};
 use std::{
     cell::RefCell,
@@ -123,7 +122,7 @@ impl Search {
         category: Category,
         modified: bool,
         offset: i32,
-    ) -> clipboard::Result<Page> {
+    ) -> crate::storage::Result<Page> {
         let exe = std::env::current_exe()?;
         let directory = exe
             .parent()
@@ -144,7 +143,7 @@ impl Search {
         category: Category,
         modified: bool,
         offset: i32,
-    ) -> clipboard::Result<Page> {
+    ) -> crate::storage::Result<Page> {
         if query.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

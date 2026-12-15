@@ -33,7 +33,7 @@ pub enum Command {
     Draft(i64, Option<String>),
     QuitDraft(
         Option<(i64, Option<String>)>,
-        async_channel::Sender<clipboard::Result<()>>,
+        async_channel::Sender<crate::storage::Result<()>>,
     ),
     SaveCopy(i64, String),
     Export(i64, PathBuf),
@@ -829,7 +829,7 @@ impl HistoryPanel {
 
     pub fn update_exclusions(
         &mut self,
-        result: clipboard::Result<Vec<String>>,
+        result: crate::storage::Result<Vec<String>>,
         cx: &mut Context<Self>,
     ) {
         self.saving_exclusions = false;
@@ -885,7 +885,7 @@ impl HistoryPanel {
     pub fn flush_for_quit(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> clipboard::Result<async_channel::Receiver<clipboard::Result<()>>> {
+    ) -> crate::storage::Result<async_channel::Receiver<crate::storage::Result<()>>> {
         self.cancel_paste(cx);
         self.draft_task = None;
         let (sender, result) = async_channel::bounded(1);
@@ -900,7 +900,7 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    pub fn finish_export(&mut self, result: clipboard::Result<()>, cx: &mut Context<Self>) {
+    pub fn finish_export(&mut self, result: crate::storage::Result<()>, cx: &mut Context<Self>) {
         self.exporting = false;
         self.error = result.err().map(|error| error.to_string());
         cx.notify();
@@ -987,7 +987,7 @@ impl HistoryPanel {
 
     pub fn finish_gallery(
         &mut self,
-        result: clipboard::Result<(clipboard::GalleryReport, Vec<Entry>)>,
+        result: crate::storage::Result<(clipboard::GalleryReport, Vec<Entry>)>,
         group: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1293,7 +1293,7 @@ impl HistoryPanel {
     pub fn finish_paste(
         &mut self,
         request: u64,
-        result: clipboard::Result<platform::clipboard::Paste>,
+        result: crate::storage::Result<platform::clipboard::Paste>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1400,7 +1400,7 @@ impl HistoryPanel {
 
     pub fn update_entries(
         &mut self,
-        result: clipboard::Result<Vec<Entry>>,
+        result: crate::storage::Result<Vec<Entry>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1409,7 +1409,7 @@ impl HistoryPanel {
 
     pub fn set_entries(
         &mut self,
-        result: clipboard::Result<Vec<Entry>>,
+        result: crate::storage::Result<Vec<Entry>>,
         preferred: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,

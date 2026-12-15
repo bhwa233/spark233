@@ -1,10 +1,22 @@
 use super::*;
 
+pub(super) struct NotesService {
+    pub(super) commands: async_channel::Sender<NoteCommand>,
+    _worker: Task<()>,
+}
+
+impl Global for NotesService {}
+
 pub(super) fn start_notes(
     cx: &mut App,
 ) -> Result<(AnyWindowHandle, WeakEntity<NotesPanel>), String> {
-    let directory = clipboard::data_directory().map_err(|error| error.to_string())?;
-    let (commands, incoming) = async_channel::unbounded();
+    let directory = crate::storage::data_directory().map_err(|error| error.to_string())?;
+    let (commands, incoming) = if let Some(service) = cx.try_global::<NotesService>() {
+        (service.commands.clone(), None)
+    } else {
+        let (commands, incoming) = async_channel::unbounded();
+        (commands, Some(incoming))
+    };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -39,6 +51,9 @@ pub(super) fn start_notes(
             });
         })
         .map_err(|error| error.to_string())?;
+    let Some(incoming) = incoming else {
+        return Ok((window, quit_view));
+    };
     let storage = cx.spawn(async move |cx| {
         let mut restored_cards = false;
         while let Ok(command) = incoming.recv().await {
@@ -53,6 +68,10 @@ pub(super) fn start_notes(
                 });
                 continue;
             }
+            let target = cx.update(|cx| {
+                cx.try_global::<NotesWindow>()
+                    .map(|NotesWindow(window, view)| (*window, view.clone()))
+            });
             let directory = directory.clone();
             let (command, result) = cx
                 .background_spawn(async move {
@@ -60,29 +79,81 @@ pub(super) fn start_notes(
                     (command, result)
                 })
                 .await;
-            if window
-                .update(cx, |_, window, cx| {
-                    if cx.global::<Quitting>().active
-                        && matches!(
-                            &command,
-                            NoteCommand::CardBody(..)
-                                | NoteCommand::CardLayout(..)
-                                | NoteCommand::UnpinCard(..)
-                                | NoteCommand::CreateNote(..)
-                                | NoteCommand::AddAttachment(..)
-                                | NoteCommand::RemoveAttachment(..)
-                        )
-                        && let Err(error) = &result
+            // Reply from the application service even if its manager window has
+            // been destroyed. The window only consumes presentation updates.
+            if result.is_ok()
+                && matches!(
+                    command,
+                    NoteCommand::SetReminder(..) | NoteCommand::Recycle(..)
+                )
+            {
+                cx.update(note_reminders::reschedule);
+            }
+            if let NoteCommand::Refresh(false) = &command
+                && let Ok(notes::service::Response::Notes(notes)) = &result
+            {
+                cx.update(|cx| note_cards::refresh_after_sync(notes, cx));
+            }
+            if let Ok(notes::service::Response::Attachments(id, items)) = &result {
+                cx.update(|cx| note_cards::update_attachments(*id, items, cx));
+            }
+            if let Err(error) = &result {
+                cx.update(|cx| {
+                    if let NoteCommand::LoadAttachments(id)
+                    | NoteCommand::AddAttachment(id, _)
+                    | NoteCommand::RemoveAttachment(id, _) = &command
                     {
+                        note_cards::attachment_error(*id, error.to_string(), cx);
+                    }
+                    if cx.global::<Quitting>().active {
                         cx.global_mut::<Quitting>()
                             .note_error
                             .get_or_insert_with(|| error.to_string());
                     }
-                    view.update(cx, |view, cx| view.finished(result, &command, window, cx));
-                })
-                .is_err()
-            {
-                break;
+                });
+            }
+            match &command {
+                NoteCommand::CardBody(_, _, _, _, _, receipt) => {
+                    let reply = match &result {
+                        Ok(notes::service::Response::CardSaved(id, _)) => Ok(*id),
+                        Err(error) => Err(std::io::Error::other(error.to_string()).into()),
+                        _ => unreachable!(),
+                    };
+                    let _ = receipt.try_send(reply);
+                }
+                NoteCommand::CreateNote(_, receipt) => {
+                    let reply = match &result {
+                        Ok(notes::service::Response::Saved(id, notes)) => notes
+                            .iter()
+                            .find(|note| note.id == *id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                std::io::Error::other("The new note was removed").into()
+                            }),
+                        Err(error) => Err(std::io::Error::other(error.to_string()).into()),
+                        _ => unreachable!(),
+                    };
+                    let _ = receipt.try_send(reply);
+                }
+                NoteCommand::UnpinCard(_, receipt) => {
+                    let reply = result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| std::io::Error::other(error.to_string()).into());
+                    let _ = receipt.try_send(reply);
+                }
+                _ => {}
+            }
+            let error = result.as_ref().err().map(ToString::to_string);
+            let delivered = target.is_some_and(|(window, view)| {
+                window
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| view.finished(result, &command, window, cx))
+                    })
+                    .is_ok_and(|result| result.is_ok())
+            });
+            if !delivered && let Some(error) = error {
+                cx.update(|cx| platform::startup_error(error, cx).detach());
             }
             if !restored_cards {
                 restored_cards = true;
@@ -92,7 +163,10 @@ pub(super) fn start_notes(
                 cx.update(|cx| match restored {
                     Ok(cards) => {
                         for (note, bounds) in cards {
-                            let body = view.read(cx).editor_for(note.id);
+                            let body = cx
+                                .try_global::<NotesWindow>()
+                                .and_then(|NotesWindow(_, view)| view.upgrade())
+                                .and_then(|view| view.read(cx).editor_for(note.id));
                             if let Err(error) = note_cards::display(
                                 note,
                                 body,
@@ -100,17 +174,18 @@ pub(super) fn start_notes(
                                 card_commands.clone(),
                                 cx,
                             ) {
-                                view.update(cx, |view, cx| view.card_error(error, cx));
+                                report_note_error(error, cx);
                             }
                         }
                     }
-                    Err(error) => {
-                        view.update(cx, |view, cx| view.card_error(error.to_string(), cx))
-                    }
+                    Err(error) => report_note_error(error.to_string(), cx),
                 });
             }
         }
     });
-    WindowHost::own(window, None, vec![storage], cx);
+    cx.set_global(NotesService {
+        commands,
+        _worker: storage,
+    });
     Ok((window, quit_view))
 }

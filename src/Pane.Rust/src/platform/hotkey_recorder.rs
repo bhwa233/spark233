@@ -91,10 +91,11 @@ impl Capture {
                 modifiers |= bit;
             }
         }
-        Some(if modifiers == 0 {
+        let spec = HotkeySpec::new(modifiers, vk);
+        Some(if !spec.is_combination() {
             Event::ModifierRequired
         } else {
-            Event::Recorded(HotkeySpec::new(modifiers, vk))
+            Event::Recorded(spec)
         })
     }
 }

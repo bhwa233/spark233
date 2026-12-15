@@ -1,4 +1,4 @@
-use crate::{clipboard, screenshots::PinBounds, storage};
+use crate::{screenshots::PinBounds, storage};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 use windows_sys::Win32::Foundation::RECT;
@@ -85,7 +85,7 @@ impl Default for DesktopCardsState {
 }
 
 impl DesktopCardsState {
-    pub fn read(data: &Path) -> clipboard::Result<Self> {
+    pub fn read(data: &Path) -> crate::storage::Result<Self> {
         match fs::read(data.join("desktop-cards.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -93,7 +93,7 @@ impl DesktopCardsState {
         }
     }
 
-    pub fn save(&self, data: &Path) -> clipboard::Result<()> {
+    pub fn save(&self, data: &Path) -> crate::storage::Result<()> {
         fs::create_dir_all(data)?;
         storage::write_atomic(
             &data.join("desktop-cards.json"),
@@ -150,6 +150,22 @@ impl DesktopCardsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_layout_initializes_but_damaged_layout_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-cards.json");
+        assert!(
+            DesktopCardsState::read(dir.path())
+                .unwrap()
+                .cards
+                .is_empty()
+        );
+        let damaged = br#"{"cards":{"unfinished":"#;
+        fs::write(&path, damaged).unwrap();
+        assert!(DesktopCardsState::read(dir.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), damaged);
+    }
 
     #[test]
     fn fullscreen_does_not_override_user_visibility() {

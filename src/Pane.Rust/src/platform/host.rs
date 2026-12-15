@@ -6,15 +6,15 @@ use std::{
     fs, io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, LPARAM, RECT,
-        WAIT_OBJECT_0,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+        LPARAM, RECT, WAIT_OBJECT_0,
     },
     Graphics::{
         Dwm::DwmGetColorizationColor,
@@ -25,18 +25,14 @@ use windows_sys::Win32::{
     },
     System::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        },
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
             RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
         Threading::{
-            CreateMutexW, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-            WaitForSingleObject,
+            CreateMutexW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     },
     UI::{
@@ -79,8 +75,29 @@ impl SingleInstance {
     }
 }
 
-pub fn wait_for_exit(pid: u32) -> io::Result<()> {
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+fn created_at(handle: HANDLE) -> io::Result<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+pub fn current_process_creation() -> io::Result<u64> {
+    created_at(unsafe { GetCurrentProcess() })
+}
+
+pub fn wait_for_exit(pid: u32, expected: u64) -> io::Result<()> {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
     if process.is_null() {
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
@@ -90,6 +107,10 @@ pub fn wait_for_exit(pid: u32) -> io::Result<()> {
         };
     }
     let _process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // A different creation time means the original parent already exited.
+    if created_at(process)? != expected {
+        return Ok(());
+    }
     if unsafe { WaitForSingleObject(process, INFINITE) } != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
@@ -255,92 +276,80 @@ pub fn can_terminate_pid(pid: u32) -> bool {
     pid > 4 && pid != std::process::id()
 }
 
-pub fn terminate_process(pid: u32) -> io::Result<()> {
-    if !can_terminate_pid(pid) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Cannot terminate system or current process",
-        ));
+pub fn terminate_processes(instances: &[(u32, u64)]) -> io::Result<()> {
+    if instances.is_empty() {
+        return Err(io::Error::other("Missing process identity"));
     }
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let ok = unsafe { TerminateProcess(handle, 1) };
-    let err = if ok == 0 {
-        Some(io::Error::last_os_error())
-    } else {
-        None
-    };
-    unsafe { CloseHandle(handle) };
-    match err {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-pub fn terminate_app_processes(
-    image_path: Option<&Path>,
-    name: &str,
-    fallback_pid: u32,
-) -> io::Result<usize> {
-    let target_path = image_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
-    let target_name = name.to_ascii_lowercase();
-    let mut pids = Vec::new();
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
+    // Hold each verified handle until the whole selection has been checked.
+    // Reopening by PID after confirmation could target a replacement process.
+    let mut handles = Vec::new();
+    for &(pid, expected) in instances {
+        if !can_terminate_pid(pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cannot terminate system or current process",
+            ));
+        }
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
         };
-        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
-            loop {
-                let pid = entry.th32ProcessID;
-                if can_terminate_pid(pid) {
-                    let matched = if let Some(ref want) = target_path {
-                        process_path_for_pid(pid)
-                            .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == *want)
-                    } else {
-                        let len = entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len());
-                        OsString::from_wide(&entry.szExeFile[..len])
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            == target_name
-                    };
-                    if matched {
-                        pids.push(pid);
-                    }
-                }
-                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-                    break;
-                }
-            }
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
         }
-        unsafe { CloseHandle(snapshot) };
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if created_at(raw)? != expected {
+            return Err(io::Error::other(crate::i18n::tr(
+                "进程已变化，请刷新列表后重试",
+                "Process changed. Refresh the list and try again.",
+            )));
+        }
+        handles.push(handle);
     }
-    if pids.is_empty() && can_terminate_pid(fallback_pid) {
-        pids.push(fallback_pid);
-    }
-    let mut ended = 0usize;
-    let mut last_err = None;
-    for pid in pids {
-        match terminate_process(pid) {
-            Ok(()) => ended += 1,
-            Err(err) => last_err = Some(err),
+    for handle in handles {
+        if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
         }
     }
-    if ended > 0 {
-        Ok(ended)
-    } else {
-        Err(last_err
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Process not found")))
-    }
+    Ok(())
 }
 
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_reused_pid_neither_delays_restore_nor_ends_the_replacement() {
+        let mut child = Command::new("more.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let created = created_at(child.as_raw_handle()).unwrap();
+        let stale = created - 1;
+        wait_for_exit(pid, stale).unwrap();
+        assert!(terminate_processes(&[(pid, stale)]).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        let mut other = Command::new("more.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let other_created = created_at(other.as_raw_handle()).unwrap();
+        assert!(terminate_processes(&[(pid, created), (other.id(), other_created - 1)]).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(other.try_wait().unwrap().is_none());
+        terminate_processes(&[(pid, created), (other.id(), other_created)]).unwrap();
+        wait_for_exit(pid, created).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(other.wait().unwrap().code(), Some(1));
+    }
+}
 pub fn open_target(target: &str, args: Option<&str>, run_as_admin: bool) -> io::Result<()> {
     let verb = run_as_admin.then(|| "runas".encode_utf16().chain([0]).collect::<Vec<u16>>());
     let file: Vec<u16> = target.encode_utf16().chain([0]).collect();

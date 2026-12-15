@@ -1,6 +1,5 @@
 use super::{Mode, WindowHost};
 use crate::{
-    clipboard,
     data_transfer::{self, TransferScope},
     i18n::{Language, tr},
     launcher::{
@@ -55,16 +54,6 @@ enum HotkeyField {
 }
 
 impl HotkeyField {
-    const ALL: [Self; 7] = [
-        Self::Launcher,
-        Self::Clipboard,
-        Self::Notes,
-        Self::Words,
-        Self::Screenshots,
-        Self::ScreenshotHistory,
-        Self::DesktopCards,
-    ];
-
     fn supports_double_tap(self) -> bool {
         matches!(self, Self::Launcher | Self::Clipboard | Self::Words)
     }
@@ -256,6 +245,8 @@ struct SettingsView {
     launcher: Entity<crate::ui::Apps>,
     _launcher_changes: Subscription,
     sync_creds: Option<sync::StoredCredentials>,
+    sync_read_error: Option<String>,
+    note_conflicts: Vec<crate::notes::NoteConflict>,
     sync_server: Entity<InputState>,
     sync_code: Entity<InputState>,
     sync_device: Entity<InputState>,
@@ -291,14 +282,19 @@ impl SettingsView {
         if let Ok(enabled) = platform::host::autostart_enabled() {
             host.start_with_windows = enabled;
         }
-        let dir = clipboard::data_directory().ok();
-        let launcher = super::launcher_catalog(cx).expect("launcher is initialized before settings").read(cx).model();
+        let launcher = super::launcher_catalog(cx)
+            .expect("launcher is initialized before settings")
+            .read(cx)
+            .model();
         let width = launcher.read(cx).state.width;
         let max_rows = launcher.read(cx).state.max_rows;
-        let sync_creds = dir
-            .as_deref()
-            .and_then(|d| sync::StoredCredentials::read(d).ok())
-            .flatten();
+        let (sync_creds, sync_read_error) = match crate::storage::data_directory()
+            .map_err(Into::into)
+            .and_then(|dir| sync::StoredCredentials::read(&dir))
+        {
+            Ok(creds) => (creds, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
 
         let sync_server = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
@@ -400,6 +396,8 @@ impl SettingsView {
             _launcher_changes: cx.observe(&launcher, |_, _, cx| cx.notify()),
             launcher,
             sync_creds,
+            sync_read_error,
+            note_conflicts: Vec::new(),
             sync_server,
             sync_code,
             sync_device,
@@ -438,11 +436,14 @@ impl SettingsView {
         if self.update_info.is_none() {
             self.update_info = super::pending_update(cx);
         }
-        if let Ok(dir) = clipboard::data_directory() {
-            if let Ok(creds) = sync::StoredCredentials::read(&dir) {
-                self.sync_creds = creds;
-            }
-        }
+        self.note_conflicts.clear();
+        (self.sync_creds, self.sync_read_error) = match crate::storage::data_directory()
+            .map_err(Into::into)
+            .and_then(|dir| sync::StoredCredentials::read(&dir))
+        {
+            Ok(creds) => (creds, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         cx.notify();
     }
 
@@ -529,7 +530,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         use platform::hotkey_recorder::Event;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
+
         let Some(field) = self.recording_hotkey else {
             return;
         };
@@ -546,37 +547,26 @@ impl SettingsView {
             }
             Event::Recorded(spec) => spec,
         };
-        let hotkeys = &mut self.host.hotkeys;
-        let conflict = if spec == HotkeySpec::new(MOD_WIN, u32::from(b'V')) {
-            Some(tr(
-                "请在剪贴板设置中接管 Win+V",
-                "Use the Clipboard setting to take over Win+V",
-            ))
-        } else if HotkeyField::ALL
-            .into_iter()
-            .filter(|&other| other != field)
-            .any(|other| {
-                other
-                    .required(hotkeys)
-                    .map(|value| *value)
-                    .or(hotkeys.words.filter(|_| other == HotkeyField::Words))
-                    == Some(spec)
-            })
-        {
-            Some(tr("这个组合键已分配", "This shortcut is already assigned"))
-        } else {
-            None
-        };
-        if let Some(message) = conflict {
-            self.status = Some(message.into());
-            cx.notify();
-            return;
-        }
-        if let Some(current) = field.required(hotkeys) {
+        let mut hotkeys = self.host.hotkeys.clone();
+        if let Some(current) = field.required(&mut hotkeys) {
             *current = spec;
         } else {
             hotkeys.words = Some(spec);
         }
+        if let Err(message) = hotkeys.validate(
+            self.launcher
+                .read(cx)
+                .state
+                .app_hotkeys
+                .iter()
+                .map(|entry| entry.spec)
+                .chain(super::folder_hotkeys(cx)),
+        ) {
+            self.status = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.host.hotkeys = hotkeys;
         self.hotkey_input(field)
             .update(cx, |input, cx| input.set_value(spec.format(), window, cx));
         self.stop_hotkey_recording(cx);
@@ -592,7 +582,8 @@ impl SettingsView {
     }
 
     fn change_launcher(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LauncherState)) {
-        self.launcher.update(cx, |model, cx| model.update_settings(change, cx));
+        self.launcher
+            .update(cx, |model, cx| model.update_settings(change, cx));
         self.status = Some(tr("启动器设置已应用", "Launcher settings applied").to_owned());
         cx.notify();
     }
@@ -612,7 +603,9 @@ impl SettingsView {
                 "The keyword cannot contain whitespace",
             ))
         } else if self
-            .launcher.read(cx).state
+            .launcher
+            .read(cx)
+            .state
             .search_engines
             .iter()
             .any(|engine| engine.matches_keyword(&keyword))
@@ -634,11 +627,13 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        self.change_launcher(cx, |state| state.search_engines.push(SearchEngine {
-            name,
-            keyword,
-            url_template,
-        }));
+        self.change_launcher(cx, |state| {
+            state.search_engines.push(SearchEngine {
+                name,
+                keyword,
+                url_template,
+            })
+        });
         self.adding_engine = false;
         for input in [&self.engine_name, &self.engine_keyword, &self.engine_url] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -672,7 +667,9 @@ impl SettingsView {
                             .label(tr("记住网页搜索", "Remember web searches"))
                             .checked(self.launcher.read(cx).state.remember_web_searches)
                             .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                                view.change_launcher(cx, |state| state.remember_web_searches = *checked);
+                                view.change_launcher(cx, |state| {
+                                    state.remember_web_searches = *checked
+                                });
                             })),
                     )
                     .child(
@@ -685,62 +682,57 @@ impl SettingsView {
                             })),
                     ),
             )
-            .children(
-                engines
-                    .iter()
-                    .enumerate()
-                    .map(|(index, engine)| {
-                        let is_default = default == Some(engine);
-                        let keyword = engine.keyword.clone();
-                        let removal = keyword.clone();
-                        let set_default = tr("设为默认", "Set as default");
+            .children(engines.iter().enumerate().map(|(index, engine)| {
+                let is_default = default == Some(engine);
+                let keyword = engine.keyword.clone();
+                let removal = keyword.clone();
+                let set_default = tr("设为默认", "Set as default");
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(format!("{} · {}", engine.name, engine.keyword))
-                                    .child(div().text_sm().child(engine.url_template.clone())),
-                            )
-                            .when(is_default, |row| row.child(tr("默认", "Default")))
-                            .when(!is_default, |row| {
-                                row.child(
-                                    Button::new(("default-search-engine", index))
-                                        .label(set_default)
-                                        .accessibility_label(format!(
-                                            "{} · {set_default}",
-                                            engine.name
-                                        ))
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.change_launcher(cx, |state| state.default_search_engine =
-                                                Some(keyword.clone()));
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(("remove-search-engine", index))
-                                    .icon(IconName::Close)
-                                    .ghost()
-                                    .accessibility_label(format!(
-                                        "{} · {}",
-                                        engine.name,
-                                        tr("删除", "Remove")
-                                    ))
-                                    .disabled(is_default)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.change_launcher(cx, |state| state
-                                            .search_engines
-                                            .retain(|engine| !engine.matches_keyword(&removal)));
-                                    })),
-                            )
-                    }),
-            )
+                            .flex_col()
+                            .child(format!("{} · {}", engine.name, engine.keyword))
+                            .child(div().text_sm().child(engine.url_template.clone())),
+                    )
+                    .when(is_default, |row| row.child(tr("默认", "Default")))
+                    .when(!is_default, |row| {
+                        row.child(
+                            Button::new(("default-search-engine", index))
+                                .label(set_default)
+                                .accessibility_label(format!("{} · {set_default}", engine.name))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.change_launcher(cx, |state| {
+                                        state.default_search_engine = Some(keyword.clone())
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(("remove-search-engine", index))
+                            .icon(IconName::Close)
+                            .ghost()
+                            .accessibility_label(format!(
+                                "{} · {}",
+                                engine.name,
+                                tr("删除", "Remove")
+                            ))
+                            .disabled(is_default)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.change_launcher(cx, |state| {
+                                    state
+                                        .search_engines
+                                        .retain(|engine| !engine.matches_keyword(&removal))
+                                });
+                            })),
+                    )
+            }))
             .when(!self.adding_engine, |section| {
                 section.child(
                     Button::new("add-search-engine")
@@ -795,7 +787,7 @@ impl SettingsView {
         self.status = Some(crate::i18n::tr("正在配对设备…", "Pairing device...").to_owned());
         cx.notify();
         let job = cx.background_spawn(async move {
-            let dir = clipboard::data_directory()?;
+            let dir = crate::storage::data_directory()?;
             sync::pair_device(&dir, &server, &code, &device).await
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -809,9 +801,50 @@ impl SettingsView {
                             "Paired device {}",
                             creds.device_name
                         ));
+                        this.note_conflicts.clear();
+                        this.sync_read_error = None;
                         this.sync_creds = Some(creds);
                     }
                     Err(e) => this.status = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn review_conflicts(
+        &mut self,
+        decision: Option<(crate::notes::NoteConflict, crate::notes::ConflictChoice)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(creds) = &self.sync_creds else {
+            return;
+        };
+        let context = creds.context_id();
+        self.busy = true;
+        self.status = None;
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            sync::review_note_conflicts(&crate::storage::data_directory()?, &context, decision)
+                .await
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(items) => {
+                        this.note_conflicts = items;
+                        if this.note_conflicts.is_empty() {
+                            this.status = Some(
+                                tr("没有待处理的便签冲突", "No pending note conflicts").into(),
+                            );
+                        }
+                        super::refresh_notes_after_sync(cx);
+                    }
+                    Err(error) => this.status = Some(error.to_string()),
                 }
                 cx.notify();
             });
@@ -829,31 +862,46 @@ impl SettingsView {
         };
         self.busy = true;
         self.status = Some(crate::i18n::tr("正在同步…", "Syncing...").to_owned());
+        self.note_conflicts.clear();
         cx.notify();
         let job = cx.background_spawn(async move {
-            let dir = clipboard::data_directory()?;
+            let dir = crate::storage::data_directory()?;
             sync::sync_once(&dir, &creds).await
         });
         cx.spawn_in(window, async move |view, cx| {
             let res = job.await;
+            if res.is_ok() {
+                let _ = cx.update(|_, cx| super::refresh_notes_after_sync(cx));
+            }
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;
                 this.status = Some(match res {
                     Ok(report) => {
-                        if let Ok(dir) = clipboard::data_directory()
-                            && let Ok(store) = sync::SyncStore::open(&dir)
-                            && let Ok(Some((Some(payload), _, false))) =
-                                store.read_record("setting", "host", "general")
-                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
-                        {
-                            this.host.apply_sync_allowlist(&val);
-                            let _ = super::apply_host_settings(this.host.clone(), false, cx);
-                        }
-                        let total_conflicts = clipboard::data_directory()
-                            .ok()
-                            .and_then(|d| sync::SyncStore::open(&d).ok())
-                            .and_then(|s| s.conflict_count().ok())
-                            .unwrap_or(0);
+                        let applied = (|| -> crate::storage::Result<i64> {
+                            let dir = crate::storage::data_directory()?;
+                            let store = sync::SyncStore::open(&dir)?;
+                            let mut latest = HostSettings::read(&dir)?;
+                            let path = dir.join("host-settings.json");
+                            let pending = match std::fs::read(path) {
+                                Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)?["pending_sync"]
+                                    .get(store.context_id()).is_some(),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                                Err(error) => return Err(error.into()),
+                            };
+                            if !pending && let Some((Some(payload), _, false)) = store.read_record("setting", "host", "general")? {
+                                latest.apply_sync_allowlist(&serde_json::from_str(&payload)?);
+                                super::apply_host_settings(latest.clone(), false, cx).map_err(std::io::Error::other)?;
+                            }
+                            this.host = latest;
+                            store.conflict_count()
+                        })();
+                        let total_conflicts = match applied {
+                            Ok(count) => count,
+                            Err(error) => return {
+                                this.status = Some(error.to_string());
+                                cx.notify();
+                            },
+                        };
                         crate::i18n::tr_format!("同步完成：推送 {} 条记录 / {} 条剪贴板，拉取 {} 条记录，发现 {} 个冲突（已存储 {total_conflicts} 个，游标 {}）", "Synced: pushed {} records / {} clipboard, pulled {} records, {} conflicts ({total_conflicts} stored, cursor {})",
                             report.pushed_records,
                             report.pushed_clipboard,
@@ -910,7 +958,7 @@ impl SettingsView {
     fn export_backup(&mut self, window: &Window, cx: &mut Context<Self>) {
         let scope = self.backup_scope;
         let picker = cx.prompt_for_new_path(
-            &clipboard::data_directory().unwrap_or_else(|_| PathBuf::from(".")),
+            &crate::storage::data_directory().unwrap_or_else(|_| PathBuf::from(".")),
             Some("pane-backup.pane-backup.gz"),
         );
         self.busy = true;
@@ -922,7 +970,7 @@ impl SettingsView {
                     return Ok(None);
                 };
                 cx.background_spawn(async move {
-                    let dir = clipboard::data_directory()?;
+                    let dir = crate::storage::data_directory()?;
                     data_transfer::export_backup(&dir, &path, scope).map(Some)
                 })
                 .await
@@ -966,7 +1014,7 @@ impl SettingsView {
                     return Ok(None);
                 };
                 cx.background_spawn(async move {
-                    let directory = clipboard::data_directory()?;
+                    let directory = crate::storage::data_directory()?;
                     data_transfer::stage_import(&directory, &path).map(Some)
                 })
                 .await
@@ -1790,7 +1838,12 @@ impl Render for SettingsView {
                                                         pause_double_tap_in_fullscreen: v.host.hotkeys.pause_double_tap_in_fullscreen,
                                                     })
                                                 })();
-                                                match parsed {
+                                                match parsed.and_then(|cfg| {
+                                                    cfg.validate(v.launcher.read(cx).state.app_hotkeys.iter()
+                                                        .map(|entry| entry.spec).chain(super::folder_hotkeys(cx)))
+                                                        .map_err(str::to_owned)?;
+                                                    Ok(cfg)
+                                                }) {
                                                     Ok(cfg) => {
                                                         v.host.hotkeys = cfg;
                                                         v.save_host(cx);
@@ -1864,7 +1917,10 @@ impl Render for SettingsView {
                                     Some(c) => crate::i18n::tr_format!("已配对：{} / {}（空间：{}，密钥：{}）", "Paired: {} on {} (space: {}, key: {})",
                                         c.device_name, c.server_url, c.space, c.key_id
                                     ),
-                                    None => crate::i18n::tr("尚未配对同步服务器", "Not paired with a sync server").to_owned(),
+                                    None => match &self.sync_read_error {
+                                        Some(error) => crate::i18n::tr_format!("无法读取同步凭据：{error}", "Cannot read sync credentials: {error}"),
+                                        None => tr("尚未配对同步服务器", "Not paired with a sync server").to_owned(),
+                                    },
                                 })
                                 .child(Input::new(&self.sync_server))
                                 .child(Input::new(&self.sync_device))
@@ -1896,7 +1952,7 @@ impl Render for SettingsView {
                                                             v.busy = true;
                                                             cx.notify();
                                                             let job = cx.background_spawn(async move {
-                                                                let dir = clipboard::data_directory()?;
+                                                                let dir = crate::storage::data_directory()?;
                                                                 sync::revoke_current_device(&dir, &creds).await
                                                             });
                                                             cx.spawn_in(window, async move |view, cx| {
@@ -1905,6 +1961,7 @@ impl Render for SettingsView {
                                                                     this.busy = false;
                                                                     match res {
                                                                         Ok(remote_error) => {
+                                                                            this.note_conflicts.clear();
                                                                             this.sync_creds = None;
                                                                             this.status = Some(match remote_error {
                                                                                 Some(error) => crate::i18n::tr_format!("本地设备已取消配对。服务器撤销失败（{error}），请在 own 中撤销设备。", "Device unpaired locally. Server revocation failed ({error}). Revoke the device in own."),
@@ -1922,8 +1979,39 @@ impl Render for SettingsView {
                                         }),
                                 )
                             })
+                            .when(self.tab == Tab::CloudSync && self.sync_creds.is_some(), |body| {
+                                use crate::notes::ConflictChoice;
+                                body.child(Button::new("review-note-conflicts")
+                                    .label(tr("查看便签冲突", "Review note conflicts"))
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, window, cx| v.review_conflicts(None, window, cx))))
+                                .children(self.note_conflicts.iter().enumerate().map(|(index, item)| {
+                                    let preview = |label: &str, draft: &crate::notes::Draft, recycled: bool| {
+                                        let state = if recycled { tr("（回收站）", " (recycled)") } else { "" };
+                                        format!("{label}{state} · {}\n{}\n{}", draft.title, draft.category, draft.body)
+                                    };
+                                    div().flex().flex_col().flex_shrink_0().gap_2().p_3()
+                                        .border_1().border_color(cx.theme().border).rounded_md()
+                                        .child(preview(tr("本地", "Local"), &item.local, item.local_recycled))
+                                        .child(match &item.remote {
+                                            Some(remote) => preview(tr("远端", "Remote"), remote, item.remote_recycled),
+                                            None => tr("远端已删除", "Deleted remotely").to_owned(),
+                                        })
+                                        .child(div().flex().gap_2().children([
+                                            ("local", tr("保留本地", "Keep local"), ConflictChoice::Local),
+                                            ("remote", tr("采用远端", "Use remote"), ConflictChoice::Remote),
+                                            ("both", tr("本地另存副本并采用远端", "Copy local text and use remote"), ConflictChoice::Both),
+                                        ].into_iter().map(|(key, label, choice)| {
+                                            let conflict = item.clone();
+                                            Button::new((key, index)).label(label).disabled(self.busy)
+                                                .on_click(cx.listener(move |v, _, window, cx| {
+                                                    v.review_conflicts(Some((conflict.clone(), choice)), window, cx)
+                                                }))
+                                        })))
+                                }))
+                            })
                             .when(self.tab == Tab::DataBackup, |body| {
-                                let data_path = clipboard::data_directory()
+                                let data_path = crate::storage::data_directory()
                                     .map(|p| p.display().to_string())
                                     .unwrap_or_else(|_| "unknown".to_owned());
                                 body.child(crate::i18n::tr_format!("数据目录：{data_path}", "Data directory: {data_path}"))
@@ -1974,7 +2062,7 @@ impl Render for SettingsView {
                                             .child(Button::new("bk-export").label(crate::i18n::tr("导出备份", "Export Backup")).disabled(self.busy).on_click(cx.listener(|v, _, window, cx| v.export_backup(window, cx))))
                                             .child(Button::new("bk-import").label(crate::i18n::tr("恢复备份", "Restore Backup")).disabled(self.busy).on_click(cx.listener(|v, _, window, cx| v.import_backup(window, cx))))
                                             .child(Button::new("open-crash-log").label(crate::i18n::tr("崩溃诊断", "Crash Diagnostics")).ghost().on_click(cx.listener(|v, _, _, cx| {
-                                                if let Ok(dir) = clipboard::data_directory() {
+                                                if let Ok(dir) = crate::storage::data_directory() {
                                                     let log = platform::host::crash_log_path(&dir);
                                                     if log.exists() {
                                                         let _ = platform::host::reveal_in_explorer(&log);
@@ -2030,7 +2118,7 @@ impl Render for SettingsView {
                                                                         cx.notify();
                                                                         let job = cx.background_spawn(
                                                                             async move {
-                                                                                let dir = clipboard::data_directory()?;
+                                                                                let dir = crate::storage::data_directory()?;
                                                                                 let staged = updates::download_and_stage_update(&info, &dir).await?;
                                                                                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((staged, dir))
                                                                             },

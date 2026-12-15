@@ -40,7 +40,10 @@ namespace Spark.Traffic {
           if (versions == null) entries[pid] = versions = new List<ProcessIdentity>();
           if (old != null && old.Created == identity.Created) {
             if (old.Sid == null) old.Sid = identity.Sid;
-            if (old.Path == null) old.Path = identity.Path;
+            if (old.Path == null && identity.Path != null) {
+              old.Path = identity.Path;
+              old.Name = identity.Name;
+            }
             continue;
           }
           Insert(versions,identity);

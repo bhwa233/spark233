@@ -1,5 +1,4 @@
 use crate::{
-    clipboard,
     platform::{credentials, http},
     storage,
 };
@@ -136,7 +135,7 @@ impl Endpoint {
         }
     }
 
-    pub fn change_key(&mut self, key: Option<&str>) -> clipboard::Result<()> {
+    pub fn change_key(&mut self, key: Option<&str>) -> crate::storage::Result<()> {
         self.encrypted_key = key
             .map(|key| {
                 credentials::protect(key.as_bytes()).map(|encrypted| STANDARD.encode(encrypted))
@@ -145,10 +144,10 @@ impl Endpoint {
         Ok(())
     }
 
-    fn key(&self) -> clipboard::Result<String> {
+    fn key(&self) -> crate::storage::Result<String> {
         self.encrypted_key
             .as_deref()
-            .map(|encoded| -> clipboard::Result<_> {
+            .map(|encoded| -> crate::storage::Result<_> {
                 Ok(String::from_utf8(credentials::unprotect(
                     &STANDARD.decode(encoded)?,
                 )?)?)
@@ -163,7 +162,7 @@ impl Endpoint {
             })
     }
 
-    pub fn validate(&self) -> clipboard::Result<()> {
+    pub fn validate(&self) -> crate::storage::Result<()> {
         self.url("models")?;
         if self.model.trim().is_empty() {
             return Err(io::Error::other("Enter a model name").into());
@@ -171,7 +170,7 @@ impl Endpoint {
         Ok(())
     }
 
-    fn url(&self, resource: &str) -> clipboard::Result<Url> {
+    fn url(&self, resource: &str) -> crate::storage::Result<Url> {
         let mut url = Url::parse(self.base_url.trim())?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -224,7 +223,28 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn read(data: &Path) -> clipboard::Result<Self> {
+    pub(crate) fn backup_config(
+        bytes: &[u8],
+        local: Option<&Self>,
+    ) -> crate::storage::Result<Vec<u8>> {
+        let mut settings: Self = serde_json::from_slice(bytes)?;
+        for endpoint in &mut settings.endpoints {
+            // DPAPI protects keys for this machine. Never attach a local key
+            // to a server URL supplied by an archive for a different endpoint.
+            endpoint.encrypted_key = local.and_then(|current| {
+                current
+                    .endpoints
+                    .iter()
+                    .find(|saved| {
+                        saved.provider == endpoint.provider && saved.base_url == endpoint.base_url
+                    })
+                    .and_then(|saved| saved.encrypted_key.clone())
+            });
+        }
+        Ok(serde_json::to_vec(&settings)?)
+    }
+
+    pub fn read(data: &Path) -> crate::storage::Result<Self> {
         match fs::read(data.join("ai.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -240,7 +260,7 @@ impl Settings {
             .unwrap_or_else(|| Endpoint::new(provider))
     }
 
-    pub fn save(&mut self, data: &Path, endpoint: Endpoint) -> clipboard::Result<()> {
+    pub fn save(&mut self, data: &Path, endpoint: Endpoint) -> crate::storage::Result<()> {
         endpoint.validate()?;
         self.active = endpoint.provider;
         self.endpoints
@@ -290,8 +310,8 @@ impl Preset {
         self,
         endpoint: &Endpoint,
         text: String,
-        output: impl FnMut(String) -> clipboard::Result<()>,
-    ) -> clipboard::Result<()> {
+        output: impl FnMut(String) -> crate::storage::Result<()>,
+    ) -> crate::storage::Result<()> {
         let prompt = match self {
             Self::Translate => translation_prompt(crate::translation::target(&text, None).name()),
             Self::Summarize => "Summarize the user text in Chinese. Start with one sentence for the conclusion, then up to three points if needed. Output only the summary.".to_owned(),
@@ -334,9 +354,9 @@ pub struct Message {
     pub text: String,
 }
 
-pub async fn models(endpoint: &Endpoint) -> clipboard::Result<Vec<String>> {
+pub async fn models(endpoint: &Endpoint) -> crate::storage::Result<Vec<String>> {
     let secret = if endpoint.provider == Provider::ChatGptAccount {
-        login::access_token(&clipboard::data_directory()?, endpoint.proxy(), None).await?
+        login::access_token(&crate::storage::data_directory()?, endpoint.proxy(), None).await?
     } else {
         endpoint.key()?
     };
@@ -410,11 +430,11 @@ pub async fn stream(
     messages: &[Message],
     system: Option<&str>,
     translation: bool,
-    mut output: impl FnMut(String) -> clipboard::Result<()>,
-) -> clipboard::Result<()> {
+    mut output: impl FnMut(String) -> crate::storage::Result<()>,
+) -> crate::storage::Result<()> {
     endpoint.validate()?;
     let secret = if endpoint.provider == Provider::ChatGptAccount {
-        login::access_token(&clipboard::data_directory()?, endpoint.proxy(), None).await?
+        login::access_token(&crate::storage::data_directory()?, endpoint.proxy(), None).await?
     } else {
         endpoint.key()?
     };

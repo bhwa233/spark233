@@ -1,4 +1,4 @@
-use crate::{clipboard, settings::HotkeySpec, storage};
+use crate::{settings::HotkeySpec, storage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -309,7 +309,7 @@ impl Default for LauncherState {
 }
 
 impl LauncherState {
-    pub fn read(data: &Path) -> clipboard::Result<Self> {
+    pub fn read(data: &Path) -> crate::storage::Result<Self> {
         match fs::read(data.join("launcher-state.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -317,7 +317,7 @@ impl LauncherState {
         }
     }
 
-    pub fn save(&self, data: &Path) -> clipboard::Result<()> {
+    pub fn save(&self, data: &Path) -> crate::storage::Result<()> {
         fs::create_dir_all(data)?;
         storage::write_atomic(
             &data.join("launcher-state.json"),
@@ -351,17 +351,18 @@ impl LauncherState {
         self.pinned.iter().any(|id| id == app_id)
     }
 
-    pub fn add_alias(&mut self, app_id: &str, alias: &str) {
+    pub fn set_primary_alias(&mut self, app_id: &str, alias: &str) {
         let alias = alias.trim();
-        if alias.is_empty() {
-            return;
-        }
         let list = self.aliases.entry(app_id.to_owned()).or_default();
-        if !list
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(alias))
-        {
-            list.push(alias.to_owned());
+        if !list.is_empty() {
+            list.remove(0);
+        }
+        if !alias.is_empty() {
+            list.retain(|existing| !existing.eq_ignore_ascii_case(alias));
+            list.insert(0, alias.to_owned());
+        }
+        if list.is_empty() {
+            self.aliases.remove(app_id);
         }
     }
 
@@ -483,11 +484,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_one_app_preserves_other_aliases_and_clears_its_shortcut() {
+        let mut state = LauncherState::default();
+        state
+            .aliases
+            .insert("a".into(), vec!["old".into(), "secondary".into()]);
+        state.set_primary_alias("b", "other");
+        state.set_primary_alias("a", "new");
+        assert_eq!(state.aliases["a"], ["new", "secondary"]);
+        state.set_primary_alias("a", "");
+        assert_eq!(state.aliases["a"], ["secondary"]);
+        assert_eq!(state.aliases["b"], ["other"]);
+        state.set_app_hotkey("a".into(), "A".into(), HotkeySpec::parse("Ctrl+Alt+1"));
+        assert_eq!(state.app_hotkeys.len(), 1);
+        state.set_app_hotkey("a".into(), "A".into(), None);
+        assert!(state.app_hotkeys.is_empty());
+    }
+
+    #[test]
     fn launcher_state_persists_learning_memory_aliases_pins_and_quick_links() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = LauncherState::default();
         state.record_launch("nt", "app:notepad");
-        state.add_alias("app:notepad", "editor");
+        state.set_primary_alias("app:notepad", "editor");
         assert!(state.toggle_pin("app:notepad"));
         state.record_terminal("git status");
         state.record_web_search("rust gpui");

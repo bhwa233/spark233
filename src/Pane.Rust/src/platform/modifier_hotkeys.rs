@@ -1,4 +1,4 @@
-use crate::{clipboard::Result, settings::ModuleId};
+use crate::{settings::ModuleId, storage::Result};
 use gpui_kit::Window;
 use libloading::Library;
 use std::io;

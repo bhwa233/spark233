@@ -60,18 +60,38 @@ impl Shortcut {
     }
 }
 
-fn scan(directory: &Path, shortcuts: &mut Vec<Shortcut>) -> io::Result<()> {
+fn scan(directory: &Path, shortcuts: &mut Vec<Shortcut>, errors: &mut Vec<String>) {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         // A new Windows profile can have no per-user Programs directory.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            errors.push(format!("{}: {error}", directory.display()));
+            return;
+        }
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(format!("{}: {error}", directory.display()));
+                continue;
+            }
+        };
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            scan(&path, shortcuts)?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        if metadata.is_dir() {
+            // Start menu junctions can point back to an ancestor. Match the
+            // portable scanner's directory policy before descending.
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                scan(&path, shortcuts, errors);
+            }
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
@@ -82,7 +102,6 @@ fn scan(directory: &Path, shortcuts: &mut Vec<Shortcut>) -> io::Result<()> {
             shortcuts.push(Shortcut::new(name.to_owned(), path, identity));
         }
     }
-    Ok(())
 }
 
 pub fn index(
@@ -124,9 +143,7 @@ fn build_index(directories: &[PathBuf], portable_directories: Vec<PathBuf>) -> C
     let mut shortcuts = Vec::new();
     let mut errors = Vec::new();
     for directory in directories {
-        if let Err(error) = scan(directory, &mut shortcuts) {
-            errors.push(format!("{}: {error}", directory.display()));
-        }
+        scan(directory, &mut shortcuts, &mut errors);
     }
     match shell::apps_folder() {
         Ok(apps) => shortcuts.extend(apps),
@@ -287,6 +304,23 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "requires PANE_TEST_MENU with Broken.lnk, Sibling.lnk and a junction to Outside.lnk"]
+    fn start_menu_scan_skips_junctions_and_keeps_sibling_shortcuts() {
+        let directory = PathBuf::from(std::env::var_os("PANE_TEST_MENU").unwrap());
+        let mut shortcuts = Vec::new();
+        let mut errors = Vec::new();
+        shell::initialized(|| {
+            scan(&directory, &mut shortcuts, &mut errors);
+            Ok(())
+        })
+        .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut names: Vec<_> = shortcuts.into_iter().map(|item| item.name).collect();
+        names.sort();
+        assert_eq!(names, ["Broken", "Sibling"]);
+    }
+
+    #[test]
     fn windows_index_keeps_distinct_shortcuts_and_restores_portable_directories() {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
@@ -368,7 +402,10 @@ mod tests {
         assert_eq!(search(&added.apps, "ChildFixture").len(), 1);
         assert!(search(&added.apps, "DeepFixture").is_empty());
         let loaded = index(root, std::slice::from_ref(&programs), None).unwrap();
-        assert_eq!(loaded.portable_directories, [portable.clone()]);
+        assert_eq!(
+            loaded.portable_directories.as_slice(),
+            std::slice::from_ref(&portable)
+        );
         let removed = index(root, &[programs], Some(DirectoryChange::Remove(portable))).unwrap();
         assert!(removed.portable_directories.is_empty());
         assert!(search(&removed.apps, "PortableFixture").is_empty());

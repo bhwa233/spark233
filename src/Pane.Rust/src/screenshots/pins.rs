@@ -1,5 +1,5 @@
 use super::{Image, matches_session, open, open_regular, read_png, remove};
-use crate::{clipboard, storage};
+use crate::storage;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub(super) fn read_offer(
     session: &str,
     pid: u32,
     previous: u32,
-) -> clipboard::Result<Option<Request>> {
+) -> crate::storage::Result<Option<Request>> {
     let path = work.join("pin.json");
     if !path.try_exists()? {
         return Ok(None);
@@ -64,7 +64,7 @@ impl Request {
         card: &async_channel::Sender<PinOffer>,
         session: &str,
         pid: u32,
-    ) -> clipboard::Result<Image> {
+    ) -> crate::storage::Result<Image> {
         let id = edit.unwrap_or(session);
         let revision = uuid::Uuid::new_v4().simple().to_string();
         let previous = current(data, id)?;
@@ -121,7 +121,7 @@ impl Request {
         data: &Path,
         id: &str,
         revision: &str,
-    ) -> clipboard::Result<(Image, Option<PinBounds>)> {
+    ) -> crate::storage::Result<(Image, Option<PinBounds>)> {
         let result = &self.result;
         if result["action"] != "pin"
             || result["image"] != "pin.png"
@@ -186,7 +186,7 @@ fn insert(
     image: &Image,
     revision: &str,
     bounds: Option<PinBounds>,
-) -> clipboard::Result<()> {
+) -> crate::storage::Result<()> {
     let mut db = open(directory)?;
     let tx = db.transaction()?;
     tx.execute(
@@ -199,7 +199,7 @@ fn insert(
     Ok(())
 }
 
-pub(super) fn prepare_edit(directory: &Path, id: &str, work: &Path) -> clipboard::Result<()> {
+pub(super) fn prepare_edit(directory: &Path, id: &str, work: &Path) -> crate::storage::Result<()> {
     let (revision, _, bounds) = current(directory, id)?
         .ok_or_else(|| io::Error::other("This screenshot has no edit document"))?;
     let source = revision_path(directory, id, &revision);
@@ -217,7 +217,7 @@ pub(super) fn prepare_edit(directory: &Path, id: &str, work: &Path) -> clipboard
 fn current(
     directory: &Path,
     id: &str,
-) -> clipboard::Result<Option<(String, bool, Option<PinBounds>)>> {
+) -> crate::storage::Result<Option<(String, bool, Option<PinBounds>)>> {
     let db = open(directory)?;
     Ok(db
         .query_row(
@@ -228,7 +228,7 @@ fn current(
         .optional()?)
 }
 
-pub fn pinned(directory: &Path) -> clipboard::Result<Vec<(Image, Option<PinBounds>)>> {
+pub fn pinned(directory: &Path) -> crate::storage::Result<Vec<(Image, Option<PinBounds>)>> {
     let db = open(directory)?;
     let mut query = db.prepare(
         "SELECT id, s.width, s.height, revision, x, y, p.width, p.height
@@ -264,7 +264,7 @@ fn read_bounds(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Optio
     }))
 }
 
-pub fn set_pinned(directory: &Path, id: &str, pinned: bool) -> clipboard::Result<()> {
+pub fn set_pinned(directory: &Path, id: &str, pinned: bool) -> crate::storage::Result<()> {
     let db = open(directory)?;
     db.execute(
         "UPDATE pinned_images SET pinned=?1 WHERE id=?2",
@@ -273,7 +273,7 @@ pub fn set_pinned(directory: &Path, id: &str, pinned: bool) -> clipboard::Result
     Ok(())
 }
 
-pub fn save_bounds(directory: &Path, id: &str, bounds: PinBounds) -> clipboard::Result<()> {
+pub fn save_bounds(directory: &Path, id: &str, bounds: PinBounds) -> crate::storage::Result<()> {
     let db = open(directory)?;
     db.execute(
         "UPDATE pinned_images SET x=?1,y=?2,width=?3,height=?4 WHERE id=?5",
@@ -294,7 +294,10 @@ fn valid_document(document: &Value, width: u32, height: u32) -> bool {
         Some("spark233-pin") => document["shapes"].is_array(),
         Some("spark233-snowdraw") => {
             document["origin"].as_array().is_some_and(|origin| {
-                origin.len() == 2 && origin.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
+                origin.len() == 2
+                    && origin
+                        .iter()
+                        .all(|v| v.as_f64().is_some_and(f64::is_finite))
             }) && document["engine"].is_object()
         }
         _ => false,

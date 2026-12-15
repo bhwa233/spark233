@@ -16,18 +16,19 @@ if ($BuildOcr -and (!$OnnxRuntimeArchive -or !$VcRuntimeDirectory -or $StageDire
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (!$BuildOcr) {
     $rustCapture = Join-Path $repo 'src/Pane.Capture.Rust'
-    Push-Location $rustCapture
+    Push-Location $repo
     try {
-        & cargo.exe build --release --locked
+        $metadata = & cargo.exe metadata --no-deps --format-version 1 --locked --manifest-path (Join-Path $rustCapture 'Cargo.toml') | ConvertFrom-Json
+        if ($LASTEXITCODE) { throw 'Cannot locate Cargo capture output.' }
+        & cargo.exe build --release --locked -p pane-capture
         if ($LASTEXITCODE) { throw 'Rust native capture build failed.' }
     } finally {
         Pop-Location
     }
     $output = [IO.Path]::GetFullPath($OutputRoot)
     $publish = if ($StageDirectory) { [IO.Path]::GetFullPath($StageDirectory) } else { Join-Path $output 'NativeCapture' }
-    if (Test-Path -LiteralPath $publish) { Remove-Item -LiteralPath $publish -Recurse -Force }
     New-Item -ItemType Directory -Path $publish -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $rustCapture 'target/release/ScreenCapture.exe') -Destination $publish -Force
+    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release/ScreenCapture.exe') -Destination $publish -Force
     Get-ChildItem -LiteralPath (Join-Path $rustCapture 'notices') -File | Copy-Item -Destination $publish -Force
     Write-Host "Pane Capture build: $publish"
     return

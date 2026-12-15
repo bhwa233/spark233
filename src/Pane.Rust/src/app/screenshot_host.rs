@@ -46,8 +46,8 @@ pub(super) fn edit_screenshot(id: String, cx: &mut App) {
 }
 
 pub(super) fn restore_screenshot_cards(owner: AnyWindowHandle, cx: &mut App) {
-    let cards =
-        cx.background_spawn(async { crate::screenshots::pinned(&clipboard::data_directory()?) });
+    let cards = cx
+        .background_spawn(async { crate::screenshots::pinned(&crate::storage::data_directory()?) });
     let restore = cx.spawn(async move |cx| {
         let result = cards.await;
         cx.update(|cx| match result {

@@ -3,8 +3,10 @@ use crate::{
     launcher::{
         self, LauncherState,
         commands::{self, CommandTarget},
-        query::{self, FileAttachmentAction, ImageAction, Query, Row, TextAction, TextAttachment,
-            TextTarget, TextTargetAction, TextTargetKind},
+        query::{
+            self, FileAttachmentAction, ImageAction, Query, Row, TextAction, TextAttachment,
+            TextTarget, TextTargetAction, TextTargetKind,
+        },
         state::{IconStyle, KeepInput, QuickLinkHit, QuickLinkKind},
     },
     platform,
@@ -108,13 +110,15 @@ impl Apps {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = self.query_context().rows();
+        let rows = self.query_context().rows();
+        self.selected = query::selection_after_results(&self.rows, self.selected, &rows);
+        self.rows = rows;
     }
 
     fn selected_app(&self) -> Option<&launcher::Shortcut> {
         let row = self.selected?;
         match self.rows.get(row)? {
-            Row::App(index) => self.shortcuts.get(*index),
+            Row::App { index, .. } => self.shortcuts.get(*index),
             _ => None,
         }
     }
@@ -128,9 +132,9 @@ impl Apps {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let result = cx.background_spawn(async move {
-                state.save(&clipboard::data_directory()?)
-            }).await;
+            let result = cx
+                .background_spawn(async move { state.save(&crate::storage::data_directory()?) })
+                .await;
             let _ = model.update(cx, |list, cx| {
                 if revision != list.save_revision {
                     return;
@@ -233,8 +237,10 @@ impl Apps {
         self.refresh_results(cx);
 
         let trimmed = query.trim();
-        if trimmed.is_empty() || self.image_attachment.is_some()
-            || !self.attached_files.is_empty() || self.attached_text.is_some()
+        if trimmed.is_empty()
+            || self.image_attachment.is_some()
+            || !self.attached_files.is_empty()
+            || self.attached_text.is_some()
         {
             return;
         }
@@ -263,24 +269,21 @@ impl Apps {
         }
         let needle = trimmed.to_owned();
         let notes = cx.background_spawn(async move { query::search_notes(&needle) });
-        self.search.notes = Some(cx.spawn(async move |model, cx| {
-            match notes.await {
-                Ok(hits) => {
-                    let _ = model.update(cx, |model, cx| {
-                        model.note_hits = hits;
-                        model.refresh_results(cx);
-                    });
-                }
-                Err(error) => eprintln!("Note search failed: {error}"),
+        self.search.notes = Some(cx.spawn(async move |model, cx| match notes.await {
+            Ok(hits) => {
+                let _ = model.update(cx, |model, cx| {
+                    model.note_hits = hits;
+                    model.refresh_results(cx);
+                });
             }
+            Err(error) => eprintln!("Note search failed: {error}"),
         }));
         if self.state.web_suggestions && !trimmed.starts_with('>') {
             let query = trimmed.to_owned();
-            let suggestions = cx.background_spawn(async move {
-                commands::fetch_web_suggestions(&query).await
-            });
-            self.search.suggestions = Some(cx.spawn(async move |model, cx| {
-                match suggestions.await {
+            let suggestions =
+                cx.background_spawn(async move { commands::fetch_web_suggestions(&query).await });
+            self.search.suggestions =
+                Some(cx.spawn(async move |model, cx| match suggestions.await {
                     Ok(hits) => {
                         let _ = model.update(cx, |model, cx| {
                             model.web_suggestions = hits;
@@ -288,8 +291,7 @@ impl Apps {
                         });
                     }
                     Err(error) => eprintln!("Web suggestions failed: {error}"),
-                }
-            }));
+                }));
         }
     }
 
@@ -575,9 +577,10 @@ impl Apps {
                 app::dismiss(window, cx, false);
                 app::open_note_from_launcher(id, cx);
             }
-            Row::App(shortcut_index) => {
-                self.open_selected_app(shortcut_index, secondary, window, cx)
-            }
+            Row::App {
+                index: shortcut_index,
+                ..
+            } => self.open_selected_app(shortcut_index, secondary, window, cx),
         }
     }
 
@@ -722,7 +725,8 @@ impl Launcher {
 
     pub(crate) fn cancel_search(&mut self, cx: &mut Context<Self>) {
         self.text_target_probe = None;
-        self.apps.update(cx, |model, _| model.search = SearchTasks::default());
+        self.apps
+            .update(cx, |model, _| model.search = SearchTasks::default());
     }
 
     pub(crate) fn prepare_open(
@@ -961,6 +965,7 @@ impl Launcher {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let updated = result.is_ok();
         self.apps.update(cx, |delegate, cx| {
             delegate.loading = false;
             match result {
@@ -971,9 +976,10 @@ impl Launcher {
                     delegate.shortcuts = catalog.apps;
                     delegate.catalog_errors = catalog.errors;
                     delegate.error = None;
-                    delegate.rebuild_rows();
-                    let selected = (!delegate.rows.is_empty()).then_some(0);
-                    delegate.selected = selected;
+                    let rows = delegate.query_context().rows();
+                    delegate.selected =
+                        query::selection_after_results(&delegate.rows, delegate.selected, &rows);
+                    delegate.rows = rows;
                 }
                 Err(error) => {
                     delegate.error = Some(format!("Could not load launcher apps: {error}"));
@@ -981,6 +987,9 @@ impl Launcher {
             }
             cx.notify();
         });
+        if !updated {
+            return;
+        }
         let targets: Vec<(String, PathBuf)> = self
             .apps
             .read(cx)
@@ -991,20 +1000,30 @@ impl Launcher {
         if !targets.is_empty() {
             let job = cx.background_spawn(async move {
                 let mut map = HashMap::new();
-                if let Ok(dir) = clipboard::data_directory() {
-                    for (id, path) in targets {
-                        if let Ok(Some(png)) = launcher::icons::cached_icon_png(&dir, &path) {
+                let mut errors = Vec::new();
+                let dir = match crate::storage::data_directory() {
+                    Ok(dir) => dir,
+                    Err(error) => return (map, vec![error.to_string()]),
+                };
+                for (id, path) in targets {
+                    // Let dropping the old catalog task stop work between synchronous Shell calls.
+                    futures_lite::future::yield_now().await;
+                    match launcher::icons::cached_icon_png(&dir, &path) {
+                        Ok(Some(png)) => {
                             map.insert(id, png);
                         }
+                        Ok(None) => {}
+                        Err(error) => errors.push(format!("{}: {error}", path.display())),
                     }
                 }
-                map
+                (map, errors)
             });
             self.apps.update(cx, |list, cx| {
                 list.icon_load = Some(cx.spawn(async move |model, cx| {
-                    let icons = job.await;
+                    let (icons, errors) = job.await;
                     let _ = model.update(cx, |list, cx| {
                         list.icons = icons;
+                        list.catalog_errors.extend(errors);
                         cx.notify();
                     });
                 }));
@@ -1089,7 +1108,7 @@ impl Launcher {
                 Ok(Some(change)) => cx
                     .background_spawn(async move {
                         launcher::index(
-                            &clipboard::data_directory()?,
+                            &crate::storage::data_directory()?,
                             &platform::programs_folders()?,
                             Some(change),
                         )
@@ -1306,8 +1325,14 @@ impl Render for Launcher {
                                                     let launcher = launcher_for_app.clone();
                                                     let app_id = app_id.clone();
                                                     let app_name = name.clone();
-                                                    move |_, _, cx| {
+                                                    move |_, window, cx| {
                                                         let _ = launcher.update(cx, |view, cx| {
+                                                            let state = &view.apps.read(cx).state;
+                                                            let alias = state.aliases.get(&app_id).and_then(|v| v.first()).cloned().unwrap_or_default();
+                                                            let hotkey = state.app_hotkeys.iter().find(|item| item.app_id == app_id)
+                                                                .map(|item| item.spec.format()).unwrap_or_default();
+                                                            view.alias_input.update(cx, |input,cx| input.set_value(alias,window,cx));
+                                                            view.hotkey_input.update(cx, |input,cx| input.set_value(hotkey,window,cx));
                                                             view.editing_app =
                                                                 Some((app_id.clone(), app_name.clone()));
                                                             cx.notify();
@@ -1383,19 +1408,32 @@ impl Render for Launcher {
                             cx.listener(move |view, _, _, cx| {
                                 let alias = view.alias_input.read(cx).value().trim().to_owned();
                                 let hk_text = view.hotkey_input.read(cx).value().trim().to_owned();
+                                let spec = if hk_text.is_empty() {
+                                    None
+                                } else {
+                                    let parsed = HotkeySpec::parse(&hk_text);
+                                    let error = match parsed {
+                                        None => Some(crate::i18n::tr("快捷键无效，请输入组合键", "Enter a valid keyboard shortcut")),
+                                        Some(key) if key == HotkeySpec::new(windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_WIN,u32::from(b'V'))
+                                            || app::host_settings(cx).hotkeys.bindings().any(|spec| spec == key)
+                                            || app::folder_hotkeys(cx).any(|spec| spec == key)
+                                            || view.apps.read(cx).state.app_hotkeys.iter().any(|entry| entry.app_id != app_id && entry.spec == key)
+                                            => Some(crate::i18n::tr("这个组合键已分配", "This shortcut is already assigned")),
+                                        _ => None,
+                                    };
+                                    if let Some(error) = error {
+                                        view.apps.update(cx, |list,cx| {
+                                            list.error = Some(error.into());
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    parsed
+                                };
                                 view.apps.update(cx, |list, cx| {
-                                    if !alias.is_empty() {
-                                        list.state.add_alias(&app_id, &alias);
-                                    }
-                                    if !hk_text.is_empty()
-                                        && let Some(spec) = HotkeySpec::parse(&hk_text)
-                                    {
-                                        list.state.set_app_hotkey(
-                                            app_id.clone(),
-                                            app_name.clone(),
-                                            Some(spec),
-                                        );
-                                    }
+                                    list.error = None;
+                                    list.state.set_primary_alias(&app_id, &alias);
+                                    list.state.set_app_hotkey(app_id.clone(),app_name.clone(),spec);
                                     list.persist_state(cx);
                                     list.rebuild_rows();
                                     cx.notify();

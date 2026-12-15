@@ -1,4 +1,4 @@
-use crate::clipboard::Result;
+use crate::storage::Result;
 use gpui_kit::Window;
 use libloading::Library;
 use std::cell::Cell;

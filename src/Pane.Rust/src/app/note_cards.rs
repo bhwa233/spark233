@@ -1,18 +1,18 @@
 use super::{Mode, WindowHost, desktop_cards_view::note_visibility};
 use crate::desktop_cards::NoteVisibility;
+use crate::i18n::tr;
 use crate::{
     clipboard,
-    notes::{self, Attachment, Note},
     notes::service::{CardNote, Command},
+    notes::{self, Attachment, Note},
     platform,
     screenshots::PinBounds,
 };
 use gpui_kit::assets::IconName;
-use crate::i18n::tr;
 use gpui_kit::component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
-    input::{default_context_menu, InputEvent, InputHitArea, Textarea, TextareaState},
+    input::{InputEvent, InputHitArea, Textarea, TextareaState, default_context_menu},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -35,7 +35,11 @@ impl Render for Card {
         let content_width = (f32::from(viewport.width) - 34.0).max(80.0);
         let edit_images_max_h = (f32::from(viewport.height) * 0.55).max(120.0);
         let images = self.render_images(content_width, cx);
-        let input = if editing { &self.body } else { &self.display_body };
+        let input = if editing {
+            &self.body
+        } else {
+            &self.display_body
+        };
         if !editing && input.read(cx).value() != self.body.read(cx).value() {
             let value = self.body.read(cx).value();
             input.update(cx, |display, cx| display.set_value(value, window, cx));
@@ -44,30 +48,36 @@ impl Render for Card {
         let inner = div()
             .on_action(cx.listener(|card, _: &EditCard, window, cx| card.begin_edit(window, cx)))
             .on_action(cx.listener(|card, _: &CopyCard, window, cx| {
-                if let Err(error) = platform::clipboard::write_text(window, card.body.read(cx).value().to_string()) {
+                if let Err(error) =
+                    platform::clipboard::write_text(window, card.body.read(cx).value().to_string())
+                {
                     platform::startup_error(error.to_string(), cx).detach();
                 }
             }))
             .on_action(cx.listener(|card, _: &PinCard, window, cx| card.toggle_topmost(window, cx)))
-            .on_action(cx.listener(|card, _: &FoldCard, _, cx| card.detach_card(Some(usize::MAX), cx)))
+            .on_action(
+                cx.listener(|card, _: &FoldCard, _, cx| card.detach_card(Some(usize::MAX), cx)),
+            )
             .on_action(cx.listener(|card, _: &CloseCard, _, cx| card.unpin(cx)))
-            .capture_action(cx.listener(move |card, _: &gpui_kit::base::input::Paste, _, cx| {
-                if !editing {
-                    return;
-                }
-                match platform::clipboard::current_image() {
-                    Ok(Some(bytes)) => {
-                        card.save(true, Some(bytes), cx).detach();
-                        cx.stop_propagation();
+            .capture_action(
+                cx.listener(move |card, _: &gpui_kit::base::input::Paste, _, cx| {
+                    if !editing {
+                        return;
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        card.error = Some(error.to_string());
-                        cx.notify();
-                        cx.stop_propagation();
+                    match platform::clipboard::current_image() {
+                        Ok(Some(bytes)) => {
+                            card.save(true, Some(bytes), cx).detach();
+                            cx.stop_propagation();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            card.error = Some(error.to_string());
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
                     }
-                }
-            }))
+                }),
+            )
             .capture_key_down(cx.listener(move |card, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if key.key == "w" && key.modifiers.control {
@@ -92,7 +102,9 @@ impl Render for Card {
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(|card, event: &MouseMoveEvent, window, cx| {
-                let Some((start, moving)) = card.press else { return };
+                let Some((start, moving)) = card.press else {
+                    return;
+                };
                 if !event.dragging() {
                     card.press = None;
                     return;
@@ -119,27 +131,44 @@ impl Render for Card {
                     platform::startup_error(error.to_string(), cx).detach();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|card, _, _, _| card.press = None))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|card, _, _, _| card.press = None),
+            )
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .border_1()
             .border_color(if editing { accent } else { cx.theme().border })
-            .capture_any_mouse_down(cx.listener(move |card, event: &MouseDownEvent, window, cx| {
-                if !editing && event.button == MouseButton::Left {
-                    card.press(event, window, cx);
-                }
-            }))
+            .capture_any_mouse_down(
+                cx.listener(move |card, event: &MouseDownEvent, window, cx| {
+                    if !editing && event.button == MouseButton::Left {
+                        card.press(event, window, cx);
+                    }
+                }),
+            )
             .when(!images.is_empty(), |pane| {
                 pane.child(
-                    div().id("desktop-note-images").px(px(16.)).pt(px(12.))
-                        .max_h(px(edit_images_max_h)).overflow_y_scroll()
-                        .flex().flex_col().gap(px(4.)).children(images),
+                    div()
+                        .id("desktop-note-images")
+                        .px(px(16.))
+                        .pt(px(12.))
+                        .max_h(px(edit_images_max_h))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(images),
                 )
             })
             .child(
-                div().id("desktop-note-body").flex_1().min_h_0().flex().flex_col()
+                div()
+                    .id("desktop-note-body")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
                     .child(
                         Textarea::new(input)
                             .size_full()
@@ -150,17 +179,31 @@ impl Render for Card {
                             .px(px(16.))
                             .py(px(12.))
                             .context_menu(move |menu, _, cx| {
-                                let Some(input) = menu_input.upgrade() else { return menu };
-                                let menu = default_context_menu(menu, input.read(cx).context_menu_capabilities());
-                                let menu = if editing { menu } else {
+                                let Some(input) = menu_input.upgrade() else {
+                                    return menu;
+                                };
+                                let menu = default_context_menu(
+                                    menu,
+                                    input.read(cx).context_menu_capabilities(),
+                                );
+                                let menu = if editing {
+                                    menu
+                                } else {
                                     menu.menu(tr("编辑", "Edit"), Box::new(EditCard))
                                 };
                                 menu.separator()
                                     .menu(tr("复制全文", "Copy all"), Box::new(CopyCard))
                                     .separator()
-                                    .menu_with_check(tr("窗口置顶", "Always on top"), pinned, Box::new(PinCard))
+                                    .menu_with_check(
+                                        tr("窗口置顶", "Always on top"),
+                                        pinned,
+                                        Box::new(PinCard),
+                                    )
                                     .menu(tr("折叠回胶囊", "Fold into capsule"), Box::new(FoldCard))
-                                    .menu(tr("关闭桌面便签", "Close desktop note"), Box::new(CloseCard))
+                                    .menu(
+                                        tr("关闭桌面便签", "Close desktop note"),
+                                        Box::new(CloseCard),
+                                    )
                             }),
                     ),
             )
@@ -173,7 +216,11 @@ impl Render for Card {
                     ("note-card-attention", seq),
                     Animation::new(Duration::from_millis(420)),
                     move |el, delta| {
-                        let peak = if delta < 0.25 { delta / 0.25 } else { (1.0 - (delta - 0.25) / 0.75).max(0.0) };
+                        let peak = if delta < 0.25 {
+                            delta / 0.25
+                        } else {
+                            (1.0 - (delta - 0.25) / 0.75).max(0.0)
+                        };
                         el.rounded(radius)
                             .border(px(2.5 * peak))
                             .border_color(accent.alpha(0.95 * peak))
@@ -194,8 +241,12 @@ struct Entry {
 
 struct Cards(HashMap<i64, Entry>);
 pub(super) fn sync_visibility(user_toggle: bool, cx: &mut App) {
-    let entries: Vec<_> = cx.global::<Cards>().0.values()
-        .map(|entry| (entry.handle, entry.view.clone())).collect();
+    let entries: Vec<_> = cx
+        .global::<Cards>()
+        .0
+        .values()
+        .map(|entry| (entry.handle, entry.view.clone()))
+        .collect();
     for (handle, view) in entries {
         let _ = handle.update(cx, |_, window, cx| {
             let _ = view.update(cx, |card, cx| {
@@ -218,7 +269,8 @@ pub(super) fn sync_visibility(user_toggle: bool, cx: &mut App) {
                 }
                 let visible = platform::visible(window);
                 card.hidden_for_fullscreen = visibility == NoteVisibility::Fullscreen
-                    && (user_toggle || card.hidden_for_fullscreen
+                    && (user_toggle
+                        || card.hidden_for_fullscreen
                         || (visible && !super::desktop_cards_view::is_minimized(window)));
                 if visible && (user_toggle || card.hidden_for_fullscreen) {
                     WindowHost::hide(window, cx, false);
@@ -271,6 +323,43 @@ pub(crate) fn sync_title(id: i64, title: String, cx: &mut App) {
         });
     }
 }
+
+pub(super) fn refresh_after_sync(notes: &[Note], cx: &mut App) {
+    let cards: Vec<_> = cx
+        .global::<Cards>()
+        .0
+        .iter()
+        .filter(|(id, _)| **id > 0)
+        .map(|(id, entry)| (*id, entry.handle, entry.view.clone()))
+        .collect();
+    for (id, handle, view) in cards {
+        let note = notes.iter().find(|note| note.id == id).cloned();
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = view.update(cx, |card, cx| {
+                if editing(id, cx) || card.pending_body.is_some() || card.save_failed {
+                    return;
+                }
+                match note {
+                    Some(note) => {
+                        card.title = note.draft.title;
+                        card.last_body = note.draft.body.clone();
+                        card.body
+                            .update(cx, |body, cx| body.set_value(note.draft.body, window, cx));
+                        window.set_window_title(&note_window_title(id, &card.title));
+                        super::note_capsules::refresh_note(id, cx);
+                    }
+                    None => {
+                        cx.defer(move |cx| {
+                            close(id, cx);
+                            super::note_capsules::remove_from_queue(id, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+}
 pub(super) fn collect(id: Option<i64>, slot: usize, cx: &mut App) {
     let entries: Vec<_> = cx
         .global::<Cards>()
@@ -296,7 +385,12 @@ pub(super) fn install(cx: &mut App) {
 }
 
 pub(crate) fn attachment_error(id: i64, message: String, cx: &mut App) {
-    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+    if let Some(view) = cx
+        .global::<Cards>()
+        .0
+        .get(&id)
+        .map(|entry| entry.view.clone())
+    {
         let _ = view.update(cx, |card, cx| {
             card.error = Some(message);
             cx.notify();
@@ -305,14 +399,22 @@ pub(crate) fn attachment_error(id: i64, message: String, cx: &mut App) {
 }
 
 pub(crate) fn update_attachments(id: i64, items: &[Attachment], cx: &mut App) {
-    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+    if let Some(view) = cx
+        .global::<Cards>()
+        .0
+        .get(&id)
+        .map(|entry| entry.view.clone())
+    {
         let _ = view.update(cx, |card, cx| {
             let items = items.to_vec();
             let job = cx.background_spawn(async move {
-                items.into_iter().map(|item| {
-                    let aspect = image_aspect(&item.path);
-                    (item, aspect)
-                }).collect::<Vec<_>>()
+                items
+                    .into_iter()
+                    .map(|item| {
+                        let aspect = image_aspect(&item.path);
+                        (item, aspect)
+                    })
+                    .collect::<Vec<_>>()
             });
             card.attachment_load = Some(cx.spawn(async move |view, cx| {
                 let attachments = job.await;
@@ -351,7 +453,9 @@ pub(crate) fn edit_in_manager(id: i64, cx: &mut App) {
 }
 
 pub(super) fn is_visible(id: i64, cx: &App) -> bool {
-    cx.global::<Cards>().0.get(&id)
+    cx.global::<Cards>()
+        .0
+        .get(&id)
         .and_then(|entry| entry.view.upgrade())
         .and_then(|view| view.read(cx).bounds)
         .is_some_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
@@ -422,7 +526,12 @@ pub(super) fn bring_all_to_front(cx: &mut App) {
 }
 
 pub(super) fn fold(id: i64, cx: &mut App) {
-    if let Some(view) = cx.global::<Cards>().0.get(&id).map(|entry| entry.view.clone()) {
+    if let Some(view) = cx
+        .global::<Cards>()
+        .0
+        .get(&id)
+        .map(|entry| entry.view.clone())
+    {
         let _ = view.update(cx, |card, cx| card.detach_card(Some(usize::MAX), cx));
     }
 }
@@ -522,13 +631,15 @@ pub(super) fn focus(id: i64, cx: &mut App) -> bool {
     if super::desktop_cards_view::cards_hidden(cx) {
         super::desktop_cards_view::toggle_cards(cx);
     }
-    handle.update(cx, |_, window, cx| {
-        if is_visible(id, cx) {
-            platform::show(window, false);
-            platform::bring_to_front(window);
-            platform::engage_popup(window);
-        }
-    }).is_ok()
+    handle
+        .update(cx, |_, window, cx| {
+            if is_visible(id, cx) {
+                platform::show(window, false);
+                platform::bring_to_front(window);
+                platform::engage_popup(window);
+            }
+        })
+        .is_ok()
 }
 
 pub(crate) fn display(
@@ -704,9 +815,9 @@ pub(crate) fn display(
     Ok(())
 }
 
-type SaveTask = Task<clipboard::Result<Option<i64>>>;
+type SaveTask = Task<crate::storage::Result<Option<i64>>>;
 
-pub(crate) async fn flush_for_quit(cards: Vec<SaveTask>) -> clipboard::Result<()> {
+pub(crate) async fn flush_for_quit(cards: Vec<SaveTask>) -> crate::storage::Result<()> {
     let mut result = Ok(());
     for save in cards {
         result = result.and(save.await.map(|_| ()));
@@ -725,7 +836,8 @@ pub(crate) fn drafts(cx: &mut App) -> Vec<SaveTask> {
         .into_iter()
         .filter_map(|(editing, view)| {
             view.update(cx, |card, cx| {
-                (editing || card.pending_body.is_some() || card.save_failed).then(|| card.save(true, None, cx))
+                (editing || card.pending_body.is_some() || card.save_failed)
+                    .then(|| card.save(true, None, cx))
             })
             .ok()
             .flatten()
@@ -817,8 +929,11 @@ impl Card {
         .detach();
     }
 
-    fn remove_image(&mut self, attachment_id: i64, cx: &mut Context<Self>) {
-        if let Err(error) = self.commands.try_send(Command::RemoveAttachment(self.id, attachment_id)) {
+    fn remove_image(&mut self, attachment: Attachment, cx: &mut Context<Self>) {
+        if let Err(error) = self
+            .commands
+            .try_send(Command::RemoveAttachment(self.id, attachment))
+        {
             self.error = Some(error.to_string());
             cx.notify();
         }
@@ -832,6 +947,7 @@ impl Card {
             .filter(|(att, _)| notes::is_image_attachment(&att.path))
             .map(|(att, aspect)| {
                 let att_id = att.id;
+                let attachment = att.clone();
                 let path = att.path.clone();
                 let copy_path = path.clone();
                 let group = SharedString::from(format!("note-img-{att_id}"));
@@ -852,43 +968,51 @@ impl Card {
                             .h(px(height))
                             .object_fit(ObjectFit::Contain),
                     )
-                    .when(editing(self.id, cx), |image| image.child(
-                        div()
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .bg(surface)
-                            .opacity(0.0)
-                            .group_hover(group, |style| style.opacity(1.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                Button::new(("note-img-copy", att_id as usize))
-                                    .icon(IconName::Copy)
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip(crate::i18n::tr("复制图片", "Copy image"))
-                                    .accessibility_label(crate::i18n::tr("复制图片", "Copy image"))
-                                    .on_click(cx.listener(move |card, _, window, cx| {
-                                        card.copy_image(copy_path.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("note-img-remove", att_id as usize))
-                                    .icon(IconName::X)
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip(crate::i18n::tr("删除图片", "Remove image"))
-                                    .accessibility_label(crate::i18n::tr("删除图片", "Remove image"))
-                                    .on_click(cx.listener(move |card, _, _, cx| {
-                                        card.remove_image(att_id, cx);
-                                    })),
-                            ),
-                    ))
+                    .when(editing(self.id, cx), |image| {
+                        image.child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .p(px(2.))
+                                .rounded(px(4.))
+                                .bg(surface)
+                                .opacity(0.0)
+                                .group_hover(group, |style| style.opacity(1.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(("note-img-copy", att_id as usize))
+                                        .icon(IconName::Copy)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip(crate::i18n::tr("复制图片", "Copy image"))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "复制图片",
+                                            "Copy image",
+                                        ))
+                                        .on_click(cx.listener(move |card, _, window, cx| {
+                                            card.copy_image(copy_path.clone(), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("note-img-remove", att_id as usize))
+                                        .icon(IconName::X)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip(crate::i18n::tr("删除图片", "Remove image"))
+                                        .accessibility_label(crate::i18n::tr(
+                                            "删除图片",
+                                            "Remove image",
+                                        ))
+                                        .on_click(cx.listener(move |card, _, _, cx| {
+                                            card.remove_image(attachment.clone(), cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .into_any_element()
             })
             .collect()
@@ -914,20 +1038,28 @@ impl Card {
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.press = None;
         let display = self.display_body.read(cx);
-        let offset = display.hit_test(event.position).and_then(|hit| match hit.area {
-            InputHitArea::Text { offset, .. } => Some(offset),
-            _ => None,
-        });
+        let offset = display
+            .hit_test(event.position)
+            .and_then(|hit| match hit.area {
+                InputHitArea::Text { offset, .. } => Some(offset),
+                _ => None,
+            });
         let on_text = offset.is_some_and(|offset| {
-            display.range_to_bounds(&(offset..offset)).is_some_and(|caret| {
-                event.position.y >= caret.top() && event.position.y <= caret.bottom()
-                    && (event.position.x - caret.left()).abs() <= px(16.) / 2.
-            })
+            display
+                .range_to_bounds(&(offset..offset))
+                .is_some_and(|caret| {
+                    event.position.y >= caret.top()
+                        && event.position.y <= caret.bottom()
+                        && (event.position.x - caret.left()).abs() <= px(16.) / 2.
+                })
         });
         if event.click_count == 2 {
-            let offset = offset.filter(|_| on_text).unwrap_or_else(|| display.value().len());
+            let offset = offset
+                .filter(|_| on_text)
+                .unwrap_or_else(|| display.value().len());
             self.begin_edit(window, cx);
-            self.body.update(cx, |input, cx| input.set_selected_range(offset..offset, cx));
+            self.body
+                .update(cx, |input, cx| input.set_selected_range(offset..offset, cx));
             cx.stop_propagation();
         } else if !on_text {
             self.press = Some((event.position, false));
@@ -936,7 +1068,10 @@ impl Card {
     }
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.bounds.is_some_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible) {
+        if !self
+            .bounds
+            .is_some_and(|bounds| note_visibility(bounds, cx) == NoteVisibility::Visible)
+        {
             return;
         }
         if let Some(entry) = cx.global_mut::<Cards>().0.get_mut(&self.id) {
@@ -1008,7 +1143,7 @@ impl Card {
         let revision = self.save_revision;
         self.pending_body = Some(body.clone());
         cx.spawn(async move |view, cx| {
-            let result: clipboard::Result<Option<i64>> = receive
+            let result: crate::storage::Result<Option<i64>> = receive
                 .recv()
                 .await
                 .map_err(Into::into)
@@ -1075,7 +1210,9 @@ impl Card {
     }
 
     fn layout(&mut self, bounds: Option<PinBounds>, window: &Window, cx: &mut Context<Self>) {
-        if bounds.is_some_and(|area| note_visibility(area, cx) == NoteVisibility::Fullscreen) != self.hidden_for_fullscreen {
+        if bounds.is_some_and(|area| note_visibility(area, cx) == NoteVisibility::Fullscreen)
+            != self.hidden_for_fullscreen
+        {
             cx.defer(|cx| sync_visibility(false, cx));
         }
         self.bounds = bounds;

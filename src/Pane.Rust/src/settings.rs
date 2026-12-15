@@ -1,4 +1,4 @@
-use crate::{clipboard, i18n::Language, storage};
+use crate::{i18n::Language, storage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -130,15 +130,25 @@ impl HotkeySpec {
         parts.join("+")
     }
 
+    pub fn is_combination(self) -> bool {
+        // Match the recorder: a keyboard key plus a modifier. Mouse buttons
+        // and modifier-only gestures use separate Windows input paths.
+        self.modifiers != 0
+            && self.modifiers & !(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN) == 0
+            && (1..=0xfe).contains(&self.vk)
+            && !matches!(self.vk, 1 | 2 | 4..=6 | 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         let mut modifiers = 0u32;
         let mut vk = None;
-        for part in text.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        for part in text.split('+').map(str::trim) {
             match part.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => modifiers |= MOD_CONTROL,
                 "alt" => modifiers |= MOD_ALT,
                 "shift" => modifiers |= MOD_SHIFT,
                 "win" | "meta" | "super" => modifiers |= MOD_WIN,
+                _ if vk.is_some() => return None,
                 "space" => vk = Some(u32::from(VK_SPACE)),
                 other if other.len() == 1 => {
                     let ch = other.as_bytes()[0].to_ascii_uppercase();
@@ -166,7 +176,8 @@ impl HotkeySpec {
                 _ => return None,
             }
         }
-        Some(Self { modifiers, vk: vk? })
+        let spec = Self { modifiers, vk: vk? };
+        spec.is_combination().then_some(spec)
     }
 }
 
@@ -181,6 +192,51 @@ pub struct HotkeysConfig {
     pub screenshot_history: HotkeySpec,
     pub desktop_cards: HotkeySpec,
     pub pause_double_tap_in_fullscreen: bool,
+}
+
+impl HotkeysConfig {
+    pub fn bindings(&self) -> impl Iterator<Item = HotkeySpec> {
+        [
+            self.launcher,
+            self.clipboard,
+            self.notes,
+            self.screenshots,
+            self.screenshot_history,
+            self.desktop_cards,
+        ]
+        .into_iter()
+        .chain(self.words)
+    }
+
+    pub fn validate(
+        &self,
+        other: impl IntoIterator<Item = HotkeySpec>,
+    ) -> Result<(), &'static str> {
+        for (index, spec) in self.bindings().enumerate() {
+            if spec == HotkeySpec::new(MOD_WIN, u32::from(b'V')) {
+                return Err(crate::i18n::tr(
+                    "请在剪贴板设置中接管 Win+V",
+                    "Use the Clipboard setting to take over Win+V",
+                ));
+            }
+            if self.bindings().take(index).any(|other| other == spec) {
+                return Err(crate::i18n::tr(
+                    "这个组合键已分配",
+                    "This shortcut is already assigned",
+                ));
+            }
+        }
+        if other
+            .into_iter()
+            .any(|spec| self.bindings().any(|key| key == spec))
+        {
+            return Err(crate::i18n::tr(
+                "这个组合键已分配",
+                "This shortcut is already assigned",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for HotkeysConfig {
@@ -310,25 +366,61 @@ impl Default for HostSettings {
 }
 
 impl HostSettings {
-    pub fn read(data: &Path) -> clipboard::Result<Self> {
+    pub fn read(data: &Path) -> crate::storage::Result<Self> {
         let path = data.join("host-settings.json");
         let mut settings: Self = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error.into()),
         };
+        if settings.version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported settings version {}", settings.version),
+            )
+            .into());
+        }
         for id in ModuleId::ALL {
             settings.modules.entry(id).or_insert(true);
         }
         Ok(settings)
     }
 
-    pub fn save(&self, data: &Path) -> clipboard::Result<()> {
+    pub fn save(&self, data: &Path) -> crate::storage::Result<()> {
+        self.save_with_sync(data, true)
+    }
+
+    pub(crate) fn save_with_sync(
+        &self,
+        data: &Path,
+        queue_sync: bool,
+    ) -> crate::storage::Result<()> {
+        let _write = SETTINGS_WRITE
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
         fs::create_dir_all(data)?;
-        storage::write_atomic(
-            &data.join("host-settings.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )?;
+        let mut value = serde_json::to_value(self)?;
+        let path = data.join("host-settings.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let previous: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(pending) = previous.get("pending_sync") {
+                    let pending: BTreeMap<String, serde_json::Value> =
+                        serde_json::from_value(pending.clone())?;
+                    value["pending_sync"] = serde_json::to_value(pending)?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if queue_sync && let Some(credentials) = crate::sync::StoredCredentials::read(data)? {
+            // Keep local settings and their upload intent in the same atomic file.
+            if value.get("pending_sync").is_none() {
+                value["pending_sync"] = serde_json::json!({});
+            }
+            value["pending_sync"][credentials.context_id()] = self.sync_allowlist();
+        }
+        storage::write_atomic(&path, &serde_json::to_vec_pretty(&value)?)?;
         Ok(())
     }
 
@@ -403,6 +495,8 @@ impl HostSettings {
     }
 }
 
+pub(crate) static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,10 +517,12 @@ mod tests {
     #[test]
     fn host_settings_roundtrip_and_sync_allowlist_preserve_local_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = HostSettings::default();
-        settings.language = Language::ZhHans;
-        settings.theme = ThemeMode::Dark;
-        settings.large_files_directory = Some(dir.path().join("assets"));
+        let mut settings = HostSettings {
+            language: Language::ZhHans,
+            theme: ThemeMode::Dark,
+            large_files_directory: Some(dir.path().join("assets")),
+            ..Default::default()
+        };
         settings.set_module_enabled(ModuleId::Traffic, false);
         settings.save(dir.path()).unwrap();
 
@@ -438,8 +534,10 @@ mod tests {
 
         let synced = loaded.sync_allowlist();
         assert!(synced.get("large_files_directory").is_none());
-        let mut other = HostSettings::default();
-        other.large_files_directory = Some(PathBuf::from(r"D:\LocalOnly"));
+        let mut other = HostSettings {
+            large_files_directory: Some(PathBuf::from(r"D:\LocalOnly")),
+            ..Default::default()
+        };
         other.apply_sync_allowlist(&synced);
         assert_eq!(other.language, Language::ZhHans);
         assert_eq!(
@@ -449,5 +547,46 @@ mod tests {
 
         let parsed = HotkeySpec::parse("Ctrl+Alt+Space").unwrap();
         assert_eq!(parsed.format(), "Ctrl+Alt+Space");
+    }
+
+    #[test]
+    fn shortcuts_distinguish_combinations_from_double_taps_and_conflicts() {
+        for raw in [
+            "A",
+            "Space",
+            "Ctrl+A+B",
+            "Ctrl++A",
+            "Alt+VK_0x01",
+            "Ctrl+VK_0xA0",
+            "VK_0xA0",
+            "Left Shift ×2",
+        ] {
+            assert!(HotkeySpec::parse(raw).is_none(), "{raw}");
+        }
+        let double = HotkeySpec::parse_double_tap("Left Shift ×2").unwrap();
+        assert_eq!(double.double_tap_key(), Some(0xa0));
+        for raw in ["Ctrl+Alt+A", "Shift+F24", "Win+VK_0xBA"] {
+            assert_eq!(HotkeySpec::parse(raw).unwrap().format(), raw);
+        }
+        let mut config = HotkeysConfig::default();
+        assert!(config.validate([]).is_ok());
+        assert!(config.validate([config.notes]).is_err());
+        config.words = Some(config.desktop_cards);
+        assert!(config.validate([]).is_err());
+        config.words = HotkeySpec::parse("Win+V");
+        assert!(config.validate([]).is_err());
+    }
+
+    #[test]
+    fn missing_settings_use_defaults_but_damaged_settings_remain_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(HostSettings::read(dir.path()).is_ok());
+        let path = dir.path().join("host-settings.json");
+        fs::write(&path, b"{broken settings").unwrap();
+        assert!(HostSettings::read(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken settings");
+        fs::write(&path, br#"{"version":2}"#).unwrap();
+        assert!(HostSettings::read(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"version":2}"#);
     }
 }

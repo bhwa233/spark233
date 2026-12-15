@@ -1,6 +1,5 @@
 use super::{Mode, WindowHost};
 use crate::{
-    clipboard,
     file_panel::DialogTarget,
     folder_jump::{Entry, Event, Native, Settings},
     platform,
@@ -37,6 +36,12 @@ struct Runtime {
     error: Option<String>,
 }
 impl Global for Runtime {}
+
+pub(crate) fn folder_hotkeys(cx: &App) -> impl Iterator<Item = HotkeySpec> {
+    cx.try_global::<Runtime>()
+        .into_iter()
+        .flat_map(|runtime| [runtime.settings.jump_hotkey, runtime.settings.menu_hotkey])
+}
 
 impl Runtime {
     fn configure(&self, module_enabled: bool) {
@@ -157,7 +162,7 @@ pub(super) fn install(owner: AnyWindowHandle, cx: &mut App) -> Result<(), String
     )]);
     cx.set_global(Runtime::default());
     let initialize = cx.background_spawn(async {
-        let settings = Settings::read(&clipboard::data_directory()?)?;
+        let settings = Settings::read(&crate::storage::data_directory()?)?;
         let (native, events) = Native::start()?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((Arc::new(native), settings, events))
     });
@@ -908,13 +913,6 @@ impl View {
                 crate::i18n::tr("选择目录快捷键无效", "Invalid choose a folder shortcut")
                     .to_owned(),
             ),
-            (Some(jump), Some(menu)) if jump.modifiers == 0 || menu.modifiers == 0 => Some(
-                crate::i18n::tr(
-                    "目录跳转快捷键必须包含修饰键",
-                    "Folder jump shortcuts require a modifier key",
-                )
-                .to_owned(),
-            ),
             (Some(jump), Some(menu)) if jump == menu => Some(
                 crate::i18n::tr(
                     "目录跳转快捷键不能相同",
@@ -923,6 +921,30 @@ impl View {
                 .to_owned(),
             ),
             (Some(jump), Some(menu)) => {
+                let host = super::host_settings(cx);
+                let conflict = [jump, menu].into_iter().any(|key| {
+                    key == HotkeySpec::new(
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_WIN,
+                        u32::from(b'V'),
+                    ) || host.hotkeys.bindings().any(|other| key == other)
+                        || super::launcher_catalog(cx).is_some_and(|view| {
+                            view.read(cx)
+                                .model()
+                                .read(cx)
+                                .state
+                                .app_hotkeys
+                                .iter()
+                                .any(|entry| entry.spec == key)
+                        })
+                });
+                if conflict {
+                    self.error = Some(
+                        crate::i18n::tr("这个组合键已分配", "This shortcut is already assigned")
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 settings.jump_hotkey = jump;
                 settings.menu_hotkey = menu;
                 self.change(settings, window, cx);
@@ -938,7 +960,8 @@ impl View {
         }
         self.busy = true;
         self.error = None;
-        let job = cx.background_spawn(async move { settings.write(&clipboard::data_directory()?) });
+        let job =
+            cx.background_spawn(async move { settings.write(&crate::storage::data_directory()?) });
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |view, cx| {

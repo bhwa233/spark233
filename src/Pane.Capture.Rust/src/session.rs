@@ -79,7 +79,9 @@ impl SessionConfig {
             } else if let Some(value) = arg.strip_prefix("--spark233-session-dir=") {
                 let path = PathBuf::from(value);
                 if !path.is_absolute() || !path.is_dir() {
-                    return Err(anyhow!("--spark233-session-dir must be an existing absolute directory"));
+                    return Err(anyhow!(
+                        "--spark233-session-dir must be an existing absolute directory"
+                    ));
                 }
                 config.session_dir = Some(path);
             } else if let Some(value) = arg.strip_prefix("--spark233-capture-max-side=") {
@@ -140,6 +142,8 @@ impl SessionConfig {
         Ok(())
     }
 
+    // The protocol writes three separate artifacts and their dimensions as one
+    // offer. Keep these fields explicit for the host handoff contract.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_pin(
         &self,
@@ -270,8 +274,8 @@ pub fn decode_pin_document(
         let mut document = snapshot
             .into_document()
             .context("restore snowdraw document")?;
-        let source = SourceImage::new(source_rgba)?
-            .with_placement(Point::new(origin[0], origin[1]), 1.0)?;
+        let source =
+            SourceImage::new(source_rgba)?.with_placement(Point::new(origin[0], origin[1]), 1.0)?;
         document.set_background(Some(source));
         return Ok((document, origin));
     }
@@ -312,19 +316,21 @@ pub fn copy_image_to_clipboard(rgba: &RgbaImage, png_bytes: &[u8]) -> Result<()>
     let pixel_bytes = width as usize * height as usize * 4;
     let dib_size = header_size + pixel_bytes;
 
-    let mut header = BITMAPV5HEADER::default();
-    header.bV5Size = header_size as u32;
-    header.bV5Width = width as i32;
-    header.bV5Height = -(height as i32); // top-down DIB
-    header.bV5Planes = 1;
-    header.bV5BitCount = 32;
-    header.bV5Compression = BI_BITFIELDS;
-    header.bV5SizeImage = pixel_bytes as u32;
-    header.bV5RedMask = 0x00FF_0000;
-    header.bV5GreenMask = 0x0000_FF00;
-    header.bV5BlueMask = 0x0000_00FF;
-    header.bV5AlphaMask = 0xFF00_0000;
-    header.bV5CSType = 0x7352_4742; // LCS_sRGB ('sRGB')
+    let header = BITMAPV5HEADER {
+        bV5Size: header_size as u32,
+        bV5Width: width as i32,
+        bV5Height: -(height as i32), // top-down DIB
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: pixel_bytes as u32,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        bV5CSType: 0x7352_4742, // LCS_sRGB ('sRGB')
+        ..Default::default()
+    };
 
     unsafe {
         OpenClipboard(None).context("open Windows clipboard")?;
@@ -343,7 +349,11 @@ pub fn copy_image_to_clipboard(rgba: &RgbaImage, png_bytes: &[u8]) -> Result<()>
                 header_size,
             );
             let dst = std::slice::from_raw_parts_mut(ptr.add(header_size), pixel_bytes);
-            for (chunk_dst, chunk_src) in dst.chunks_exact_mut(4).zip(rgba.as_raw().chunks_exact(4))
+            for (chunk_dst, chunk_src) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgba.as_raw().as_chunks::<4>().0)
             {
                 chunk_dst[0] = chunk_src[2]; // B
                 chunk_dst[1] = chunk_src[1]; // G

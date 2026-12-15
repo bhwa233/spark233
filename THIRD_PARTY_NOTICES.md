@@ -34,7 +34,7 @@ The spark233 packages include a separate `NativeCapture/ScreenCapture.exe` helpe
 | --- | --- | --- |
 | `snow-capture`, `snow-ui-selector`, `snow-stitch-images` | [mg-chao/snow-shot](https://github.com/mg-chao/snow-shot) (`b80f2208`), GPL-3.0-or-later | `LICENSE.snow-shot.txt` |
 | `snow-draw-gpui`, `snow-draw-engine`, `mg-chao/gpui` | [mg-chao/snow-draw-gpui](https://github.com/mg-chao/snow-draw-gpui) (`e838169b`), [mg-chao/snow-draw-engine](https://github.com/mg-chao/snow-draw-engine) (`42bc08f7`), [mg-chao/gpui](https://github.com/mg-chao/gpui) (`2c0bf70b`), Apache-2.0 | `LICENSE.snow-draw.txt`, `NOTICE.snow-draw-gpui.txt` |
-| `rqrr` | Pure Rust QR decoder (`0.10`), MIT / Apache-2.0 | Locked in `src/Pane.Capture.Rust/Cargo.lock` |
+| `rqrr` | Pure Rust QR decoder (`0.10`), MIT / Apache-2.0 | Locked in `Cargo.lock` |
 
 ### Legacy Pane installed app payload
 
@@ -59,7 +59,7 @@ The Windows x64 Rust distribution uses the native `spark233.exe` and `Pane.Nativ
 | Windows bindings (`windows`, `windows-sys`) | 0.62 / 0.61 | MIT / Apache-2.0; [microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | Compression & imaging (`image`, `flate2`) | 0.25 / 1.1 | MIT / Apache-2.0 |
 | WGestures XML settings parser (`roxmltree`) | 0.21.2 | MIT / Apache-2.0; [RazrFalcon/roxmltree](https://github.com/RazrFalcon/roxmltree) |
-| Serialization, HTTP/URL, async & utilities (`serde`, `serde_json`, `chrono`, `regex`, `url`, `uuid`, `semver`, `base64`, `libloading`, `async-channel`, `async-process`, `futures-lite`, `tempfile`, `raw-window-handle`) | Locked in `src/Pane.Rust/Cargo.lock` | MIT / Apache-2.0 / ISC |
+| Serialization, HTTP/URL, async & utilities (`serde`, `serde_json`, `chrono`, `regex`, `url`, `uuid`, `semver`, `base64`, `libloading`, `async-channel`, `async-process`, `futures-lite`, `tempfile`, `raw-window-handle`) | Locked in `Cargo.lock` | MIT / Apache-2.0 / ISC |
 
 The Rust packages include the `NativeCapture/` notices listed above and the
 ImageReader runtime notices in `NativeOcr/legal/`. The

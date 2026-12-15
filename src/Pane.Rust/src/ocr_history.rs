@@ -1,4 +1,4 @@
-use crate::{clipboard, ocr};
+use crate::ocr;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{io, path::Path};
@@ -14,7 +14,7 @@ pub struct Saved {
     pub revisions: Vec<String>,
 }
 
-fn open(directory: &Path) -> clipboard::Result<Connection> {
+fn open(directory: &Path) -> crate::storage::Result<Connection> {
     std::fs::create_dir_all(directory)?;
     let db = Connection::open(directory.join("ocr.sqlite3"))?;
     db.execute_batch(
@@ -35,7 +35,7 @@ fn open(directory: &Path) -> clipboard::Result<Connection> {
     Ok(db)
 }
 
-pub fn list(directory: &Path) -> clipboard::Result<Vec<Entry>> {
+pub fn list(directory: &Path) -> crate::storage::Result<Vec<Entry>> {
     let db = open(directory)?;
     let mut query = db.prepare("SELECT id, created_at FROM recognition ORDER BY id DESC")?;
     let rows = query.query_map([], |row| {
@@ -47,7 +47,7 @@ pub fn list(directory: &Path) -> clipboard::Result<Vec<Entry>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn archive(directory: &Path, recognition: &ocr::Recognition) -> clipboard::Result<i64> {
+pub fn archive(directory: &Path, recognition: &ocr::Recognition) -> crate::storage::Result<i64> {
     let db = open(directory)?;
     let lines = serde_json::to_string(&recognition.lines)?;
     Ok(db.query_row(
@@ -57,7 +57,7 @@ pub fn archive(directory: &Path, recognition: &ocr::Recognition) -> clipboard::R
     )?)
 }
 
-pub fn load(directory: &Path, id: i64) -> clipboard::Result<Saved> {
+pub fn load(directory: &Path, id: i64) -> crate::storage::Result<Saved> {
     let mut db = open(directory)?;
     let tx = db.transaction()?;
     let (image, lines): (Vec<u8>, String) = tx.query_row(
@@ -82,7 +82,7 @@ pub fn load(directory: &Path, id: i64) -> clipboard::Result<Saved> {
     })
 }
 
-pub fn revise(directory: &Path, id: i64, text: &str, original: &str) -> clipboard::Result<()> {
+pub fn revise(directory: &Path, id: i64, text: &str, original: &str) -> crate::storage::Result<()> {
     let mut db = open(directory)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let previous: Option<String> = tx
@@ -102,13 +102,13 @@ pub fn revise(directory: &Path, id: i64, text: &str, original: &str) -> clipboar
     Ok(())
 }
 
-pub fn remove(directory: &Path, id: i64) -> clipboard::Result<()> {
+pub fn remove(directory: &Path, id: i64) -> crate::storage::Result<()> {
     let db = open(directory)?;
     db.execute("DELETE FROM recognition WHERE id = ?1", [id])?;
     Ok(())
 }
 
-pub fn backup(directory: &Path, destination: &Path) -> clipboard::Result<()> {
+pub fn backup(directory: &Path, destination: &Path) -> crate::storage::Result<()> {
     let db = open(directory)?;
     let parent = destination
         .parent()
@@ -123,7 +123,7 @@ pub fn backup(directory: &Path, destination: &Path) -> clipboard::Result<()> {
     Ok(())
 }
 
-pub fn restore(directory: &Path, source: &Path) -> clipboard::Result<()> {
+pub fn restore(directory: &Path, source: &Path) -> crate::storage::Result<()> {
     let mut target = open(directory)?;
     let backup = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Keep the source read transaction open from validation through the copy.
@@ -149,7 +149,7 @@ pub fn restore(directory: &Path, source: &Path) -> clipboard::Result<()> {
     copy_database(&backup, &mut target)
 }
 
-fn copy_database(source: &Connection, destination: &mut Connection) -> clipboard::Result<()> {
+fn copy_database(source: &Connection, destination: &mut Connection) -> crate::storage::Result<()> {
     if matches!(
         Backup::new(source, destination)?.step(-1)?,
         StepResult::Done

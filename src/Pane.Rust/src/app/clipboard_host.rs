@@ -116,7 +116,7 @@ pub(super) fn start_clipboard(
         }
     });
     let data =
-        cx.background_spawn(async { clipboard::History::open(&clipboard::data_directory()?) });
+        cx.background_spawn(async { clipboard::History::open(&crate::storage::data_directory()?) });
     let quit_view = view.downgrade();
     let replacement = win_v.map(|(send, receive)| {
         let _ = send.try_send(win_v::Action::Refresh);
@@ -289,7 +289,7 @@ pub(super) fn start_clipboard(
                                         ("image", None, Some(hash))
                                     }
                                 };
-                                if let Ok(dir) = clipboard::data_directory()
+                                if let Ok(dir) = crate::storage::data_directory()
                                     && crate::sync::StoredCredentials::read(&dir)
                                         .ok()
                                         .flatten()

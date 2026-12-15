@@ -1,4 +1,4 @@
-use crate::{ai, app, clipboard, platform};
+use crate::{ai, app, platform};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
@@ -62,7 +62,8 @@ impl AiPanel {
     }
 
     pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let read = cx.background_spawn(async { ai::Settings::read(&clipboard::data_directory()?) });
+        let read =
+            cx.background_spawn(async { ai::Settings::read(&crate::storage::data_directory()?) });
         self.load = Some(cx.spawn_in(window, async move |entity, cx| {
             let settings = read.await;
             let _ = cx.update(|window, cx| {
@@ -153,7 +154,7 @@ impl AiPanel {
             } else if !key.is_empty() {
                 endpoint.change_key(Some(&key))?;
             }
-            settings.save(&clipboard::data_directory()?, endpoint)?;
+            settings.save(&crate::storage::data_directory()?, endpoint)?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(settings)
         });
         self.load = Some(cx.spawn_in(window, async move |view, cx| {
@@ -315,7 +316,7 @@ impl AiPanel {
                                     view.error = None;
                                     let proxy = view.proxy.read(cx).value().trim().to_owned();
                                     let job = cx.background_spawn(async move {
-                                        let data = clipboard::data_directory()?;
+                                        let data = crate::storage::data_directory()?;
                                         ai::login::sign_in(
                                             &data,
                                             (!proxy.is_empty()).then_some(proxy.as_str()),
@@ -354,7 +355,7 @@ impl AiPanel {
                                     view.models.clear();
                                     let proxy = view.edited_endpoint(cx).proxy;
                                     let job = cx.background_spawn(async move {
-                                        let data = clipboard::data_directory()?;
+                                        let data = crate::storage::data_directory()?;
                                         ai::login::sign_out(
                                             &data,
                                             (!proxy.is_empty()).then_some(proxy.as_str()),
@@ -471,7 +472,9 @@ impl Render for AiPanel {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(app::chrome::window_caption_controls("ai-win", window, false))
+                        .child(app::chrome::window_caption_controls(
+                            "ai-win", window, false,
+                        ))
                         .child(
                             Button::new("ai-close")
                                 .icon(IconName::X)

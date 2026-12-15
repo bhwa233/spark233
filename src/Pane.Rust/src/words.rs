@@ -236,9 +236,10 @@ mod tests {
 
     #[test]
     fn split_keeps_entity_boundaries_and_utf8_offsets() {
-        let source =
-            "\u{4e2d}\u{6587}\u{ff0c} test@example.org 2026-12-02 https://example.org/a. \u{1f4cc}";
-        let split = split(source.to_owned());
+        let source = String::from(
+            "\u{4e2d}\u{6587}\u{ff0c} test@example.org 2026-12-02 https://example.org/a. \u{1f4cc}",
+        );
+        let split = split(source.clone());
         let entities: Vec<_> = split
             .pieces
             .iter()

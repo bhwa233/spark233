@@ -41,6 +41,22 @@ impl Card {
 }
 
 impl Launcher {
+    pub(crate) fn stop_attachment_ai(&mut self, cx: &mut Context<Self>) {
+        if let Some(card) = &mut self.ai_card {
+            card.request = None;
+            card.paste = None;
+            card.completed = false;
+            card.error = Some(
+                tr(
+                    "AI 模块已停用，已保留当前回答",
+                    "AI is disabled. The current answer was preserved.",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+        }
+    }
+
     pub(super) fn run_attachment_ai(
         &mut self,
         preset: Option<ai::Preset>,
@@ -49,6 +65,13 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !app::host_settings(cx).module_enabled(crate::settings::ModuleId::Ai) {
+            self.apps.update(cx, |model, cx| {
+                model.error = Some(tr("AI 模块已停用", "AI is disabled").to_owned());
+                cx.notify();
+            });
+            return;
+        }
         let mut card = Card {
             preset,
             source: source.clone(),
@@ -66,7 +89,7 @@ impl Launcher {
         };
         let (send, receive) = async_channel::unbounded();
         let job = cx.background_spawn(async move {
-            let data = clipboard::data_directory()?;
+            let data = crate::storage::data_directory()?;
             let settings = ai::Settings::read(&data)?;
             let endpoint = settings.endpoint(settings.active);
             send.try_send(Update::Model(

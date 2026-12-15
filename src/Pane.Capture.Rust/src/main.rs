@@ -30,7 +30,7 @@ fn main() {
 
     let startup = if config.edit_pin {
         match config.load_edit_pin() {
-            Ok(input) => StartupSource::EditPin(input),
+            Ok(input) => StartupSource::EditPin(Box::new(input)),
             Err(error) => {
                 eprintln!("Failed to load edit-pin session: {error:#}");
                 std::process::exit(1);

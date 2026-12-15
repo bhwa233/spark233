@@ -111,7 +111,7 @@ pub struct TrafficPanel {
 struct EndTarget {
     name: String,
     pid: u32,
-    image_path: Option<PathBuf>,
+    instances: Vec<(u32, u64)>,
     members: u64,
     whole_app: bool,
 }
@@ -755,7 +755,7 @@ impl TrafficPanel {
             return;
         }
         let load = cx.background_spawn(async move {
-            let data_dir = crate::clipboard::data_directory().ok();
+            let data_dir = crate::storage::data_directory().ok();
             pending
                 .into_iter()
                 .map(|(key, pid, image_path)| {
@@ -802,7 +802,7 @@ impl TrafficPanel {
             return;
         }
         let load = cx.background_spawn(async move {
-            let data_dir = crate::clipboard::data_directory().ok();
+            let data_dir = crate::storage::data_directory().ok();
             pending
                 .into_iter()
                 .map(|path| {
@@ -889,16 +889,7 @@ impl TrafficPanel {
         }
         self.inspection_error = None;
         let run = cx.background_spawn(async move {
-            if target.whole_app {
-                crate::platform::host::terminate_app_processes(
-                    target.image_path.as_deref(),
-                    &target.name,
-                    target.pid,
-                )
-                .map(|_| ())
-            } else {
-                crate::platform::host::terminate_process(target.pid)
-            }
+            crate::platform::host::terminate_processes(&target.instances)
         });
         self.ending_task = Some(cx.spawn(async move |view, cx| {
             let result = run.await;
@@ -2212,6 +2203,8 @@ impl Render for TrafficPanel {
                                 if !filter_query.is_empty()
                                     && !row.name.to_lowercase().contains(&filter_query)
                                     && !row.pid.to_string().contains(&filter_query)
+                                    && !row.image_path.as_ref().is_some_and(|path|path.to_lowercase().contains(&filter_query))
+                                    && !row.instances.iter().any(|(pid,_)|pid.to_string().contains(&filter_query))
                                 {
                                     return false;
                                 }
@@ -2372,13 +2365,14 @@ impl Render for TrafficPanel {
                                             let end_target = EndTarget {
                                                 name: row.name.clone(),
                                                 pid: pid as u32,
-                                                image_path: row.image_path.clone().map(PathBuf::from),
+                                                instances: row.instances.clone(),
                                                 members,
                                                 whole_app: cumulative,
                                             };
-                                            let can_end =
-                                                crate::platform::host::can_terminate_pid(pid as u32)
-                                                    || (cumulative && row.image_path.is_some());
+                                            let complete = row.instances.len() as u64 == if cumulative {members} else {1}
+                                                && !row.instances.is_empty();
+                                            let can_end = complete && row.instances.iter().all(|(pid,_)|
+                                                crate::platform::host::can_terminate_pid(*pid));
                                             let history = (
                                                 instance.clone(),
                                                 format!("{} (PID {pid})", process),
@@ -2563,7 +2557,9 @@ impl Render for TrafficPanel {
                                                                             .ending_task
                                                                             .is_some(),
                                                                 )
-                                                                .tooltip(if cumulative {
+                                                                .tooltip(if !complete {
+                                                                    crate::i18n::tr("进程身份不完整，请按 PID 查找单个进程", "Incomplete process identities. Search by PID.")
+                                                                } else if cumulative {
                                                                     crate::i18n::tr(
                                                                         "结束应用",
                                                                         "End application",

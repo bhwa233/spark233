@@ -1,4 +1,4 @@
-use crate::{clipboard, storage};
+use crate::storage;
 use image::{ImageFormat, ImageReader};
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(directory: PathBuf, editing: Option<String>) -> clipboard::Result<Self> {
+    pub fn start(directory: PathBuf, editing: Option<String>) -> crate::storage::Result<Self> {
         let folder = std::env::current_exe()?
             .parent()
             .ok_or_else(|| io::Error::other("The Pane executable has no parent directory"))?
@@ -94,7 +94,7 @@ impl Session {
         timer: gpui_kit::BackgroundExecutor,
         card: async_channel::Sender<PinOffer>,
         cancel: Arc<AtomicBool>,
-    ) -> clipboard::Result<Option<Capture>> {
+    ) -> crate::storage::Result<Option<Capture>> {
         let pid = self.child.id();
         let mut attempt = 0;
         let mut accepted = None;
@@ -163,7 +163,7 @@ fn accept(
     session: &str,
     pid: u32,
     directory: &Path,
-) -> clipboard::Result<Option<Capture>> {
+) -> crate::storage::Result<Option<Capture>> {
     let result_path = work.join("capture.json");
     if !result_path.try_exists()? {
         return Ok(None);
@@ -207,7 +207,7 @@ fn matches_session(result: &Value, session: &str, pid: u32, kind: &str) -> bool 
         && result["kind"].as_str() == Some(kind)
 }
 
-fn read_png(path: &Path, result: &Value) -> clipboard::Result<(Vec<u8>, u32, u32)> {
+fn read_png(path: &Path, result: &Value) -> crate::storage::Result<(Vec<u8>, u32, u32)> {
     let mut bytes = Vec::new();
     open_regular(path)?.read_to_end(&mut bytes)?;
     let dimensions =
@@ -235,7 +235,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
     fs::File::open(path)
 }
 
-fn open(directory: &Path) -> clipboard::Result<Connection> {
+fn open(directory: &Path) -> crate::storage::Result<Connection> {
     fs::create_dir_all(directory)?;
     let db = Connection::open(directory.join("screenshots.sqlite3"))?;
     db.execute_batch("PRAGMA foreign_keys = ON;
@@ -250,7 +250,7 @@ fn open(directory: &Path) -> clipboard::Result<Connection> {
     Ok(db)
 }
 
-pub fn history(directory: &Path) -> clipboard::Result<Vec<Image>> {
+pub fn history(directory: &Path) -> crate::storage::Result<Vec<Image>> {
     let db = open(directory)?;
     let mut query = db.prepare(
         "SELECT s.id,s.width,s.height,p.revision FROM screenshots s
@@ -274,7 +274,7 @@ pub fn history(directory: &Path) -> clipboard::Result<Vec<Image>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn remove(directory: &Path, id: &str) -> clipboard::Result<()> {
+pub fn remove(directory: &Path, id: &str) -> crate::storage::Result<()> {
     let db = open(directory)?;
     db.execute("DELETE FROM screenshots WHERE id = ?1", [id])?;
     let plain = directory.join("screenshots").join(format!("{id}.png"));
@@ -290,7 +290,7 @@ pub fn remove(directory: &Path, id: &str) -> clipboard::Result<()> {
     }
 }
 
-pub fn trim_unpinned(directory: &Path) -> clipboard::Result<()> {
+pub fn trim_unpinned(directory: &Path) -> crate::storage::Result<()> {
     let db = open(directory)?;
     let mut query = db.prepare(
         "SELECT s.id FROM screenshots s LEFT JOIN pinned_images p ON p.id=s.id

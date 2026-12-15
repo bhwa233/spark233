@@ -3,7 +3,7 @@ use super::{
     api::{Effect, Hit, LauncherAttachment, ViewDocument, ViewKind, ViewUpdate},
     entry, read_plugin, session,
 };
-use crate::{clipboard, storage};
+use crate::storage;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -21,7 +21,7 @@ fn sessions() -> &'static Mutex<HashMap<PathBuf, session::Session>> {
 }
 
 impl Plugin {
-    pub(crate) fn check_authorized(&self, permission: &str) -> clipboard::Result<()> {
+    pub(crate) fn check_authorized(&self, permission: &str) -> crate::storage::Result<()> {
         let checked = read_plugin(&self.directory)?;
         if !checked.granted || checked.digest != self.digest || !checked.permits(permission) {
             return Err(io::Error::new(
@@ -35,7 +35,7 @@ impl Plugin {
 
     pub(crate) fn start_session(
         &self,
-    ) -> clipboard::Result<(session::Session, async_channel::Receiver<session::Event>)> {
+    ) -> crate::storage::Result<(session::Session, async_channel::Receiver<session::Event>)> {
         let checked = read_plugin(&self.directory)?;
         if !checked.granted || checked.digest != self.digest {
             return Err(io::Error::new(
@@ -68,7 +68,7 @@ impl Plugin {
             .is_some_and(|current| current.same(candidate))
     }
 
-    pub(crate) fn stop_session(&self) -> clipboard::Result<()> {
+    pub(crate) fn stop_session(&self) -> crate::storage::Result<()> {
         let session = sessions().lock().unwrap().remove(&self.directory);
         if let Some(session) = session {
             futures_lite::future::block_on(session.stop()).map_err(io::Error::other)?;
@@ -81,7 +81,7 @@ impl Plugin {
         data: &Path,
         key: &str,
         value: Option<&Value>,
-    ) -> clipboard::Result<Value> {
+    ) -> crate::storage::Result<Value> {
         if self.permits("sync.settings")
             && self.manifest.sync_settings.iter().any(|item| item == key)
         {
@@ -127,7 +127,7 @@ impl Plugin {
             })
     }
 
-    pub async fn search(&self, query: &str) -> clipboard::Result<Vec<Hit>> {
+    pub async fn search(&self, query: &str) -> crate::storage::Result<Vec<Hit>> {
         let mut hits = self.call(api::Search { query }).await?;
         for hit in &mut hits {
             if let Some(icon) = &mut hit.icon {
@@ -157,7 +157,7 @@ impl Plugin {
         id: &str,
         action: Option<&str>,
         attachment: Option<LauncherAttachment>,
-    ) -> clipboard::Result<Effect> {
+    ) -> crate::storage::Result<Effect> {
         if attachment.is_some() {
             self.check_authorized("attachments.read")?;
         }
@@ -184,7 +184,7 @@ impl Plugin {
             }
     }
 
-    pub async fn view(&self, kind: ViewKind, view: &str) -> clipboard::Result<ViewDocument> {
+    pub async fn view(&self, kind: ViewKind, view: &str) -> crate::storage::Result<ViewDocument> {
         self.check_view(kind, view)?;
         self.call(api::OpenView { kind, view }).await
     }
@@ -194,7 +194,7 @@ impl Plugin {
         kind: ViewKind,
         view: &str,
         id: &str,
-    ) -> clipboard::Result<ViewUpdate> {
+    ) -> crate::storage::Result<ViewUpdate> {
         self.check_view(kind, view)?;
         let update = self.call(api::ViewAction { kind, view, id }).await?;
         if let Some(effect) = &update.effect {
@@ -224,7 +224,7 @@ impl Plugin {
         Ok(())
     }
 
-    async fn call<R: api::Request>(&self, request: R) -> clipboard::Result<R::Response> {
+    async fn call<R: api::Request>(&self, request: R) -> crate::storage::Result<R::Response> {
         let checked = read_plugin(&self.directory)?;
         if !checked.granted || checked.digest != self.digest {
             return Err(io::Error::new(
@@ -255,7 +255,7 @@ impl Plugin {
     }
 }
 
-pub fn install(data: &Path, source: &Path) -> clipboard::Result<()> {
+pub fn install(data: &Path, source: &Path) -> crate::storage::Result<()> {
     let root = data.join("plugins");
     fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
@@ -301,7 +301,7 @@ fn safe_zip_rel_path(name: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-fn extract_zip_safe(archive_path: &Path, dest_root: &Path) -> clipboard::Result<()> {
+fn extract_zip_safe(archive_path: &Path, dest_root: &Path) -> crate::storage::Result<()> {
     use flate2::read::DeflateDecoder;
     use std::io::Read;
 
@@ -406,7 +406,7 @@ fn extract_zip_safe(archive_path: &Path, dest_root: &Path) -> clipboard::Result<
     Ok(())
 }
 
-pub fn install_zip(data: &Path, archive_path: &Path) -> clipboard::Result<()> {
+pub fn install_zip(data: &Path, archive_path: &Path) -> crate::storage::Result<()> {
     let staging = tempfile::tempdir()?;
     extract_zip_safe(archive_path, staging.path())?;
     let root = if staging.path().join("manifest.json").try_exists()? {
@@ -432,7 +432,7 @@ pub fn install_zip(data: &Path, archive_path: &Path) -> clipboard::Result<()> {
     install(data, &root)
 }
 
-pub fn enable(plugin: &Plugin, enabled: bool) -> clipboard::Result<()> {
+pub fn enable(plugin: &Plugin, enabled: bool) -> crate::storage::Result<()> {
     let enabled_flag = plugin.directory.join(".pane-enabled");
     if enabled {
         let current = read_plugin(&plugin.directory)?;
@@ -450,7 +450,7 @@ pub fn enable(plugin: &Plugin, enabled: bool) -> clipboard::Result<()> {
     Ok(())
 }
 
-pub fn uninstall(plugin: &Plugin) -> clipboard::Result<()> {
+pub fn uninstall(plugin: &Plugin) -> crate::storage::Result<()> {
     plugin.stop_session()?;
     fs::remove_dir_all(&plugin.directory)?;
     Ok(())

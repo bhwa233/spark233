@@ -16,12 +16,12 @@ is not enabled when reopening an edit.
 
 ## Development build
 
-From the repository root, run `pwsh -File src/Pane.Capture/build.ps1`. The build
-needs Git, Visual Studio x64 C++ Build Tools, the matching ATL component, CMake
-3.24 or later, and Ninja. `PANE_CAPTURE_ATL` can point to an existing matching
-`atlmfc` directory. The script does not install build tools. Its default source
-cache is under `bin/cache`; an optional `-SourceCache` can point to Git caches
-with the commits in `sources.lock.json`. Dirty checkout files are not used.
+From the repository root, run `pwsh -File src/Pane.Capture/build.ps1`. The
+screenshot tool is built from `src/Pane.Capture.Rust` using the root Cargo
+workspace, Rust 1.100.1, and the shared `Cargo.lock`. The build needs Git,
+PowerShell 7, Visual Studio x64 C++ Build Tools and the Windows SDK. It keeps
+other files already present in the staging directory. The legacy source-cache,
+ATL, CMake and Ninja inputs apply only to the OCR source build below.
 
 The build reports a `NativeCapture` directory with the executable and notices.
 For an app preview, place it beside `spark233.exe`. For packaging, use

@@ -106,7 +106,7 @@ impl Monitor {
 }
 
 impl LauncherPosition {
-    pub fn load(path: PathBuf) -> crate::clipboard::Result<Self> {
+    pub fn load(path: PathBuf) -> crate::storage::Result<Self> {
         let saved = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -165,7 +165,7 @@ impl LauncherPosition {
         display: &dyn PlatformDisplay,
         origin: POINT,
         size: (f32, f32),
-    ) -> crate::clipboard::Result<()> {
+    ) -> crate::storage::Result<()> {
         let monitor = Monitor::read(display.id())?;
         let (width, height) = monitor.size();
         let x = ((origin.x - monitor.work.left) as f32 / monitor.scale)
@@ -181,12 +181,12 @@ impl LauncherPosition {
         self.save()
     }
 
-    pub fn reset(&mut self) -> crate::clipboard::Result<()> {
+    pub fn reset(&mut self) -> crate::storage::Result<()> {
         self.saved = None;
         self.save()
     }
 
-    fn save(&self) -> crate::clipboard::Result<()> {
+    fn save(&self) -> crate::storage::Result<()> {
         crate::storage::write_atomic(&self.path, &serde_json::to_vec_pretty(&self.saved)?)?;
         Ok(())
     }

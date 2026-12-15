@@ -1,4 +1,4 @@
-use crate::{clipboard, platform::http, storage};
+use crate::{platform::http, storage};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +15,7 @@ pub const DISPLAY_VERSION: &str = if cfg!(debug_assertions) {
     CURRENT_VERSION
 };
 const DEFAULT_RELEASE_API: &str = "https://api.github.com/repos/bhwa233/spark233/releases";
+const RELEASES: &str = "https://github.com/bhwa233/spark233/releases";
 const RELEASE_TAG_PREFIX: &str = "spark233-v";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,8 +38,6 @@ struct GithubRelease {
     #[serde(default)]
     body: String,
     #[serde(default)]
-    html_url: String,
-    #[serde(default)]
     assets: Vec<GithubAsset>,
 }
 
@@ -48,7 +47,23 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
-pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseInfo>> {
+fn update_url(raw: &str) -> crate::storage::Result<url::Url> {
+    let url = url::Url::parse(raw)?;
+    // Only the in-process test server uses cleartext HTTP. Production updates
+    // and release metadata require authenticated transport.
+    let fixture = cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    if (url.scheme() != "https" && !fixture)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(
+            io::Error::other("Updates require an HTTPS URL without embedded credentials").into(),
+        );
+    }
+    Ok(url)
+}
+
+pub async fn check_latest(mirror_url: &str) -> crate::storage::Result<Option<ReleaseInfo>> {
     let mirror = mirror_url.trim();
     let current = parse_version(CURRENT_VERSION)?;
     let mut latest: Option<((Version, u64), ReleaseInfo)> = None;
@@ -60,7 +75,7 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
                 "{DEFAULT_RELEASE_API}?per_page={PAGE_SIZE}&page={page}"
             ))?
         } else {
-            url::Url::parse(mirror)?
+            update_url(mirror)?
         };
         let mut response = http::request(
             &url,
@@ -73,7 +88,7 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
             None,
         )
         .await?;
-        if response.status >= 400 {
+        if !(200..300).contains(&response.status) {
             return Err(io::Error::other(format!(
                 "Update server returned HTTP {}",
                 response.status
@@ -90,11 +105,13 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
         for release in releases {
             if release.draft
                 || release.prerelease
-                || (mirror.is_empty() && !release.tag_name.starts_with(RELEASE_TAG_PREFIX))
+                || !release.tag_name.starts_with(RELEASE_TAG_PREFIX)
             {
                 continue;
             }
-            let remote = parse_version(&release.tag_name)?;
+            let Some(remote) = stable_release_version(&release.tag_name) else {
+                continue;
+            };
             if remote <= current
                 || latest
                     .as_ref()
@@ -124,17 +141,19 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
                             .find(|asset| asset.name.eq_ignore_ascii_case("spark233.exe"))
                     }
                 });
-            let checksums = release
-                .assets
-                .iter()
-                .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+            if let Some(asset) = asset {
+                update_url(&asset.browser_download_url)?;
+            }
+            // A mirror can distribute the binary, but it must not choose the
+            // digest used to authorize it or the page opened by the Shell.
+            let checksums = format!("{RELEASES}/download/{}/SHA256SUMS.txt", release.tag_name);
             let info = ReleaseInfo {
                 version: version.to_owned(),
                 notes: release.body,
                 asset_name: asset.map(|asset| asset.name.clone()),
                 asset_url: asset.map(|asset| asset.browser_download_url.clone()),
-                checksums_url: checksums.map(|asset| asset.browser_download_url.clone()),
-                html_url: release.html_url,
+                checksums_url: Some(checksums),
+                html_url: format!("{RELEASES}/tag/{}", release.tag_name),
             };
             latest = Some((remote, info));
         }
@@ -145,6 +164,21 @@ pub async fn check_latest(mirror_url: &str) -> clipboard::Result<Option<ReleaseI
     Ok(latest.map(|(_, info)| info))
 }
 
+fn stable_release_version(tag: &str) -> Option<(Version, u64)> {
+    let text = tag.strip_prefix(RELEASE_TAG_PREFIX)?;
+    let (version, revision) = parse_version(text).ok()?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
+    }
+    // The release script omits the first revision and uses .2, .3, ... thereafter.
+    let canonical = if revision > 1 {
+        format!("{version}.{revision}")
+    } else {
+        version.to_string()
+    };
+    (text == canonical).then_some((version, revision))
+}
+
 fn is_setup(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "spark233-setup.exe" || (name.starts_with("spark233-setup-") && name.ends_with(".exe"))
@@ -152,13 +186,12 @@ fn is_setup(name: &str) -> bool {
 
 fn version_text(tag: &str) -> &str {
     let tag = tag.trim();
-    tag
-        .strip_prefix(RELEASE_TAG_PREFIX)
+    tag.strip_prefix(RELEASE_TAG_PREFIX)
         .unwrap_or(tag)
         .trim_start_matches(['v', 'V'])
 }
 
-fn parse_version(tag: &str) -> clipboard::Result<(Version, u64)> {
+fn parse_version(tag: &str) -> crate::storage::Result<(Version, u64)> {
     let text = version_text(tag);
     if !text.contains(['-', '+']) && text.split('.').count() == 4 {
         let (date, revision) = text.rsplit_once('.').unwrap();
@@ -183,8 +216,8 @@ fn verify_sha256_sums(sums_text: &str, filename: &str, bytes: &[u8]) -> bool {
     actual == expected
 }
 
-async fn download_bytes(url_str: &str) -> clipboard::Result<Vec<u8>> {
-    let url = url::Url::parse(url_str)?;
+async fn download_bytes(url_str: &str) -> crate::storage::Result<Vec<u8>> {
+    let url = update_url(url_str)?;
     let mut response = http::download(&url, "spark233").await?;
     if !(200..300).contains(&response.status) {
         return Err(io::Error::other(format!(
@@ -205,7 +238,7 @@ async fn download_bytes(url_str: &str) -> clipboard::Result<Vec<u8>> {
 pub async fn download_and_stage_update(
     info: &ReleaseInfo,
     data_dir: &Path,
-) -> clipboard::Result<PathBuf> {
+) -> crate::storage::Result<PathBuf> {
     let asset_url = info
         .asset_url
         .as_deref()
@@ -238,7 +271,7 @@ pub async fn download_and_stage_update(
     Ok(staged)
 }
 
-pub fn launch_staged_update(staged_path: &Path, data_dir: &Path) -> clipboard::Result<()> {
+pub fn launch_staged_update(staged_path: &Path, data_dir: &Path) -> crate::storage::Result<()> {
     let current = std::env::current_exe()?;
     let pid = std::process::id();
     if staged_path
@@ -287,13 +320,47 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn update_sources_require_https_and_stable_project_tags() {
+        for raw in [
+            "http://mirror.example/update",
+            "file:///C:/release",
+            "https://user@mirror.example/",
+        ] {
+            assert!(update_url(raw).is_err(), "{raw}");
+        }
+        assert!(update_url("https://mirror.example/release").is_ok());
+        for tag in [
+            "v2026.12.13",
+            "spark233-v2026.12.13.1",
+            "spark233-v2026.12.13-rc.1",
+            "spark233-v2026.12.13+test",
+            "spark233-vv2026.12.13",
+            "spark233-v2026.12.13.02",
+        ] {
+            assert!(stable_release_version(tag).is_none(), "{tag}");
+        }
+        assert_eq!(
+            stable_release_version("spark233-v2026.12.13.10"),
+            Some((Version::new(2026, 12, 13), 10))
+        );
+    }
+
+    #[test]
     fn verifies_sha256_sums_and_versions() {
         assert!(parse_version("v1.2.0").unwrap() > parse_version("0.1.0").unwrap());
         assert_eq!(
             parse_version("spark233-v1.2.0").unwrap(),
             (Version::new(1, 2, 0), 1)
         );
-        let ordered = ["0.1.0", "spark233-v2026.12.12", "2026.12.12.2", "2026.12.12.9", "2026.12.12.10", "2026.12.13"];
+        let ordered = [
+            "0.1.0",
+            "spark233-v2026.12.12",
+            "2026.12.12.2",
+            "2026.12.12.3",
+            "2026.12.12.9",
+            "2026.12.12.10",
+            "2026.12.13",
+        ];
         for pair in ordered.windows(2) {
             assert!(parse_version(pair[0]).unwrap() < parse_version(pair[1]).unwrap());
         }
@@ -358,10 +425,22 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let good_info =
+        let mut good_info =
             futures_lite::future::block_on(check_latest(&format!("http://{addr}/release")))
                 .unwrap()
                 .unwrap();
+        assert_eq!(
+            good_info.html_url,
+            format!("{RELEASES}/tag/spark233-v{}", good_info.version)
+        );
+        assert_eq!(
+            good_info.checksums_url,
+            Some(format!(
+                "{RELEASES}/download/spark233-v{}/SHA256SUMS.txt",
+                good_info.version
+            ))
+        );
+        good_info.checksums_url = Some(format!("http://{addr}/good-sums.txt"));
         let staged =
             futures_lite::future::block_on(download_and_stage_update(&good_info, dir.path()))
                 .unwrap();

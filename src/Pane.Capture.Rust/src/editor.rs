@@ -73,7 +73,7 @@ pub enum StartupSource {
         desktop: CapturedDesktop,
         hover: HoverRegionWorker,
     },
-    EditPin(EditPinInput),
+    EditPin(Box<EditPinInput>),
 }
 
 pub struct CaptureApp {
@@ -151,6 +151,7 @@ impl CaptureApp {
                 )
             }
             StartupSource::EditPin(input) => {
+                let input = *input;
                 let rect = PixelRect {
                     x: 0,
                     y: 0,
@@ -172,9 +173,8 @@ impl CaptureApp {
             }
         };
 
-        let canvas = cx.new(|cx| {
-            CanvasView::new(document, window, cx).expect("create snow-draw canvas")
-        });
+        let canvas =
+            cx.new(|cx| CanvasView::new(document, window, cx).expect("create snow-draw canvas"));
         if mode != AppMode::Editing || !standalone_image {
             canvas.update(cx, |view, cx| {
                 let mut options = view.options().clone();
@@ -184,8 +184,8 @@ impl CaptureApp {
             });
         }
 
-        let canvas_sub = cx.subscribe_in(&canvas, window, |this, _, event, window, cx| {
-            match event {
+        let canvas_sub =
+            cx.subscribe_in(&canvas, window, |this, _, event, window, cx| match event {
                 CanvasEvent::Error(error) => {
                     this.error = Some(error.clone());
                     cx.notify();
@@ -207,8 +207,7 @@ impl CaptureApp {
                     }
                 }
                 _ => cx.notify(),
-            }
-        });
+            });
 
         // Poll host cancel requests (matching spark233's 100ms interval) and refresh UIA / scroll status.
         let watcher = cx.spawn_in(window, async move |this, cx| {
@@ -228,8 +227,9 @@ impl CaptureApp {
                         let path = hover.latest_path();
                         if path != this.hover_path {
                             this.hover_path = path;
-                            this.hover_depth =
-                                this.hover_depth.min(this.hover_path.len().saturating_sub(1));
+                            this.hover_depth = this
+                                .hover_depth
+                                .min(this.hover_path.len().saturating_sub(1));
                             changed = true;
                         }
                     }
@@ -352,9 +352,7 @@ impl CaptureApp {
             .zip(self.cursor_px)
             .map(|(desktop, (cx_px, cy_px))| desktop.monitor_containing(cx_px, cy_px));
         if !self.hover_path.is_empty() {
-            let max_idx = if monitor
-                .is_some_and(|m| self.hover_path.last().copied() != Some(m))
-            {
+            let max_idx = if monitor.is_some_and(|m| self.hover_path.last().copied() != Some(m)) {
                 self.hover_path.len()
             } else {
                 self.hover_path.len() - 1
@@ -374,9 +372,8 @@ impl CaptureApp {
             .as_ref()
             .zip(self.cursor_px)
             .map(|(desktop, (cx_px, cy_px))| desktop.monitor_containing(cx_px, cy_px));
-        let extra = usize::from(
-            monitor.is_some_and(|m| self.hover_path.last().copied() != Some(m)),
-        );
+        let extra =
+            usize::from(monitor.is_some_and(|m| self.hover_path.last().copied() != Some(m)));
         self.hover_path.len() + extra
     }
 
@@ -686,8 +683,8 @@ impl CaptureApp {
         if self.standalone_image {
             let [w, h] = self.image_size;
             let [ox, oy] = self.image_origin;
-            let region = CanvasRect::new(ox, oy, f64::from(w), f64::from(h))
-                .map_err(|e| anyhow!("{e}"))?;
+            let region =
+                CanvasRect::new(ox, oy, f64::from(w), f64::from(h)).map_err(|e| anyhow!("{e}"))?;
             Ok((region, [w, h], [ox, oy]))
         } else {
             let rect = self
@@ -746,7 +743,7 @@ impl CaptureApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<(Vec<u8>, u32, u32)>, &mut Window, &mut Context<Self>)
-            + 'static,
+        + 'static,
     ) {
         if self.busy {
             return;
@@ -939,19 +936,15 @@ impl CaptureApp {
                         return;
                     }
                 };
-                let doc_json = match encode_pin_document(
-                    this.canvas.read(cx).document(),
-                    w,
-                    h,
-                    origin,
-                ) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        this.error = Some(format!("序列化标注文档失败: {err}").into());
-                        cx.notify();
-                        return;
-                    }
-                };
+                let doc_json =
+                    match encode_pin_document(this.canvas.read(cx).document(), w, h, origin) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            this.error = Some(format!("序列化标注文档失败: {err}").into());
+                            cx.notify();
+                            return;
+                        }
+                    };
                 this.pin_attempt = this.pin_attempt.saturating_add(1);
                 let attempt = this.pin_attempt;
                 let bounds = this.pin_bounds();
@@ -1061,11 +1054,10 @@ impl CaptureApp {
         let bar_w = (420.0 * scale).round() as i32;
         let bar_h = (56.0 * scale).round() as i32;
         let monitor = desktop.monitor_containing(rect.x + rect.width as i32 / 2, rect.y);
-        let bar_x = (desktop.virtual_left + rect.x)
-            .clamp(
-                desktop.virtual_left + monitor.x + 8,
-                desktop.virtual_left + monitor.right() - bar_w - 8,
-            );
+        let bar_x = (desktop.virtual_left + rect.x).clamp(
+            desktop.virtual_left + monitor.x + 8,
+            desktop.virtual_left + monitor.right() - bar_w - 8,
+        );
         let below_y = desktop.virtual_top + rect.bottom() + 12;
         let above_y = desktop.virtual_top + rect.y - bar_h - 12;
         let bar_y = if below_y + bar_h <= desktop.virtual_top + monitor.bottom() - 8 {
@@ -1139,7 +1131,8 @@ impl CaptureApp {
                     let win_h = ((monitor.height as f32 * 0.85) as i32)
                         .min((h as i32 + 160).max(620))
                         .max(540);
-                    let win_x = desktop.virtual_left + monitor.x + (monitor.width as i32 - win_w) / 2;
+                    let win_x =
+                        desktop.virtual_left + monitor.x + (monitor.width as i32 - win_w) / 2;
                     let win_y =
                         desktop.virtual_top + monitor.y + (monitor.height as i32 - win_h) / 2;
                     window_win32::configure_editor_window(hwnd, win_x, win_y, win_w, win_h);
@@ -1161,7 +1154,12 @@ impl CaptureApp {
         cx.quit();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.canvas.read(cx).has_text_draft() {
             return;
         }
@@ -1363,7 +1361,15 @@ impl CaptureApp {
         div()
             .absolute()
             .inset_0()
-            .child(div().absolute().left_0().top_0().w(px(vw)).h(px(ry.max(0.0))).bg(shade))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(vw))
+                    .h(px(ry.max(0.0)))
+                    .bg(shade),
+            )
             .child(
                 div()
                     .absolute()
@@ -1420,7 +1426,10 @@ impl CaptureApp {
                             && levels > 1
                         {
                             let level = (self.hover_depth + 1).min(levels);
-                            format!("{} × {}  ({}/{levels} 层 · 滚轮切换)", rect.width, rect.height, level)
+                            format!(
+                                "{} × {}  ({}/{levels} 层 · 滚轮切换)",
+                                rect.width, rect.height, level
+                            )
                         } else {
                             format!("{} × {}", rect.width, rect.height)
                         }
@@ -1480,6 +1489,9 @@ impl CaptureApp {
         layer
     }
 
+    // This UI builder is called throughout the toolbar. Keep the button identity,
+    // visual states, callback and GPUI context explicit at each call site.
+    #[allow(clippy::too_many_arguments)]
     fn tool_btn(
         &self,
         id: &'static str,
@@ -1516,13 +1528,7 @@ impl CaptureApp {
             .text_color(fg)
             .cursor_default()
             .when(enabled, |el| {
-                el.hover(move |s| {
-                    s.bg(if accent {
-                        rgb(0x0369a1)
-                    } else {
-                        rgb(0x334155)
-                    })
-                })
+                el.hover(move |s| s.bg(if accent { rgb(0x0369a1) } else { rgb(0x334155) }))
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -1590,31 +1596,161 @@ impl CaptureApp {
             .flex()
             .items_center()
             .gap(px(2.0))
-            .child(self.tool_btn("t-select", "选择", active == draw::ActiveTool::Select, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Select, w, cx), cx))
-            .child(self.tool_btn("t-shape", shape_label, active == draw::ActiveTool::Shape, true, false, |t, w, cx| {
-                if t.active_tool(cx) == draw::ActiveTool::Shape {
-                    t.cycle_shape_variant(w, cx);
-                } else {
-                    t.set_tool(draw::ActiveTool::Shape, w, cx);
-                }
-            }, cx))
-            .child(self.tool_btn("t-arrow", "箭头", active == draw::ActiveTool::Arrow, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Arrow, w, cx), cx))
-            .child(self.tool_btn("t-line", "直线", active == draw::ActiveTool::Line, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Line, w, cx), cx))
-            .child(self.tool_btn("t-pen", "画笔", active == draw::ActiveTool::FreeDraw, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::FreeDraw, w, cx), cx))
-            .child(self.tool_btn("t-hl", "荧光笔", active == draw::ActiveTool::PenHighlight, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::PenHighlight, w, cx), cx))
-            .child(self.tool_btn("t-text", "文字", active == draw::ActiveTool::Text, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Text, w, cx), cx))
-            .child(self.tool_btn("t-num", "序号", active == draw::ActiveTool::SerialNumber, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::SerialNumber, w, cx), cx))
-            .child(self.tool_btn("t-mosaic", "马赛克", is_mosaic, true, false, |t, w, cx| t.set_filter_type(draw::CanvasFilterType::Mosaic, draw::ActiveTool::PenFilter, w, cx), cx))
-            .child(self.tool_btn("t-erase", "智能擦除", is_smart_erase, true, false, |t, w, cx| t.set_filter_type(draw::CanvasFilterType::SmartErase, draw::ActiveTool::PenFilter, w, cx), cx))
-            .child(self.tool_btn("t-eraser", "橡皮", is_eraser, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Eraser, w, cx), cx))
-            .child(self.tool_btn("t-mag", "放大镜", active == draw::ActiveTool::Magnifier, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Magnifier, w, cx), cx))
+            .child(self.tool_btn(
+                "t-select",
+                "选择",
+                active == draw::ActiveTool::Select,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Select, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-shape",
+                shape_label,
+                active == draw::ActiveTool::Shape,
+                true,
+                false,
+                |t, w, cx| {
+                    if t.active_tool(cx) == draw::ActiveTool::Shape {
+                        t.cycle_shape_variant(w, cx);
+                    } else {
+                        t.set_tool(draw::ActiveTool::Shape, w, cx);
+                    }
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-arrow",
+                "箭头",
+                active == draw::ActiveTool::Arrow,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Arrow, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-line",
+                "直线",
+                active == draw::ActiveTool::Line,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Line, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-pen",
+                "画笔",
+                active == draw::ActiveTool::FreeDraw,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::FreeDraw, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-hl",
+                "荧光笔",
+                active == draw::ActiveTool::PenHighlight,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::PenHighlight, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-text",
+                "文字",
+                active == draw::ActiveTool::Text,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Text, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-num",
+                "序号",
+                active == draw::ActiveTool::SerialNumber,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::SerialNumber, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-mosaic",
+                "马赛克",
+                is_mosaic,
+                true,
+                false,
+                |t, w, cx| {
+                    t.set_filter_type(
+                        draw::CanvasFilterType::Mosaic,
+                        draw::ActiveTool::PenFilter,
+                        w,
+                        cx,
+                    )
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-erase",
+                "智能擦除",
+                is_smart_erase,
+                true,
+                false,
+                |t, w, cx| {
+                    t.set_filter_type(
+                        draw::CanvasFilterType::SmartErase,
+                        draw::ActiveTool::PenFilter,
+                        w,
+                        cx,
+                    )
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-eraser",
+                "橡皮",
+                is_eraser,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Eraser, w, cx),
+                cx,
+            ))
+            .child(self.tool_btn(
+                "t-mag",
+                "放大镜",
+                active == draw::ActiveTool::Magnifier,
+                true,
+                false,
+                |t, w, cx| t.set_tool(draw::ActiveTool::Magnifier, w, cx),
+                cx,
+            ))
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(rgb(0x334155)))
-            .child(self.tool_btn("a-undo", "撤销", false, history.can_undo && !busy, false, |t, w, cx| {
-                t.canvas.update(cx, |c, cx| c.command(|e, _| e.undo_with_viewport_changes(), w, cx));
-            }, cx))
-            .child(self.tool_btn("a-redo", "重做", false, history.can_redo && !busy, false, |t, w, cx| {
-                t.canvas.update(cx, |c, cx| c.command(|e, _| e.redo_with_viewport_changes(), w, cx));
-            }, cx));
+            .child(self.tool_btn(
+                "a-undo",
+                "撤销",
+                false,
+                history.can_undo && !busy,
+                false,
+                |t, w, cx| {
+                    t.canvas.update(cx, |c, cx| {
+                        c.command(|e, _| e.undo_with_viewport_changes(), w, cx)
+                    });
+                },
+                cx,
+            ))
+            .child(self.tool_btn(
+                "a-redo",
+                "重做",
+                false,
+                history.can_redo && !busy,
+                false,
+                |t, w, cx| {
+                    t.canvas.update(cx, |c, cx| {
+                        c.command(|e, _| e.redo_with_viewport_changes(), w, cx)
+                    });
+                },
+                cx,
+            ));
 
         if !self.standalone_image && !self.config.edit_pin {
             main_row = main_row.child(self.tool_btn(
@@ -1666,7 +1802,11 @@ impl CaptureApp {
         main_row = main_row
             .child(self.tool_btn(
                 "a-save",
-                if self.config.edit_pin { "保存" } else { "另存" },
+                if self.config.edit_pin {
+                    "保存"
+                } else {
+                    "另存"
+                },
                 false,
                 !busy,
                 self.config.edit_pin,
@@ -1697,20 +1837,106 @@ impl CaptureApp {
 
         // Contextual secondary style bar
         let show_style_row = active != draw::ActiveTool::Select;
-        let mut style_row = div().flex().items_center().gap(px(6.0)).pt(px(4.0)).border_t_1().border_color(rgb(0x334155));
+        let mut style_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(rgb(0x334155));
         if is_mosaic || is_smart_erase {
             style_row = style_row
-                .child(self.tool_btn("f-mosaic", "马赛克", filter_type == draw::CanvasFilterType::Mosaic, true, false, |t, w, cx| t.set_filter_type(draw::CanvasFilterType::Mosaic, t.active_tool(cx), w, cx), cx))
-                .child(self.tool_btn("f-blur", "高斯模糊", filter_type == draw::CanvasFilterType::GaussianBlur, true, false, |t, w, cx| t.set_filter_type(draw::CanvasFilterType::GaussianBlur, t.active_tool(cx), w, cx), cx))
-                .child(self.tool_btn("f-smart", "智能擦除", filter_type == draw::CanvasFilterType::SmartErase, true, false, |t, w, cx| t.set_filter_type(draw::CanvasFilterType::SmartErase, t.active_tool(cx), w, cx), cx))
+                .child(self.tool_btn(
+                    "f-mosaic",
+                    "马赛克",
+                    filter_type == draw::CanvasFilterType::Mosaic,
+                    true,
+                    false,
+                    |t, w, cx| {
+                        t.set_filter_type(draw::CanvasFilterType::Mosaic, t.active_tool(cx), w, cx)
+                    },
+                    cx,
+                ))
+                .child(self.tool_btn(
+                    "f-blur",
+                    "高斯模糊",
+                    filter_type == draw::CanvasFilterType::GaussianBlur,
+                    true,
+                    false,
+                    |t, w, cx| {
+                        t.set_filter_type(
+                            draw::CanvasFilterType::GaussianBlur,
+                            t.active_tool(cx),
+                            w,
+                            cx,
+                        )
+                    },
+                    cx,
+                ))
+                .child(self.tool_btn(
+                    "f-smart",
+                    "智能擦除",
+                    filter_type == draw::CanvasFilterType::SmartErase,
+                    true,
+                    false,
+                    |t, w, cx| {
+                        t.set_filter_type(
+                            draw::CanvasFilterType::SmartErase,
+                            t.active_tool(cx),
+                            w,
+                            cx,
+                        )
+                    },
+                    cx,
+                ))
                 .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(0x334155)))
-                .child(self.tool_btn("f-area", "框选", active == draw::ActiveTool::RectangleFilter, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::RectangleFilter, w, cx), cx))
-                .child(self.tool_btn("f-brush", "涂抹", active == draw::ActiveTool::PenFilter, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::PenFilter, w, cx), cx));
+                .child(self.tool_btn(
+                    "f-area",
+                    "框选",
+                    active == draw::ActiveTool::RectangleFilter,
+                    true,
+                    false,
+                    |t, w, cx| t.set_tool(draw::ActiveTool::RectangleFilter, w, cx),
+                    cx,
+                ))
+                .child(self.tool_btn(
+                    "f-brush",
+                    "涂抹",
+                    active == draw::ActiveTool::PenFilter,
+                    true,
+                    false,
+                    |t, w, cx| t.set_tool(draw::ActiveTool::PenFilter, w, cx),
+                    cx,
+                ));
         } else if is_eraser {
             style_row = style_row
-                .child(self.tool_btn("e-obj", "对象橡皮", active == draw::ActiveTool::Eraser, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::Eraser, w, cx), cx))
-                .child(self.tool_btn("e-rect", "还原区域", active == draw::ActiveTool::RectangleEraser, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::RectangleEraser, w, cx), cx))
-                .child(self.tool_btn("e-brush", "还原画笔", active == draw::ActiveTool::BrushEraser, true, false, |t, w, cx| t.set_tool(draw::ActiveTool::BrushEraser, w, cx), cx));
+                .child(self.tool_btn(
+                    "e-obj",
+                    "对象橡皮",
+                    active == draw::ActiveTool::Eraser,
+                    true,
+                    false,
+                    |t, w, cx| t.set_tool(draw::ActiveTool::Eraser, w, cx),
+                    cx,
+                ))
+                .child(self.tool_btn(
+                    "e-rect",
+                    "还原区域",
+                    active == draw::ActiveTool::RectangleEraser,
+                    true,
+                    false,
+                    |t, w, cx| t.set_tool(draw::ActiveTool::RectangleEraser, w, cx),
+                    cx,
+                ))
+                .child(self.tool_btn(
+                    "e-brush",
+                    "还原画笔",
+                    active == draw::ActiveTool::BrushEraser,
+                    true,
+                    false,
+                    |t, w, cx| t.set_tool(draw::ActiveTool::BrushEraser, w, cx),
+                    cx,
+                ));
         } else {
             for (idx, &(hex, bytes)) in COLOR_SWATCHES.iter().enumerate() {
                 let id = match idx {
@@ -1816,7 +2042,9 @@ impl CaptureApp {
         let vh = f32::from(viewport.height);
         let approx_h = if show_style_row { 78.0 } else { 42.0 };
         let approx_w = 880.0_f32.min(vw - 16.0);
-        let left = (rx + rw - approx_w).max(8.0).min((vw - approx_w - 8.0).max(8.0));
+        let left = (rx + rw - approx_w)
+            .max(8.0)
+            .min((vw - approx_w - 8.0).max(8.0));
         let top = if ry + rh + 10.0 + approx_h <= vh - 8.0 {
             ry + rh + 10.0
         } else if ry - 10.0 - approx_h >= 8.0 {
@@ -1825,11 +2053,7 @@ impl CaptureApp {
             (vh - approx_h - 12.0).max(8.0)
         };
 
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .child(bar)
+        div().absolute().left(px(left)).top(px(top)).child(bar)
     }
 
     fn render_qr_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1856,14 +2080,23 @@ impl CaptureApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                        "识别到 {} 个二维码",
-                        codes.len()
-                    )))
-                    .child(self.tool_btn("qr-close", "关闭", false, true, false, |t, _, cx| {
-                        t.qr_results = None;
-                        cx.notify();
-                    }, cx)),
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("识别到 {} 个二维码", codes.len())),
+                    )
+                    .child(self.tool_btn(
+                        "qr-close",
+                        "关闭",
+                        false,
+                        true,
+                        false,
+                        |t, _, cx| {
+                            t.qr_results = None;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             );
 
         for (idx, code) in codes.iter().enumerate() {
@@ -1953,11 +2186,10 @@ impl CaptureApp {
                 div()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} × {} px · {} 帧", status.width, status.height, status.frames)),
-                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                        "{} × {} px · {} 帧",
+                        status.width, status.height, status.frames
+                    )))
                     .child(div().text_color(rgb(0x94a3b8)).child(state_text)),
             )
             .child(
@@ -1967,7 +2199,11 @@ impl CaptureApp {
                     .gap(px(4.0))
                     .child(self.tool_btn(
                         "sc-toggle",
-                        if status.auto_scroll { "暂停" } else { "继续" },
+                        if status.auto_scroll {
+                            "暂停"
+                        } else {
+                            "继续"
+                        },
                         false,
                         true,
                         false,
@@ -2228,28 +2464,24 @@ impl Render for CaptureApp {
                         ),
                 )
             })
-            .when(
-                !is_selecting && self.selection.is_some(),
-                |el| el.child(self.render_resize_handles(self.selection.unwrap(), scale, cx)),
-            )
-            .when(
-                is_selecting,
-                |el| {
-                    if let (Some(desktop), Some(cursor_px), Some(cursor_logical)) =
-                        (&self.desktop, self.cursor_px, self.cursor_logical)
-                    {
-                        el.child(magnifier::render_magnifier(
-                            desktop,
-                            cursor_px,
-                            cursor_logical,
-                            viewport,
-                            selection,
-                        ))
-                    } else {
-                        el
-                    }
-                },
-            )
+            .when(!is_selecting && self.selection.is_some(), |el| {
+                el.child(self.render_resize_handles(self.selection.unwrap(), scale, cx))
+            })
+            .when(is_selecting, |el| {
+                if let (Some(desktop), Some(cursor_px), Some(cursor_logical)) =
+                    (&self.desktop, self.cursor_px, self.cursor_logical)
+                {
+                    el.child(magnifier::render_magnifier(
+                        desktop,
+                        cursor_px,
+                        cursor_logical,
+                        viewport,
+                        selection,
+                    ))
+                } else {
+                    el
+                }
+            })
             .when(!is_selecting, |el| {
                 el.child(self.render_toolbar(scale, viewport, cx))
             })

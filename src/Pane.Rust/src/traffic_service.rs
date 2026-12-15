@@ -97,6 +97,7 @@ pub fn status() -> io::Result<bool> {
 }
 
 pub struct ProcessRate {
+    pub instances: Vec<(u32, u64)>,
     pub id: String,
     pub name: String,
     pub pid: u64,
@@ -121,6 +122,7 @@ pub enum RankingMode {
     AppRun,
 }
 
+#[cfg(test)]
 impl RankingMode {
     fn query(self) -> &'static str {
         match self {
@@ -187,12 +189,7 @@ fn monitor_worker(
                 request(&mut pipe, "lease.renew", fields.clone())?;
                 renewed_at = Instant::now();
             }
-            // The current Pane details view uses the service's 12-row first page.
-            let snapshot = request(
-                &mut pipe,
-                "snapshot.ranking",
-                json!({ "limit": 12, "paginate": false, "rankingMode": mode.query() }),
-            )?;
+            let snapshot = read_snapshot(&mut pipe)?;
             if samples
                 .try_send(Ok(parse_snapshot(&snapshot, mode)?))
                 .is_err()
@@ -210,6 +207,29 @@ fn monitor_worker(
     })();
     let released = request(&mut pipe, "lease.release", fields).map(|_| ());
     stream.and(released)
+}
+
+fn read_snapshot(pipe: &mut File) -> io::Result<Value> {
+    // snapshot.ranking returns a bounded preview. The snapshot operation
+    // keeps one service-side snapshot across cursor requests.
+    let mut snapshot = request(pipe, "snapshot", json!({}))?;
+    while let Some(cursor) = snapshot["nextCursor"].as_str() {
+        let mut page = request(pipe, "snapshot", json!({"cursor":cursor}))?;
+        if page["snapshotId"] != snapshot["snapshotId"]
+            || page["collectorEpoch"] != snapshot["collectorEpoch"]
+        {
+            return Err(invalid("Traffic snapshot changed between pages"));
+        }
+        let rows = page["processes"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("Traffic page has no process list"))?;
+        snapshot["processes"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("Traffic snapshot has no process list"))?
+            .append(rows);
+        snapshot["nextCursor"] = page["nextCursor"].take();
+    }
+    Ok(snapshot)
 }
 
 fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
@@ -262,7 +282,38 @@ fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
                     .as_str()
                     .filter(|path| !path.is_empty())
                     .map(str::to_owned);
+                // ProcessCatalog identifies each instance as boot:pid:creationFileTime.
+                // appRunMembers is a preview, so a partial set cannot authorize
+                // ending an entire group or any other process with the same name.
+                let identity = |item: &Value| -> Option<(u32, u64)> {
+                    let pid = u32::try_from(item["pid"].as_u64()?).ok()?;
+                    let mut parts = item["processInstanceId"].as_str()?.rsplitn(3, ':');
+                    let created = parts.next()?.parse::<u64>().ok()?;
+                    let encoded_pid = parts.next()?.parse::<u32>().ok()?;
+                    (pid == encoded_pid && created != 0 && !parts.next()?.is_empty())
+                        .then_some((pid, created))
+                };
+                let instances = if mode == RankingMode::AppRun && members > 1 {
+                    let mut group: Vec<_> = process["appRunMembers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(identity)
+                        .collect();
+                    group.sort_unstable();
+                    group.dedup_by_key(|item| item.0);
+                    if group.len() as u64 == members
+                        && identity(process).is_some_and(|item| group.contains(&item))
+                    {
+                        group
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    identity(process).into_iter().collect()
+                };
                 rows.push(ProcessRate {
+                    instances,
                     id: if mode == RankingMode::AppRun {
                         process["appRunId"].as_str().unwrap_or(id).to_owned()
                     } else {
@@ -279,11 +330,109 @@ fn parse_snapshot(snapshot: &Value, mode: RankingMode) -> io::Result<Snapshot> {
             }
         }
     }
+    if mode == RankingMode::AppRun {
+        let mut grouped: Vec<ProcessRate> = Vec::new();
+        let mut positions = std::collections::HashMap::<String, usize>::new();
+        for mut row in rows {
+            if let Some(&index) = positions.get(&row.id) {
+                let existing = &mut grouped[index];
+                if row.pid < existing.pid {
+                    std::mem::swap(existing, &mut row);
+                }
+                existing.instances.extend(row.instances);
+                existing.download = existing
+                    .download
+                    .zip(row.download)
+                    .map(|(a, b)| a + b)
+                    .or(existing.download)
+                    .or(row.download);
+                existing.upload = existing
+                    .upload
+                    .zip(row.upload)
+                    .map(|(a, b)| a + b)
+                    .or(existing.upload)
+                    .or(row.upload);
+                if let Some(run) = &mut existing.app_run {
+                    run.members += row.app_run.as_ref().map_or(1, |run| run.members);
+                }
+            } else {
+                positions.insert(row.id.clone(), grouped.len());
+                grouped.push(row);
+            }
+        }
+        for row in &mut grouped {
+            row.instances.sort_unstable();
+            row.instances.dedup_by_key(|item| item.0);
+        }
+        // Cumulative totals already cover the entire run on every member.
+        grouped.sort_by_key(|row| {
+            std::cmp::Reverse(
+                row.app_run
+                    .as_ref()
+                    .map(|run| u128::from(run.received) + u128::from(run.sent)),
+            )
+        });
+        rows = grouped;
+    }
     Ok(Snapshot {
         rows,
         quality: quality.to_owned(),
         mode,
     })
+}
+
+#[test]
+fn full_snapshot_groups_all_members_and_preserves_cumulative_totals() {
+    let rows: Vec<_> = (1..=15)
+        .map(|pid| {
+            json!({
+                "pid":pid,"processInstanceId":format!("boot:{pid}:123"),
+                "appRunId":"group","rxBytesPerSec":if pid==15 {42} else {0},
+                "appRunCoverage":"complete","appRunRxBytes":"100","appRunTxBytes":"50"
+            })
+        })
+        .collect();
+    let snapshot = json!({"quality":{"state":"good"},"collecting":true,"processes":rows});
+    let rate = parse_snapshot(&snapshot, RankingMode::Rate).unwrap();
+    assert_eq!(rate.rows.len(), 15);
+    assert_eq!(rate.rows[14].download, Some(42.));
+    let app = parse_snapshot(&snapshot, RankingMode::AppRun).unwrap();
+    assert_eq!(app.rows.len(), 1);
+    let row = &app.rows[0];
+    assert_eq!(row.instances.len(), 15);
+    assert_eq!(row.download, Some(42.));
+    let run = row.app_run.as_ref().unwrap();
+    assert_eq!((run.members, run.received, run.sent), (15, 100, 50));
+}
+
+#[test]
+fn end_targets_require_complete_distinct_process_instances() {
+    let mut snapshot = json!({
+        "quality":{"state":"complete"},"collecting":true,
+        "processes":[{"pid":100,"processInstanceId":"boot:100:1111",
+            "rxBytesPerSec":1,"appRunMemberCount":2,
+            "appRunMembers":[{"pid":100,"processInstanceId":"boot:100:1111"},
+                             {"pid":101,"processInstanceId":"boot:101:2222"}]}]
+    });
+    let targets = |snapshot: &Value| {
+        parse_snapshot(snapshot, RankingMode::AppRun)
+            .unwrap()
+            .rows
+            .remove(0)
+            .instances
+    };
+    assert_eq!(targets(&snapshot), [(100, 1111), (101, 2222)]);
+    snapshot["processes"][0]["appRunMemberCount"] = json!(3);
+    assert!(targets(&snapshot).is_empty());
+    snapshot["processes"][0]["appRunMemberCount"] = json!(2);
+    snapshot["processes"][0]["appRunMembers"][1] =
+        json!({"pid":100,"processInstanceId":"boot:100:1111"});
+    assert!(targets(&snapshot).is_empty());
+    snapshot["processes"][0]["appRunMembers"][1] =
+        json!({"pid":101,"processInstanceId":"boot:102:2222"});
+    assert!(targets(&snapshot).is_empty());
+    let rate = parse_snapshot(&snapshot, RankingMode::Rate).unwrap();
+    assert_eq!(rate.rows[0].instances, [(100, 1111)]);
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -802,7 +951,23 @@ fn installed_service_own_lease() {
     });
     let check = (|| -> io::Result<()> {
         request(&mut pipe, "lease.renew", identity.clone())?;
+        // The interval in which the lease starts has incomplete coverage.
+        // Observe it and the following full interval separately.
+        std::thread::sleep(crate::traffic::INTERVAL);
+        let initial = read_snapshot(&mut pipe)?;
+        println!("Initial sampling quality: {}", initial["quality"]["state"]);
+        std::thread::sleep(crate::traffic::INTERVAL);
+        let full = read_snapshot(&mut pipe)?;
+        assert!(full["nextCursor"].is_null());
         for mode in [RankingMode::Rate, RankingMode::AppRun] {
+            let parsed = parse_snapshot(&full, mode)?;
+            println!(
+                "Full {} snapshot: {} rows, quality {}, reason {}",
+                mode.query(),
+                parsed.rows.len(),
+                parsed.quality,
+                full["quality"]["reason"]
+            );
             let frame = request(
                 &mut pipe,
                 "snapshot.ranking",

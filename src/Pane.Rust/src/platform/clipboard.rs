@@ -292,9 +292,8 @@ fn read_first_image_file() -> io::Result<Option<std::path::PathBuf>> {
             let mut path = vec![0u16; length as usize + 1];
             let copied = DragQueryFileW(drop, index, path.as_mut_ptr(), length + 1);
             if copied == length {
-                let candidate = std::path::PathBuf::from(String::from_utf16_lossy(
-                    &path[..length as usize],
-                ));
+                let candidate =
+                    std::path::PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
                 if crate::notes::is_image_attachment(&candidate) && candidate.is_file() {
                     return Ok(Some(candidate));
                 }

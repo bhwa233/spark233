@@ -1,5 +1,4 @@
 use crate::{
-    clipboard,
     platform::{credentials, http},
     storage,
     sync_crypto::ContentKey,
@@ -8,11 +7,18 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_SITE: &str = "https://own.bhwa233.com";
+static SYNC_SESSION: async_lock::Mutex<()> = async_lock::Mutex::new(());
+static SYNC_STORAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredCredentials {
@@ -27,7 +33,21 @@ pub struct StoredCredentials {
 }
 
 impl StoredCredentials {
-    pub fn content_key(&self) -> clipboard::Result<ContentKey> {
+    pub(crate) fn context_id(&self) -> String {
+        let identity = serde_json::to_vec(&(
+            self.server_url.trim_end_matches('/'),
+            &self.space,
+            &self.key_id,
+            &self.device_id,
+        ))
+        .expect("credential identity contains only strings");
+        Sha256::digest(identity)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    pub fn content_key(&self) -> crate::storage::Result<ContentKey> {
         let bytes: [u8; 32] = STANDARD
             .decode(&self.content_key_b64)?
             .try_into()
@@ -39,7 +59,7 @@ impl StoredCredentials {
         })
     }
 
-    pub fn read(data: &Path) -> clipboard::Result<Option<Self>> {
+    pub fn read(data: &Path) -> crate::storage::Result<Option<Self>> {
         let path = data.join("sync-credentials.bin");
         match fs::read(&path) {
             Ok(enc) => {
@@ -51,7 +71,7 @@ impl StoredCredentials {
         }
     }
 
-    pub fn save(&self, data: &Path) -> clipboard::Result<()> {
+    pub fn save(&self, data: &Path) -> crate::storage::Result<()> {
         fs::create_dir_all(data)?;
         let plain = serde_json::to_vec(self)?;
         let enc = credentials::protect(&plain)?;
@@ -102,6 +122,14 @@ pub struct RemoteRecord {
     pub operation_id: String,
 }
 
+#[derive(Deserialize)]
+struct RecordPage {
+    records: Vec<RemoteRecord>,
+    next: i64,
+    through: i64,
+    more: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SyncReport {
     pub pushed_records: usize,
@@ -113,12 +141,84 @@ pub struct SyncReport {
 
 pub struct SyncStore {
     db: Connection,
+    context: String,
+    data_directory: PathBuf,
 }
 
 impl SyncStore {
-    pub fn open(data: &Path) -> clipboard::Result<Self> {
+    pub(crate) fn context_id(&self) -> &str {
+        &self.context
+    }
+
+    pub fn open(data: &Path) -> crate::storage::Result<Self> {
+        Self::open_context(data, StoredCredentials::read(data)?.as_ref(), true)
+    }
+
+    fn open_context(
+        data: &Path,
+        credentials: Option<&StoredCredentials>,
+        adopt_legacy: bool,
+    ) -> crate::storage::Result<Self> {
+        let _storage = SYNC_STORAGE
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
         fs::create_dir_all(data)?;
-        let db = Connection::open(data.join("sync.sqlite3"))?;
+        let context = credentials
+            .map(StoredCredentials::context_id)
+            .unwrap_or_else(|| "local".into());
+        let legacy_path = data.join("sync.sqlite3");
+        let path = if credentials.is_some() {
+            data.join("sync-contexts")
+                .join(&context)
+                .join("sync.sqlite3")
+        } else {
+            legacy_path.clone()
+        };
+        let parent = path.parent().expect("sync database directory");
+        fs::create_dir_all(parent)?;
+        if adopt_legacy
+            && credentials.is_some()
+            && !path.try_exists()?
+            && legacy_path.try_exists()?
+        {
+            let legacy = Connection::open(&legacy_path)?;
+            legacy.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+            )?;
+            // Bind the pre-context database once. Later pairings keep its operations
+            // in the original context instead of uploading them to another server.
+            legacy.execute(
+                "INSERT OR IGNORE INTO sync_meta(key,value) VALUES ('legacy_context',?1)",
+                [&context],
+            )?;
+            let bound: String = legacy.query_row(
+                "SELECT value FROM sync_meta WHERE key='legacy_context'",
+                [],
+                |row| row.get(0),
+            )?;
+            if bound == context {
+                let snapshot = tempfile::NamedTempFile::new_in(parent)?;
+                let mut destination = Connection::open(snapshot.path())?;
+                if !matches!(
+                    rusqlite::backup::Backup::new(&legacy, &mut destination)?.step(-1)?,
+                    rusqlite::backup::StepResult::Done
+                ) {
+                    return Err(io::Error::other("The existing sync database is busy").into());
+                }
+                drop(destination);
+                let notes_path = data.join("notes.sqlite3");
+                if notes_path.try_exists()? {
+                    let notes = crate::notes::open(&notes_path)?;
+                    notes.execute(
+                        "INSERT OR IGNORE INTO note_sync_scoped_map(context,note_id,sync_id)
+                        SELECT ?1,note_id,sync_id FROM note_sync_map",
+                        [&context],
+                    )?;
+                }
+                snapshot.persist(&path)?;
+            }
+        }
+        let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS sync_meta (
@@ -163,18 +263,55 @@ impl SyncStore {
                 local_json TEXT,
                 remote_json TEXT,
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_note_inbox (
+                version INTEGER NOT NULL,
+                entity TEXT NOT NULL,
+                field TEXT NOT NULL,
+                payload_json TEXT,
+                PRIMARY KEY(version,entity,field)
             );",
         )?;
+        // Several compacted deletions can share the same snapshot watermark.
+        if db.query_row(
+            "SELECT pk FROM pragma_table_info('sync_note_inbox') WHERE name='entity'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? == 0
+        {
+            db.execute_batch("BEGIN IMMEDIATE;
+                ALTER TABLE sync_note_inbox RENAME TO old_note_inbox;
+                CREATE TABLE sync_note_inbox(version INTEGER NOT NULL,entity TEXT NOT NULL,
+                    field TEXT NOT NULL,payload_json TEXT,PRIMARY KEY(version,entity,field));
+                INSERT INTO sync_note_inbox SELECT version,entity,field,payload_json FROM old_note_inbox;
+                DROP TABLE old_note_inbox;
+                COMMIT;")?;
+        }
         if !db.column_exists(None, "sync_clipboard_outbox", "image_path")? {
             db.execute(
                 "ALTER TABLE sync_clipboard_outbox ADD COLUMN image_path TEXT",
                 [],
             )?;
         }
-        Ok(Self { db })
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            INSERT OR IGNORE INTO sync_note_inbox(version,entity,field,payload_json)
+            SELECT version,entity,field,payload_json FROM sync_records r
+            WHERE kind='note' AND version>0
+              AND NOT EXISTS(SELECT 1 FROM sync_meta WHERE key='note_inbox_initialized')
+              AND NOT EXISTS(SELECT 1 FROM sync_outbox o
+                  WHERE o.kind=r.kind AND o.entity=r.entity AND o.field=r.field);
+            INSERT OR IGNORE INTO sync_meta(key,value) VALUES('note_inbox_initialized','1');
+            COMMIT;",
+        )?;
+        Ok(Self {
+            db,
+            context,
+            data_directory: data.to_owned(),
+        })
     }
 
-    pub fn cursor(&self) -> clipboard::Result<i64> {
+    pub fn cursor(&self) -> crate::storage::Result<i64> {
         let value: Option<String> = self
             .db
             .query_row("SELECT value FROM sync_meta WHERE key='cursor'", [], |r| {
@@ -192,10 +329,21 @@ impl SyncStore {
         field: &str,
         payload_json: Option<&str>,
         deleted: bool,
-    ) -> clipboard::Result<String> {
+    ) -> crate::storage::Result<String> {
         let now = chrono::Utc::now().timestamp_millis();
-        let op_id = Uuid::new_v4().to_string();
         let tx = self.db.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT op_id FROM sync_outbox WHERE kind=?1 AND entity=?2 AND field=?3
+             AND payload_json IS ?4 AND deleted=?5",
+                params![kind, entity, field, payload_json, i32::from(deleted)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        let op_id = Uuid::new_v4().to_string();
         let base_version: i64 = tx
             .query_row(
                 "SELECT version FROM sync_records WHERE kind=?1 AND entity=?2 AND field=?3",
@@ -251,7 +399,7 @@ impl SyncStore {
         payload_json: Option<&str>,
         object_id: Option<&str>,
         image_path: Option<&str>,
-    ) -> clipboard::Result<String> {
+    ) -> crate::storage::Result<String> {
         let op_id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp_millis();
         self.db.execute(
@@ -271,10 +419,12 @@ impl SyncStore {
         Ok(op_id)
     }
 
-    pub fn pending_records(&self) -> clipboard::Result<Vec<OutboxOp>> {
+    pub fn pending_records(&self) -> crate::storage::Result<Vec<OutboxOp>> {
+        // The Worker accepts recycled/category fields only after note content exists.
         let mut stmt = self.db.prepare(
             "SELECT op_id, kind, entity, field, base_version, payload_json, deleted
-             FROM sync_outbox ORDER BY created_at ASC",
+             FROM sync_outbox ORDER BY CASE WHEN kind='note' AND field='content' THEN 0 ELSE 1 END,
+             created_at ASC,op_id",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -292,7 +442,7 @@ impl SyncStore {
         Ok(rows)
     }
 
-    pub fn pending_clipboard(&self) -> clipboard::Result<Vec<ClipboardOutboxOp>> {
+    pub fn pending_clipboard(&self) -> crate::storage::Result<Vec<ClipboardOutboxOp>> {
         let mut stmt = self.db.prepare(
             "SELECT op_id, entry_id, copied_at, is_move, payload_json, object_id, image_path
              FROM sync_clipboard_outbox ORDER BY created_at ASC",
@@ -317,18 +467,22 @@ impl SyncStore {
         &mut self,
         op: &OutboxOp,
         server_version: i64,
-    ) -> clipboard::Result<()> {
+    ) -> crate::storage::Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM sync_outbox WHERE op_id=?1", params![op.op_id])?;
         tx.execute(
             "UPDATE sync_records SET version=?1 WHERE kind=?2 AND entity=?3 AND field=?4",
             params![server_version, op.kind, op.entity, op.field],
         )?;
+        tx.execute(
+            "UPDATE sync_outbox SET base_version=?1 WHERE kind=?2 AND entity=?3 AND field=?4 AND base_version=?5",
+            params![server_version, op.kind, op.entity, op.field, op.base_version],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn record_conflict(&mut self, op: &OutboxOp) -> clipboard::Result<()> {
+    pub fn record_conflict(&mut self, op: &OutboxOp) -> crate::storage::Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         let tx = self.db.transaction()?;
         tx.execute(
@@ -341,7 +495,7 @@ impl SyncStore {
         Ok(())
     }
 
-    pub fn mark_clipboard_committed(&mut self, op_id: &str) -> clipboard::Result<()> {
+    pub fn mark_clipboard_committed(&mut self, op_id: &str) -> crate::storage::Result<()> {
         self.db.execute(
             "DELETE FROM sync_clipboard_outbox WHERE op_id=?1",
             params![op_id],
@@ -349,12 +503,12 @@ impl SyncStore {
         Ok(())
     }
 
-    /// Applies decrypted remote records AND advances the sync cursor in ONE SQLite transaction.
+    /// Stores remote records, pending note applications and the cursor in one transaction.
     pub fn apply_remote_batch(
         &mut self,
         decrypted: &[(String, String, String, Option<String>, i64)],
         next_cursor: i64,
-    ) -> clipboard::Result<()> {
+    ) -> crate::storage::Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         let tx = self.db.transaction()?;
         for (kind, entity, field, payload, version) in decrypted {
@@ -369,6 +523,13 @@ impl SyncStore {
                    updated_at = excluded.updated_at",
                 params![kind, entity, field, payload, version, i32::from(deleted), now],
             )?;
+            if kind == "note" {
+                tx.execute(
+                    "INSERT INTO sync_note_inbox(version,entity,field,payload_json)
+                     VALUES (?1,?2,?3,?4) ON CONFLICT(version,entity,field) DO NOTHING",
+                    params![version, entity, field, payload],
+                )?;
+            }
         }
         tx.execute(
             "INSERT INTO sync_meta (key, value) VALUES ('cursor', ?1)
@@ -379,12 +540,106 @@ impl SyncStore {
         Ok(())
     }
 
+    fn queue_pending_notes(&mut self, data: &Path, context: &str) -> crate::storage::Result<()> {
+        let notes = crate::notes::open(&data.join("notes.sqlite3"))?;
+        let pending = notes.prepare(
+            "SELECT note_id,revision,title,body,category,deleted FROM note_sync_pending WHERE context=?1",
+        )?.query_map([context], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?, row.get::<_, bool>(5)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, revision, title, body, category, deleted) in pending {
+            let entity = crate::notes::ensure_sync_id(&notes, id, context)?;
+            if notes.query_row(
+                "SELECT EXISTS(SELECT 1 FROM note_sync_conflicts WHERE context=?1 AND sync_id=?2)",
+                params![context, entity],
+                |row| row.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            let payload = json!({"title":title,"body":body,"category":category}).to_string();
+            self.enqueue_record("note", &entity, "content", Some(&payload), false)?;
+            self.enqueue_record(
+                "note",
+                &entity,
+                "recycled",
+                Some(if deleted { "true" } else { "false" }),
+                false,
+            )?;
+            notes.execute(
+                "DELETE FROM note_sync_pending WHERE context=?1 AND note_id=?2 AND revision=?3",
+                params![context, id, revision],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_pending_notes(&mut self, data: &Path, context: &str) -> crate::storage::Result<usize> {
+        let pending = self
+            .db
+            .prepare(
+                "SELECT version,entity,field,payload_json FROM sync_note_inbox ORDER BY version",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut notes = crate::notes::open(&data.join("notes.sqlite3"))?;
+        let mut conflicts = 0;
+        for (version, entity, field, payload) in pending {
+            let upload_pending: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE kind='note' AND entity=?1
+                  UNION ALL SELECT 1 FROM sync_conflicts WHERE kind='note' AND entity=?1)",
+                [&entity],
+                |row| row.get(0),
+            )?;
+            if crate::notes::apply_sync_record(
+                &mut notes,
+                &entity,
+                &field,
+                payload.as_deref(),
+                context,
+                version,
+                upload_pending,
+            )? {
+                conflicts += 1;
+            }
+            // The note and its applied version commit together. A crash before this
+            // acknowledgement replays the inbox without overwriting a later local edit.
+            let tx = self.db.transaction()?;
+            // A crash between databases can replay an already saved conflict.
+            if notes.query_row(
+                "SELECT EXISTS(SELECT 1 FROM note_sync_conflicts WHERE context=?1 AND sync_id=?2 AND version=?3)",
+                params![context,entity,version], |row| row.get::<_,bool>(0),
+            )? {
+                tx.execute("DELETE FROM sync_conflicts WHERE kind='note' AND entity=?1 AND field=?2",
+                    params![entity,field])?;
+                tx.execute("DELETE FROM sync_outbox WHERE kind='note' AND entity=?1", [&entity])?;
+            }
+            tx.execute(
+                "DELETE FROM sync_note_inbox WHERE version=?1 AND entity=?2 AND field=?3",
+                params![version, entity, field],
+            )?;
+            tx.commit()?;
+        }
+        Ok(conflicts)
+    }
+
     pub fn read_record(
         &self,
         kind: &str,
         entity: &str,
         field: &str,
-    ) -> clipboard::Result<Option<(Option<String>, i64, bool)>> {
+    ) -> crate::storage::Result<Option<(Option<String>, i64, bool)>> {
         Ok(self
             .db
             .query_row(
@@ -395,7 +650,24 @@ impl SyncStore {
             .optional()?)
     }
 
-    pub(crate) fn read_plugin_setting(&self, field: &str) -> clipboard::Result<Option<String>> {
+    fn queue_pending_host_settings(&mut self, data: &Path) -> crate::storage::Result<()> {
+        let bytes = match fs::read(data.join("host-settings.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let settings: Value = serde_json::from_slice(&bytes)?;
+        if let Some(pending) = settings["pending_sync"].get(&self.context) {
+            let payload = serde_json::to_string(pending)?;
+            self.enqueue_record("setting", "host", "general", Some(&payload), false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_plugin_setting(
+        &self,
+        field: &str,
+    ) -> crate::storage::Result<Option<String>> {
         Ok(self.db.query_row(
             "SELECT payload_json FROM sync_outbox WHERE kind='setting' AND entity=?1 AND field=?2
              UNION ALL
@@ -409,7 +681,7 @@ impl SyncStore {
     pub(crate) fn restore_plugin_settings(
         &mut self,
         settings: BTreeMap<String, Value>,
-    ) -> clipboard::Result<()> {
+    ) -> crate::storage::Result<()> {
         let tx = self.db.transaction()?;
         let now = chrono::Utc::now().timestamp_millis();
         for (field, value) in settings {
@@ -430,14 +702,26 @@ impl SyncStore {
         Ok(())
     }
 
-    pub fn conflict_count(&self) -> clipboard::Result<i64> {
-        Ok(self
+    pub fn conflict_count(&self) -> crate::storage::Result<i64> {
+        let mut count = self
             .db
-            .query_row("SELECT COUNT(*) FROM sync_conflicts", [], |r| r.get(0))?)
+            .query_row("SELECT COUNT(*) FROM sync_conflicts", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+        let path = self.data_directory.join("notes.sqlite3");
+        if path.try_exists()? {
+            let notes = crate::notes::open(&path)?;
+            count += notes.query_row(
+                "SELECT count(*) FROM note_sync_conflicts WHERE context=?1",
+                [&self.context],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+        Ok(count)
     }
 }
 
-fn sync_address(value: &str) -> clipboard::Result<String> {
+fn sync_address(value: &str) -> crate::storage::Result<String> {
     let mut url = Url::parse(value.trim())?;
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
@@ -462,7 +746,12 @@ pub async fn pair_device(
     site: &str,
     code: &str,
     device_name: &str,
-) -> clipboard::Result<StoredCredentials> {
+) -> crate::storage::Result<StoredCredentials> {
+    let _session = SYNC_SESSION.lock().await;
+    if StoredCredentials::read(data)?.is_some() {
+        // Capture the existing context before replacing its credentials.
+        drop(SyncStore::open(data)?);
+    }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct RedeemedDevice {
@@ -514,6 +803,9 @@ pub async fn pair_device(
         content_key_b64: redeemed.key,
     };
     creds.content_key()?;
+    // A new pairing has no authority over an unbound legacy outbox. Keep it on
+    // disk for recovery instead of assigning old operations to a new server.
+    drop(SyncStore::open_context(data, Some(&creds), false)?);
     creds.save(data)?;
     Ok(creds)
 }
@@ -521,7 +813,19 @@ pub async fn pair_device(
 pub async fn revoke_current_device(
     data: &Path,
     creds: &StoredCredentials,
-) -> clipboard::Result<Option<String>> {
+) -> crate::storage::Result<Option<String>> {
+    let _session = SYNC_SESSION.lock().await;
+    if StoredCredentials::read(data)?
+        .as_ref()
+        .map(StoredCredentials::context_id)
+        != Some(creds.context_id())
+    {
+        return Err(io::Error::other(
+            "The sync pairing changed. Reload settings before revoking this device.",
+        )
+        .into());
+    }
+    drop(SyncStore::open_context(data, Some(creds), true)?);
     let url = Url::parse(&format!(
         "{}/v1/device",
         creds.server_url.trim_end_matches('/')
@@ -544,12 +848,61 @@ pub async fn revoke_current_device(
     Ok(remote_error)
 }
 
-pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Result<SyncReport> {
+pub(crate) async fn review_note_conflicts(
+    data: &Path,
+    context: &str,
+    decision: Option<(crate::notes::NoteConflict, crate::notes::ConflictChoice)>,
+) -> crate::storage::Result<Vec<crate::notes::NoteConflict>> {
+    let _session = SYNC_SESSION.lock().await;
+    if StoredCredentials::read(data)?
+        .map(|c| c.context_id())
+        .as_deref()
+        != Some(context)
+    {
+        return Err(io::Error::other(crate::i18n::tr(
+            "配对已变更，请刷新设置",
+            "Pairing changed. Refresh settings.",
+        ))
+        .into());
+    }
     let mut store = SyncStore::open(data)?;
+    store.apply_pending_notes(data, context)?;
+    let mut notes = crate::notes::open(&data.join("notes.sqlite3"))?;
+    if let Some((item, choice)) = decision {
+        if item.context != context {
+            return Err(io::Error::other("Conflict belongs to another pairing").into());
+        }
+        crate::notes::resolve_conflict(&mut notes, &item, choice)?;
+    }
+    crate::notes::conflicts(&notes, context)
+}
+
+pub async fn sync_once(
+    data: &Path,
+    creds: &StoredCredentials,
+) -> crate::storage::Result<SyncReport> {
+    let _session = SYNC_SESSION.lock().await;
+    if StoredCredentials::read(data)?
+        .as_ref()
+        .map(StoredCredentials::context_id)
+        != Some(creds.context_id())
+    {
+        return Err(
+            io::Error::other("The sync pairing changed. Reload settings before syncing.").into(),
+        );
+    }
+    let mut store = SyncStore::open_context(data, Some(creds), true)?;
+    let context = store.context.clone();
+    let recovered_conflicts = store.apply_pending_notes(data, &context)?;
+    store.queue_pending_notes(data, &context)?;
+    store.queue_pending_host_settings(data)?;
     let key = creds.content_key()?;
     let base = creds.server_url.trim_end_matches('/');
     let auth = format!("Bearer {}", creds.token);
-    let mut report = SyncReport::default();
+    let mut report = SyncReport {
+        conflicts: recovered_conflicts,
+        ..Default::default()
+    };
 
     // 1. Push pending record operations with stable op_id for idempotent retry.
     let pending = store.pending_records()?;
@@ -566,6 +919,15 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
         std::collections::HashSet::new()
     };
     for op in pending {
+        if op.kind == "note"
+            && store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_conflicts WHERE kind='note' AND entity=?1)",
+                [&op.entity],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
         if op.kind == "setting"
             && op.entity == crate::plugins::SYNC_ENTITY
             && !plugin_fields.contains(&op.field)
@@ -603,7 +965,35 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
         let raw = resp.read_all().await?;
         if (200..300).contains(&resp.status) {
             let parsed: Value = serde_json::from_slice(&raw)?;
-            let version = parsed["version"].as_i64().unwrap_or(op.base_version + 1);
+            let version = parsed["version"]
+                .as_i64()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| io::Error::other("Invalid record upload receipt"))?;
+            // Keep the original operation ID until the matching settings marker
+            // is cleared. A failed file write then reuses the server's receipt.
+            if op.kind == "setting" && op.entity == "host" && op.field == "general" {
+                let _write = crate::settings::SETTINGS_WRITE
+                    .lock()
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let path = data.join("host-settings.json");
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        let mut settings: Value = serde_json::from_slice(&bytes)?;
+                        if settings["pending_sync"].get(&context).is_some()
+                            && serde_json::to_string(&settings["pending_sync"][&context])?
+                                == op.payload_json.as_deref().unwrap_or("")
+                        {
+                            settings["pending_sync"]
+                                .as_object_mut()
+                                .expect("pending settings map")
+                                .remove(&context);
+                            storage::write_atomic(&path, &serde_json::to_vec_pretty(&settings)?)?;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             store.mark_record_committed(&op, version)?;
             report.pushed_records += 1;
         } else if resp.status == 409 {
@@ -619,11 +1009,16 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
     // 2. Push pending clipboard entries (uploading encrypted R2 original + thumbnail first if image).
     for op in store.pending_clipboard()? {
         if !op.is_move
-            && let (Some(object_id), Some(img_path)) = (&op.object_id, &op.image_path)
-            && Path::new(img_path).is_file()
+            && let Some(object_id) = &op.object_id
         {
+            let img_path = op.image_path.as_ref().ok_or_else(|| {
+                io::Error::other(format!(
+                    "Missing image path for clipboard entry {}",
+                    op.entry_id
+                ))
+            })?;
             let original = fs::read(img_path)?;
-            let thumb = build_thumbnail_png(&original).unwrap_or_else(|_| original.clone());
+            let thumb = build_thumbnail_png(&original)?;
             for (variant, plain_bytes) in [("original", original), ("thumbnail", thumb)] {
                 let cipher_bytes = key.encrypt(&plain_bytes, "image", object_id, variant)?;
                 let img_url = Url::parse(&format!("{base}/v1/images/{object_id}/{variant}"))?;
@@ -677,12 +1072,15 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
             None,
         )
         .await?;
-        let _ = resp.read_all().await?;
-        if (200..300).contains(&resp.status) || resp.status == 409 {
-            store.mark_clipboard_committed(&op.op_id)?;
-            if (200..300).contains(&resp.status) {
-                report.pushed_clipboard += 1;
+        let receipt = resp.read_all().await?;
+        if (200..300).contains(&resp.status) {
+            if serde_json::from_slice::<Value>(&receipt)?["entry"].as_str() != Some(&op.entry_id) {
+                return Err(
+                    io::Error::other("Clipboard receipt does not match the pending entry").into(),
+                );
             }
+            store.mark_clipboard_committed(&op.op_id)?;
+            report.pushed_clipboard += 1;
         } else {
             return Err(io::Error::other(format!(
                 "Clipboard upload failed (HTTP {})",
@@ -695,18 +1093,27 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
     // 3. Pull incremental remote records (falling back to snapshot=1 on HTTP 409 snapshot_required).
     let mut cursor = store.cursor()?;
     let mut snapshot = false;
+    let mut through = None;
+    let mut snapshot_records = Vec::new();
     loop {
-        let url = if snapshot {
-            Url::parse(&format!("{base}/v1/records?after={cursor}&snapshot=1"))?
-        } else {
-            Url::parse(&format!("{base}/v1/records?after={cursor}"))?
-        };
+        let mut url = Url::parse(&format!("{base}/v1/records?after={cursor}"))?;
+        if snapshot {
+            url.query_pairs_mut().append_pair("snapshot", "1");
+        }
+        if let Some(mark) = through {
+            url.query_pairs_mut()
+                .append_pair("through", &format!("{mark}"));
+        }
         let mut resp =
             http::request(&url, "GET", &[("Authorization", &auth)], Vec::new(), None).await?;
         let raw = resp.read_all().await?;
-        if resp.status == 409 && !snapshot {
+        if resp.status == 409
+            && !snapshot
+            && serde_json::from_slice::<Value>(&raw)?["error"] == "snapshot_required"
+        {
             snapshot = true;
             cursor = 0;
+            through = None;
             continue;
         }
         if !(200..300).contains(&resp.status) {
@@ -714,17 +1121,47 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
                 io::Error::other(format!("Record pull failed (HTTP {})", resp.status)).into(),
             );
         }
-        let page: Value = serde_json::from_slice(&raw)?;
-        let records: Vec<RemoteRecord> = serde_json::from_value(page["records"].clone())?;
-        let next = page["next"].as_i64().unwrap_or(cursor);
-        let more = page["more"].as_bool().unwrap_or(false);
+        let RecordPage {
+            records,
+            next,
+            through: mark,
+            more,
+        } = serde_json::from_slice(&raw)?;
+        if through.is_some_and(|bound| bound != mark)
+            || next < cursor
+            || next > mark
+            || more != (next < mark)
+            || (more && next == cursor)
+            || (more && records.last().map(|r| r.version) != Some(next))
+            || records
+                .iter()
+                .any(|r| r.version <= cursor || r.version > next)
+            || records
+                .windows(2)
+                .any(|pair| pair[0].version >= pair[1].version)
+        {
+            return Err(io::Error::other("Invalid sync page or cursor").into());
+        }
+        through = Some(mark);
         let mut decrypted = Vec::with_capacity(records.len());
         for rec in &records {
             let plain = match &rec.cipher {
                 Some(b64) => {
-                    let bytes = STANDARD.decode(b64)?;
-                    let dec = key.decrypt(&bytes, &rec.kind, &rec.entity, &rec.field)?;
-                    Some(String::from_utf8(dec)?)
+                    let decode = || -> crate::storage::Result<String> {
+                        let bytes = STANDARD.decode(b64)?;
+                        Ok(String::from_utf8(key.decrypt(
+                            &bytes,
+                            &rec.kind,
+                            &rec.entity,
+                            &rec.field,
+                        )?)?)
+                    };
+                    Some(decode().map_err(|error| {
+                        io::Error::other(format!(
+                            "Cannot decrypt {}/{}/{} at version {}: {error}",
+                            rec.kind, rec.entity, rec.field, rec.version
+                        ))
+                    })?)
                 }
                 None => None,
             };
@@ -737,19 +1174,52 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
             ));
         }
         report.pulled_records += decrypted.len();
-        store.apply_remote_batch(&decrypted, next)?;
-        let note_updates: Vec<_> = decrypted
-            .iter()
-            .filter(|(kind, _, _, _, _)| kind == "note")
-            .collect();
-        if !note_updates.is_empty()
-            && let Ok(mut notes_db) = crate::notes::open(&data.join("notes.sqlite3"))
-        {
-            for (_, entity, field, plain, _) in note_updates {
-                let _ =
-                    crate::notes::apply_sync_record(&mut notes_db, entity, field, plain.as_deref());
+        if snapshot {
+            snapshot_records.append(&mut decrypted);
+            if more {
+                cursor = next;
+                continue;
             }
+            // The Worker pages a mutable materialized table. A row updated above
+            // 'through' can disappear from a later page without being deleted.
+            if cursor != 0 {
+                let check = Url::parse(&format!("{base}/v1/records?after={mark}"))?;
+                let mut response =
+                    http::request(&check, "GET", &[("Authorization", &auth)], Vec::new(), None)
+                        .await?;
+                let bytes = response.read_all().await?;
+                if response.status != 200
+                    || serde_json::from_slice::<RecordPage>(&bytes)?.through != mark
+                {
+                    return Err(
+                        io::Error::other("Snapshot changed during sync. Sync again.").into(),
+                    );
+                }
+            }
+            if mark < store.cursor()? {
+                return Err(io::Error::other("Snapshot predates the local sync cursor").into());
+            }
+            let present = snapshot_records
+                .iter()
+                .filter(|(kind, _, field, _, _)| kind == "note" && field == "content")
+                .map(|(_, entity, _, _, _)| entity.clone())
+                .collect::<std::collections::HashSet<_>>();
+            let mut known = store.db.prepare(
+                "SELECT entity FROM sync_records WHERE kind='note' AND field='content'
+                 AND deleted=0 AND version>0 AND version<?1",
+            )?;
+            for entity in known.query_map([mark], |row| row.get::<_, String>(0))? {
+                let entity = entity?;
+                if !present.contains(&entity) {
+                    snapshot_records.push(("note".into(), entity, "content".into(), None, mark));
+                }
+            }
+            drop(known);
+            store.apply_remote_batch(&snapshot_records, next)?;
+        } else {
+            store.apply_remote_batch(&decrypted, next)?;
         }
+        report.conflicts += store.apply_pending_notes(data, &context)?;
         cursor = next;
         if !more {
             break;
@@ -759,7 +1229,7 @@ pub async fn sync_once(data: &Path, creds: &StoredCredentials) -> clipboard::Res
     Ok(report)
 }
 
-fn build_thumbnail_png(bytes: &[u8]) -> clipboard::Result<Vec<u8>> {
+fn build_thumbnail_png(bytes: &[u8]) -> crate::storage::Result<Vec<u8>> {
     let img = image::load_from_memory(bytes)?;
     let thumb = img.thumbnail(320, 320);
     let mut out = Vec::new();
@@ -771,6 +1241,774 @@ fn build_thumbnail_png(bytes: &[u8]) -> clipboard::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn credentials(server: &str, device: &str) -> StoredCredentials {
+        StoredCredentials {
+            site_url: server.into(),
+            server_url: server.into(),
+            space: "same-name".into(),
+            device_id: device.into(),
+            device_name: device.into(),
+            token: "fixture-token".into(),
+            key_id: Uuid::new_v4().to_string(),
+            content_key_b64: STANDARD.encode([7u8; 32]),
+        }
+    }
+
+    #[test]
+    fn local_note_changes_commit_with_a_context_bound_journal() {
+        use crate::notes::{
+            self,
+            service::{Command, Response},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let creds = credentials("http://127.0.0.1:1", "device-a");
+        creds.save(dir.path()).unwrap();
+        // A broken network database must not prevent a durable local save.
+        let context_dir = dir.path().join("sync-contexts").join(creds.context_id());
+        fs::create_dir_all(context_dir.join("sync.sqlite3")).unwrap();
+        let draft = notes::Draft {
+            title: "First".into(),
+            body: "local".into(),
+            category: "Work".into(),
+        };
+        let Response::Saved(id, _) =
+            notes::service::execute(dir.path(), &Command::Save(None, draft, false)).unwrap()
+        else {
+            panic!("saved note");
+        };
+        let imported = dir.path().join("import.txt");
+        fs::write(&imported, "imported text").unwrap();
+        notes::service::execute(dir.path(), &Command::Import(vec![imported])).unwrap();
+        notes::service::execute(
+            dir.path(),
+            &Command::Category("Work".into(), "".into(), false),
+        )
+        .unwrap();
+        notes::service::execute(dir.path(), &Command::Recycle(id, true)).unwrap();
+        notes::service::execute(dir.path(), &Command::Recycle(id, false)).unwrap();
+        let db = notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM note_sync_pending", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(
+            db.query_row(
+                "SELECT category FROM note_sync_pending WHERE note_id=?1",
+                [id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            !db.query_row(
+                "SELECT deleted FROM note_sync_pending WHERE note_id=?1",
+                [id],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        fs::remove_dir(context_dir.join("sync.sqlite3")).unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .queue_pending_notes(dir.path(), &creds.context_id())
+            .unwrap();
+        let pending = store.pending_records().unwrap();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[0].field, "content");
+        assert_eq!(pending[1].field, "content");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM note_sync_pending", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn note_journal_replay_preserves_upload_ids_after_a_transfer_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = credentials("http://127.0.0.1:1", "device");
+        creds.save(dir.path()).unwrap();
+        let mut notes = crate::notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        crate::notes::track_sync(&notes, &creds.context_id()).unwrap();
+        let id = crate::notes::save(
+            &mut notes,
+            None,
+            &crate::notes::Draft {
+                title: "Note".into(),
+                body: "Original".into(),
+                category: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .queue_pending_notes(dir.path(), &creds.context_id())
+            .unwrap();
+        let first = store.pending_records().unwrap();
+        assert_eq!(first.len(), 2);
+        // Recreate the journal state at a crash between outbox commit and acknowledgement.
+        notes.execute(
+            "INSERT INTO note_sync_pending(context,note_id,revision,title,body,category,deleted)
+             SELECT ?1,id,'interrupted',title,body,category,deleted FROM notes WHERE id=?2",
+            params![creds.context_id(), id],
+        ).unwrap();
+        drop(store);
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .queue_pending_notes(dir.path(), &creds.context_id())
+            .unwrap();
+        let replayed = store.pending_records().unwrap();
+        assert_eq!(
+            replayed.iter().map(|op| &op.op_id).collect::<Vec<_>>(),
+            first.iter().map(|op| &op.op_id).collect::<Vec<_>>()
+        );
+
+        crate::notes::save_body(&mut notes, id, None, "New edit", false, None).unwrap();
+        store
+            .queue_pending_notes(dir.path(), &creds.context_id())
+            .unwrap();
+        let newer = store.pending_records().unwrap();
+        assert_ne!(newer[0].op_id, first[0].op_id);
+        assert_eq!(newer[1].op_id, first[1].op_id);
+        assert!(newer[0].payload_json.as_ref().unwrap().contains("New edit"));
+    }
+
+    #[test]
+    fn changing_sync_context_isolates_cursors_outboxes_and_note_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = credentials("https://first.example/sync", "device-a");
+        let second = credentials("https://second.example/sync", "device-b");
+        first.save(dir.path()).unwrap();
+        let mut old = SyncStore::open(dir.path()).unwrap();
+        old.enqueue_record("note", "local", "content", Some("old pending"), false)
+            .unwrap();
+        old.apply_remote_batch(
+            &[(
+                "note".into(),
+                "same-id".into(),
+                "content".into(),
+                Some(r#"{"title":"First","body":"A"}"#.into()),
+                9,
+            )],
+            9,
+        )
+        .unwrap();
+        old.apply_pending_notes(dir.path(), &first.context_id())
+            .unwrap();
+        second.save(dir.path()).unwrap();
+        let mut current = SyncStore::open(dir.path()).unwrap();
+        assert_eq!(current.cursor().unwrap(), 0);
+        assert!(current.pending_records().unwrap().is_empty());
+        current
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    "same-id".into(),
+                    "content".into(),
+                    Some(r#"{"title":"Second","body":"B"}"#.into()),
+                    1,
+                )],
+                1,
+            )
+            .unwrap();
+        current
+            .apply_pending_notes(dir.path(), &second.context_id())
+            .unwrap();
+        let notes = crate::notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        assert_eq!(crate::notes::list(&notes, false).unwrap().len(), 2);
+        assert_eq!(old.cursor().unwrap(), 9);
+        assert_eq!(old.pending_records().unwrap().len(), 1);
+        first.save(dir.path()).unwrap();
+        assert_eq!(SyncStore::open(dir.path()).unwrap().cursor().unwrap(), 9);
+        assert!(futures_lite::future::block_on(sync_once(dir.path(), &second)).is_err());
+    }
+
+    #[test]
+    fn switching_spaces_keeps_edits_with_their_original_notes() {
+        use crate::notes::{
+            self,
+            service::{Command, Response},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let first = credentials("https://first.example", "a");
+        let second = credentials("https://second.example", "b");
+        first.save(data).unwrap();
+        let mut original = SyncStore::open(data).unwrap();
+        let mut ids = vec![];
+        for title in ["mapped", "awaiting first upload"] {
+            let draft = notes::Draft {
+                title: title.into(),
+                body: "Private".into(),
+                category: "old".into(),
+            };
+            let Response::Saved(id, _) =
+                notes::service::execute(data, &Command::Save(None, draft, false)).unwrap()
+            else {
+                panic!("expected a saved note")
+            };
+            ids.push(id);
+            if title == "mapped" {
+                original
+                    .queue_pending_notes(data, &first.context_id())
+                    .unwrap();
+                for op in original.pending_records().unwrap() {
+                    original.mark_record_committed(&op, 1).unwrap();
+                }
+            }
+        }
+        second.save(data).unwrap();
+        let mut other = SyncStore::open(data).unwrap();
+        notes::service::execute(
+            data,
+            &Command::Category("old".into(), "renamed".into(), false),
+        )
+        .unwrap();
+        other
+            .queue_pending_notes(data, &second.context_id())
+            .unwrap();
+        assert!(other.pending_records().unwrap().is_empty());
+        let db = notes::open(&data.join("notes.sqlite3")).unwrap();
+        let shared = notes::ensure_sync_id(&db, ids[0], &second.context_id()).unwrap();
+        let third = credentials("https://third.example", "c");
+        third.save(data).unwrap();
+        let result = notes::service::execute(data, &Command::Recycle(ids[0], true));
+        assert!(matches!(result,Err(error) if error.to_string().contains("Multiple note owners")));
+        assert!(notes::list(&db, true).unwrap().is_empty());
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM note_sync_pending WHERE context=?1",
+                [third.context_id()],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        second.save(data).unwrap();
+        notes::service::execute(data, &Command::Recycle(ids[0], true)).unwrap();
+        assert!(
+            db.query_row(
+                "SELECT deleted FROM note_sync_pending WHERE context=?1 AND note_id=?2",
+                params![second.context_id(), ids[0]],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(
+            !db.query_row(
+                "SELECT deleted FROM note_sync_pending WHERE context=?1 AND note_id=?2",
+                params![first.context_id(), ids[0]],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        notes::service::execute(data, &Command::Recycle(ids[0], false)).unwrap();
+        other
+            .queue_pending_notes(data, &second.context_id())
+            .unwrap();
+        for op in other.pending_records().unwrap() {
+            other.mark_record_committed(&op, 4).unwrap();
+        }
+        other
+            .apply_remote_batch(&[("note".into(), shared, "content".into(), None, 5)], 5)
+            .unwrap();
+        other
+            .apply_pending_notes(data, &second.context_id())
+            .unwrap();
+        assert_eq!(notes::list(&db, false).unwrap().len(), 2);
+        first.save(data).unwrap();
+        original
+            .queue_pending_notes(data, &first.context_id())
+            .unwrap();
+        let ops = original.pending_records().unwrap();
+        assert_eq!(ops.len(), 4);
+        assert!(
+            ops.iter().filter(|op| op.field == "content").all(|op| op
+                .payload_json
+                .as_ref()
+                .unwrap()
+                .contains("renamed"))
+        );
+    }
+
+    #[test]
+    fn restore_preserves_inactive_outbox_and_unresolved_note_conflicts() {
+        use crate::{
+            data_transfer::{self, TransferScope},
+            notes,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let creds = credentials("https://original.example", "device");
+        creds.save(data).unwrap();
+        let context = creds.context_id();
+        let mut store = SyncStore::open(data).unwrap();
+        let mut db = notes::open(&data.join("notes.sqlite3")).unwrap();
+        let archive = data.join("before.gz");
+        data_transfer::export_backup(data, &archive, TransferScope::all()).unwrap();
+        notes::track_sync(&db, &context).unwrap();
+        for body in ["queued", "conflicting"] {
+            notes::save(
+                &mut db,
+                None,
+                &notes::Draft {
+                    body: body.into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        }
+        store.queue_pending_notes(data, &context).unwrap();
+        let conflict = store
+            .pending_records()
+            .unwrap()
+            .into_iter()
+            .find(|op| {
+                op.payload_json
+                    .as_ref()
+                    .is_some_and(|json| json.contains("conflicting"))
+            })
+            .unwrap();
+        store.record_conflict(&conflict).unwrap();
+        store
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    conflict.entity,
+                    "content".into(),
+                    Some(r#"{"title":"peer","body":"remote"}"#.into()),
+                    8,
+                )],
+                8,
+            )
+            .unwrap();
+        store.apply_pending_notes(data, &context).unwrap();
+        let pending = store.pending_records().unwrap();
+        assert_eq!(pending.len(), 2);
+        drop(db);
+        drop(store);
+        credentials("https://other.example", "other")
+            .save(data)
+            .unwrap();
+        data_transfer::prepare_import(&archive)
+            .unwrap()
+            .apply(data)
+            .unwrap();
+        assert!(
+            SyncStore::open(data)
+                .unwrap()
+                .pending_records()
+                .unwrap()
+                .is_empty()
+        );
+        creds.save(data).unwrap();
+        let store = SyncStore::open(data).unwrap();
+        let restored = store.pending_records().unwrap();
+        assert_eq!(restored.len(), pending.len());
+        assert_eq!(restored[0].op_id, pending[0].op_id);
+        let db = notes::open(&data.join("notes.sqlite3")).unwrap();
+        assert_eq!(notes::list(&db, false).unwrap().len(), 2);
+        let conflicts = notes::conflicts(&db, &context).unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].local.body, "conflicting");
+        assert_eq!(conflicts[0].remote.as_ref().unwrap().body, "remote");
+    }
+
+    #[test]
+    fn receipt_for_an_old_upload_preserves_the_newer_pending_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .enqueue_record("note", "entity", "content", Some("old"), false)
+            .unwrap();
+        let sent = store.pending_records().unwrap().remove(0);
+        let next = store
+            .enqueue_record("note", "entity", "content", Some("new"), false)
+            .unwrap();
+        store.mark_record_committed(&sent, 7).unwrap();
+        let pending = store.pending_records().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op_id, next);
+        assert_eq!(pending[0].base_version, 7);
+        assert_eq!(pending[0].payload_json.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn legacy_sync_database_is_adopted_by_only_one_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = SyncStore::open(dir.path()).unwrap();
+        legacy
+            .enqueue_record("note", "entity", "content", Some("not uploaded"), false)
+            .unwrap();
+        drop(legacy);
+        let first = credentials("https://first.example", "first");
+        first.save(dir.path()).unwrap();
+        let migrated = SyncStore::open(dir.path()).unwrap();
+        assert_eq!(migrated.pending_records().unwrap().len(), 1);
+        let second = credentials("https://second.example", "second");
+        second.save(dir.path()).unwrap();
+        assert!(
+            SyncStore::open(dir.path())
+                .unwrap()
+                .pending_records()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(migrated.pending_records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_recovers_an_old_received_note_that_never_reached_the_business_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = SyncStore::open(dir.path()).unwrap();
+        legacy
+            .db
+            .execute(
+                "INSERT INTO sync_records(kind,entity,field,payload_json,version,updated_at)
+            VALUES ('note','remote','content',?1,5,0)",
+                [r#"{"title":"Recovered","body":"previously skipped"}"#],
+            )
+            .unwrap();
+        legacy
+            .db
+            .execute(
+                "DELETE FROM sync_meta WHERE key='note_inbox_initialized'",
+                [],
+            )
+            .unwrap();
+        drop(legacy);
+        let creds = credentials("https://original.example", "device");
+        creds.save(dir.path()).unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .apply_pending_notes(dir.path(), &creds.context_id())
+            .unwrap();
+        let db = crate::notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        assert_eq!(
+            crate::notes::list(&db, false).unwrap()[0].draft.body,
+            "previously skipped"
+        );
+    }
+
+    #[test]
+    fn settings_save_durably_records_the_pairing_and_upload_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = credentials("https://original.example", "device");
+        creds.save(dir.path()).unwrap();
+        let settings = crate::settings::HostSettings::default();
+        settings.save(dir.path()).unwrap();
+        let disk: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("host-settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk["pending_sync"][creds.context_id()],
+            settings.sync_allowlist()
+        );
+        settings.save_with_sync(dir.path(), false).unwrap();
+        let disk: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("host-settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk["pending_sync"][creds.context_id()],
+            settings.sync_allowlist()
+        );
+    }
+
+    #[test]
+    fn settings_upload_replays_a_marker_left_after_commit_without_replacing_pending_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = credentials("https://original.example", "device");
+        creds.save(dir.path()).unwrap();
+        let mut settings = crate::settings::HostSettings::default();
+        settings.save(dir.path()).unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store.queue_pending_host_settings(dir.path()).unwrap();
+        let first = store.pending_records().unwrap().remove(0);
+        store.queue_pending_host_settings(dir.path()).unwrap();
+        assert_eq!(store.pending_records().unwrap()[0].op_id, first.op_id);
+
+        // The upload commits, but the process exits before clearing pending_sync.
+        store.mark_record_committed(&first, 7).unwrap();
+        drop(store);
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store.queue_pending_host_settings(dir.path()).unwrap();
+        let replay = store.pending_records().unwrap().remove(0);
+        assert_ne!(replay.op_id, first.op_id);
+        assert_eq!(replay.payload_json, first.payload_json);
+        assert_eq!(replay.base_version, 7);
+
+        settings.set_module_enabled(crate::settings::ModuleId::Ai, false);
+        settings.save(dir.path()).unwrap();
+        store.queue_pending_host_settings(dir.path()).unwrap();
+        let newer = store.pending_records().unwrap().remove(0);
+        assert_ne!(newer.op_id, replay.op_id);
+        assert_ne!(newer.payload_json, replay.payload_json);
+        store.mark_record_committed(&replay, 8).unwrap();
+        store.queue_pending_host_settings(dir.path()).unwrap();
+        let retained = store.pending_records().unwrap().remove(0);
+        assert_eq!(retained.op_id, newer.op_id);
+        assert_eq!(retained.base_version, 8);
+    }
+
+    #[test]
+    fn received_notes_survive_failed_application_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        let record = (
+            "note".into(),
+            "remote".into(),
+            "content".into(),
+            Some(r#"{"title":"Remote","body":"saved","category":"Work"}"#.into()),
+            1,
+        );
+        store.apply_remote_batch(&[record], 1).unwrap();
+        let notes_path = dir.path().join("notes.sqlite3");
+        fs::create_dir(&notes_path).unwrap();
+        assert!(store.apply_pending_notes(dir.path(), "test").is_err());
+        assert_eq!(store.cursor().unwrap(), 1);
+        drop(store);
+        fs::remove_dir(&notes_path).unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store.apply_pending_notes(dir.path(), "test").unwrap();
+        let db = crate::notes::open(&notes_path).unwrap();
+        let notes = crate::notes::list(&db, false).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].draft.body, "saved");
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM sync_note_inbox", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn replay_after_note_commit_preserves_newer_local_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        let payload = r#"{"title":"Remote","body":"old","category":"Work"}"#;
+        store
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    "remote".into(),
+                    "content".into(),
+                    Some(payload.into()),
+                    1,
+                )],
+                1,
+            )
+            .unwrap();
+        let mut db = crate::notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        crate::notes::apply_sync_record(
+            &mut db,
+            "remote",
+            "content",
+            Some(payload),
+            "test",
+            1,
+            false,
+        )
+        .unwrap();
+        let id = crate::notes::list(&db, false).unwrap()[0].id;
+        crate::notes::save_body(&mut db, id, None, "new local edit", false, None).unwrap();
+        store.apply_pending_notes(dir.path(), "test").unwrap();
+        assert_eq!(
+            crate::notes::list(&db, false).unwrap()[0].draft.body,
+            "new local edit"
+        );
+        store
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    "remote".into(),
+                    "content".into(),
+                    Some(r#"{"title":"Remote","body":"new remote","category":""}"#.into()),
+                    2,
+                )],
+                2,
+            )
+            .unwrap();
+        store.apply_pending_notes(dir.path(), "test").unwrap();
+        assert!(
+            crate::notes::list(&db, false).unwrap()[0]
+                .draft
+                .category
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn remote_note_preserves_concurrent_local_changes_as_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SyncStore::open(dir.path()).unwrap();
+        store
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    "remote".into(),
+                    "content".into(),
+                    Some(r#"{"title":"Note","body":"first"}"#.into()),
+                    1,
+                )],
+                1,
+            )
+            .unwrap();
+        store.apply_pending_notes(dir.path(), "test").unwrap();
+        let mut notes = crate::notes::open(&dir.path().join("notes.sqlite3")).unwrap();
+        crate::notes::track_sync(&notes, "test").unwrap();
+        let id = crate::notes::list(&notes, false).unwrap()[0].id;
+        crate::notes::save_body(&mut notes, id, None, "new local edit", false, None).unwrap();
+        store
+            .apply_remote_batch(
+                &[(
+                    "note".into(),
+                    "remote".into(),
+                    "content".into(),
+                    Some(r#"{"title":"Note","body":"new remote edit"}"#.into()),
+                    2,
+                )],
+                2,
+            )
+            .unwrap();
+        assert_eq!(store.apply_pending_notes(dir.path(), "test").unwrap(), 1);
+        assert_eq!(
+            crate::notes::list(&notes, false).unwrap()[0].draft.body,
+            "new local edit"
+        );
+        let (local, remote): (String, String) = notes
+            .query_row(
+                "SELECT local_json,remote_json FROM note_sync_conflicts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(local.contains("new local edit"));
+        assert!(remote.contains("new remote edit"));
+        assert_eq!(store.apply_pending_notes(dir.path(), "test").unwrap(), 0);
+    }
+
+    #[test]
+    fn rejected_note_upload_preserves_both_versions_until_a_current_choice() {
+        use crate::notes::{self, ConflictChoice};
+        use futures_lite::future::block_on;
+        for choice in [
+            ConflictChoice::Local,
+            ConflictChoice::Remote,
+            ConflictChoice::Both,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            let creds = credentials("https://fixture.example", "device");
+            creds.save(data).unwrap();
+            let context = creds.context_id();
+            let mut store = SyncStore::open(data).unwrap();
+            let mut db = notes::open(&data.join("notes.sqlite3")).unwrap();
+            notes::track_sync(&db, &context).unwrap();
+            let id = notes::save(
+                &mut db,
+                None,
+                &notes::Draft {
+                    title: "Title".into(),
+                    body: "Local".into(),
+                    category: "Work".into(),
+                },
+                false,
+            )
+            .unwrap();
+            store.queue_pending_notes(data, &context).unwrap();
+            let op = store.pending_records().unwrap().remove(0);
+            store.record_conflict(&op).unwrap();
+            store
+                .apply_remote_batch(
+                    &[(
+                        "note".into(),
+                        op.entity.clone(),
+                        "content".into(),
+                        Some(r#"{"title":"Title","body":"Remote","category":""}"#.into()),
+                        9,
+                    )],
+                    9,
+                )
+                .unwrap();
+            drop(store);
+            let item = block_on(review_note_conflicts(data, &context, None))
+                .unwrap()
+                .remove(0);
+            assert_eq!(item.local.body, "Local");
+            assert_eq!(item.remote.as_ref().unwrap().body, "Remote");
+            let mut store = SyncStore::open(data).unwrap();
+            assert_eq!(store.conflict_count().unwrap(), 1);
+            notes::save_body(&mut db, id, None, "Latest", false, None).unwrap();
+            store.queue_pending_notes(data, &context).unwrap();
+            assert!(store.pending_records().unwrap().is_empty());
+            assert!(block_on(review_note_conflicts(data, &context, Some((item, choice)))).is_err());
+            let current = block_on(review_note_conflicts(data, &context, None))
+                .unwrap()
+                .remove(0);
+            credentials("https://other.example", "device")
+                .save(data)
+                .unwrap();
+            assert!(
+                block_on(review_note_conflicts(
+                    data,
+                    &context,
+                    Some((current.clone(), choice))
+                ))
+                .is_err()
+            );
+            creds.save(data).unwrap();
+            assert!(
+                block_on(review_note_conflicts(
+                    data,
+                    &context,
+                    Some((current.clone(), choice))
+                ))
+                .unwrap()
+                .is_empty()
+            );
+            assert!(
+                block_on(review_note_conflicts(
+                    data,
+                    &context,
+                    Some((current, choice))
+                ))
+                .is_err()
+            );
+            store.queue_pending_notes(data, &context).unwrap();
+            let queued = store.pending_records().unwrap();
+            let all = notes::list(&db, false).unwrap();
+            let original = all.iter().find(|n| n.id == id).unwrap();
+            match choice {
+                ConflictChoice::Local => {
+                    assert_eq!(original.draft.body, "Latest");
+                    assert_eq!(queued[0].base_version, 9);
+                    assert_eq!(queued[0].entity, op.entity);
+                }
+                ConflictChoice::Remote => {
+                    assert_eq!(original.draft.body, "Remote");
+                    assert!(queued.is_empty());
+                    assert_eq!(notes::versions(&db, id).unwrap()[0].body, "Latest");
+                }
+                ConflictChoice::Both => {
+                    assert_eq!(original.draft.body, "Remote");
+                    assert_eq!(all.len(), 2);
+                    assert!(all.iter().any(|n| n.draft.body == "Latest"));
+                    assert_ne!(queued[0].entity, op.entity);
+                    assert_eq!(queued[0].base_version, 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sqlite_outbox_commits_and_recovers_cursor_and_conflicts_atomically() {
@@ -837,6 +2075,98 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_requires_all_pages_before_reconciling_compacted_deletions() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let creds = credentials(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        creds.save(data).unwrap();
+        let mut store = SyncStore::open(data).unwrap();
+        for (version, entity) in [(1, "gone-a"), (2, "gone-b"), (3, "retained")] {
+            store
+                .apply_remote_batch(
+                    &[(
+                        "note".into(),
+                        entity.into(),
+                        "content".into(),
+                        Some(json!({"title":entity,"body":"old"}).to_string()),
+                        version,
+                    )],
+                    version,
+                )
+                .unwrap();
+        }
+        store
+            .apply_pending_notes(data, &creds.context_id())
+            .unwrap();
+        let key = creds.content_key().unwrap();
+        let cipher = STANDARD.encode(
+            key.encrypt(
+                br#"{"title":"retained","body":"updated"}"#,
+                "note",
+                "retained",
+                "content",
+            )
+            .unwrap(),
+        );
+        let first = json!({"records":[{"kind":"note","entity":"retained","field":"content",
+            "version":7,"cipher":cipher,"base":3,"operationId":"fixture"}],"next":7,"through":9,"more":true});
+        let last = json!({"records":[],"next":9,"through":9,"more":false});
+        let server = std::thread::spawn(move || {
+            for (query, status, body) in [
+                ("after=3", 409, json!({"error":"snapshot_required"})),
+                ("after=0&snapshot=1", 200, first.clone()),
+                ("after=7&snapshot=1&through=9", 500, json!({})),
+                ("after=3", 409, json!({"error":"snapshot_required"})),
+                ("after=0&snapshot=1", 200, first),
+                ("after=7&snapshot=1&through=9", 200, last.clone()),
+                ("after=9", 200, last),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(
+                    line.starts_with(&format!("GET /v1/records?{query} ")),
+                    "{line}"
+                );
+                for header in reader.lines() {
+                    if header.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let db = crate::notes::open(&data.join("notes.sqlite3")).unwrap();
+        assert!(futures_lite::future::block_on(sync_once(data, &creds)).is_err());
+        assert_eq!(store.cursor().unwrap(), 3);
+        assert_eq!(crate::notes::list(&db, false).unwrap().len(), 3);
+        let report = futures_lite::future::block_on(sync_once(data, &creds)).unwrap();
+        server.join().unwrap();
+        assert_eq!(report.cursor, 9);
+        let notes = crate::notes::list(&db, false).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].draft.body, "updated");
+        for entity in ["gone-a", "gone-b"] {
+            assert_eq!(
+                store.read_record("note", entity, "content").unwrap(),
+                Some((None, 9, true))
+            );
+        }
+    }
+
+    #[test]
     fn loopback_sync_pairs_pushes_pulls_and_revokes_end_to_end() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -864,12 +2194,6 @@ mod tests {
         let plugin_field = plugin.sync_fields().next().unwrap();
         plugin
             .config(dir.path(), "privateToken", Some(&json!("local-fixture")))
-            .unwrap();
-        plugin
-            .config(dir.path(), "view-mode", Some(&json!("compact")))
-            .unwrap();
-        plugin
-            .config(dir.path(), "view-mode", Some(&json!("local-mode")))
             .unwrap();
         let source_manifest = source.path().join("manifest.json");
         let mut manifest: Value =
@@ -915,7 +2239,8 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let mut interrupted_id = None;
-            for request in 0..9 {
+            let mut clipboard_id = None;
+            for request in 0..12 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req = Vec::new();
                 let content_offset = loop {
@@ -993,10 +2318,17 @@ mod tests {
                     ("PUT", p) if p.starts_with("/v1/images/") => {
                         (200, json!({ "written": true }).to_string())
                     }
-                    ("POST", "/v1/clipboard") => (
-                        200,
-                        json!({ "entry": "44444444-4444-4444-4444-444444444444" }).to_string(),
-                    ),
+                    ("POST", "/v1/clipboard") => {
+                        let payload: Value =
+                            serde_json::from_slice(&req[content_offset..]).unwrap();
+                        if let Some(id) = &clipboard_id {
+                            assert_eq!(id, &payload["id"]);
+                            (200, json!({ "entry": payload["entry"] }).to_string())
+                        } else {
+                            clipboard_id = Some(payload["id"].clone());
+                            (409, json!({"error":"image_incomplete"}).to_string())
+                        }
+                    }
                     ("GET", p) if p.starts_with("/v1/records") => (
                         200,
                         json!({
@@ -1042,6 +2374,12 @@ mod tests {
             let creds = pair_device(dir.path(), &base, "123456", "TestPC")
                 .await
                 .unwrap();
+            plugin
+                .config(dir.path(), "view-mode", Some(&json!("compact")))
+                .unwrap();
+            plugin
+                .config(dir.path(), "view-mode", Some(&json!("local-mode")))
+                .unwrap();
             let mut store = SyncStore::open(dir.path()).unwrap();
             store
                 .enqueue_record(
@@ -1066,8 +2404,14 @@ mod tests {
 
             assert!(sync_once(dir.path(), &creds).await.is_err());
             assert_eq!(SyncStore::open(dir.path()).unwrap().cursor().unwrap(), 0);
+            let error = sync_once(dir.path(), &creds).await.unwrap_err();
+            assert!(error.to_string().contains("409"));
+            let store = SyncStore::open(dir.path()).unwrap();
+            assert_eq!(store.pending_clipboard().unwrap().len(), 1);
+            assert!(store.pending_records().unwrap().is_empty());
             let report = sync_once(dir.path(), &creds).await.unwrap();
-            assert_eq!(report.pushed_records, 2);
+            assert_eq!(report.pushed_records, 0);
+            assert!(store.pending_clipboard().unwrap().is_empty());
             assert_eq!(report.pushed_clipboard, 1);
             assert_eq!(report.pulled_records, 2);
             assert_eq!(report.cursor, 3);
@@ -1095,7 +2439,7 @@ mod tests {
         });
         server.join().unwrap();
         let seen = seen_paths.lock().unwrap();
-        assert_eq!(seen.len(), 9);
+        assert_eq!(seen.len(), 12);
         assert!(
             seen.iter()
                 .any(|p| p == "PUT /v1/images/66666666-6666-6666-6666-666666666666/original")
